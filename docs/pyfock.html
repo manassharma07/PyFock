@@ -58,6 +58,7 @@
                     <li><a href="pyfock/Grids.html">Grids</a></li>
                     <li><a href="pyfock/Integrals.html">Integrals</a></li>
                     <li><a href="pyfock/Mol.html">Mol</a></li>
+                    <li><a href="pyfock/PBC_ring.html">PBC_ring</a></li>
                     <li><a href="pyfock/Utils.html">Utils</a></li>
                     <li><a href="pyfock/XC.html">XC</a></li>
             </ul>
@@ -174,12 +175,12 @@ pyfock    </h1>
 
 <ul>
 <li>For ERIs using Rys quadrature (roots 1–5), the code was adapted from <a href="https://github.com/rpmuller/MolecularIntegrals.jl">MolecularIntegrals.jl</a> (MIT License).</li>
-<li>Some support for molecular integrals, specifically Rys quadrature roots 6–10, was obtained from <a href="https://github.com/sunqm/libcint">PySCF's libcint</a> (Apache v2 License).</li>
+<li>Some support for molecular integrals, specifically Rys quadrature roots 6–10, was obtained from <a href="https://github.com/sunqm/libcint">PySCF's libcint</a> (Apache v2 License) by porting the code to Python.</li>
 <li>The DIIS-based SCF convergence routine was adapted from <a href="https://github.com/jjgoings/McMurchie-Davidson">McMurchie-Davidson</a> (BSD 3-Clause License).</li>
 <li>There are also some functions where I have tried to utilize many more of the <a href="https://github.com/jjgoings/McMurchie-Davidson">McMurchie-Davidson</a>'s code for molecular integrals with JIT compilation, but have been unsuccessful due to their use of recurrence (which is incompatible with Numba). 
 Only the dipole matrix appears to be usable at the moment. But I nonetheless, acknowledge that any integral using the MMD scheme comes from Joshua Going's library with BSD 3-Clause License.</li>
 <li>For the Boys Function evaluation, the code was adapted from <a href="https://github.com/peter-reinholdt/pyboys">PyBoys</a> with BSD 3-Clause License. </li>
-<li>The PyFock's implementation of exchange-correlation functionals is mainly taken from <a href="https://github.com/wangenau/eminus">eminus</a> code with Apache v2 License.</li>
+<li>The PyFock's implementation of exchange-correlation functionals is mainly taken from <a href="https://github.com/wangenau/eminus">eminus</a> code with Apache v2 License with slight modifications for the GPU versions.</li>
 </ul>
 
 <p><!-- MARKDOWN LINKS &amp; IMAGES -->
@@ -226,7 +227,7 @@ Author: Manas Sharma  </p>
 </span><span id="L-17"><a href="#L-17"><span class="linenos">17</span></a><span class="sd">For usage examples, demos, and API documentation, refer to the online documentation or example notebooks.  </span>
 </span><span id="L-18"><a href="#L-18"><span class="linenos">18</span></a><span class="sd">&quot;&quot;&quot;</span>
 </span><span id="L-19"><a href="#L-19"><span class="linenos">19</span></a>
-</span><span id="L-20"><a href="#L-20"><span class="linenos">20</span></a><span class="n">__version__</span> <span class="o">=</span> <span class="s2">&quot;0.0.1&quot;</span>
+</span><span id="L-20"><a href="#L-20"><span class="linenos">20</span></a><span class="n">__version__</span> <span class="o">=</span> <span class="s2">&quot;0.0.3&quot;</span>
 </span><span id="L-21"><a href="#L-21"><span class="linenos">21</span></a><span class="n">__author__</span> <span class="o">=</span> <span class="s1">&#39;Manas Sharma&#39;</span>
 </span><span id="L-22"><a href="#L-22"><span class="linenos">22</span></a><span class="n">__credits__</span> <span class="o">=</span> <span class="s1">&#39;Phys Whiz (bragitoff.com)&#39;</span>
 </span><span id="L-23"><a href="#L-23"><span class="linenos">23</span></a>
@@ -239,6 +240,7 @@ Author: Manas Sharma  </p>
 </span><span id="L-30"><a href="#L-30"><span class="linenos">30</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">.Mol</span><span class="w"> </span><span class="kn">import</span> <span class="n">Mol</span>
 </span><span id="L-31"><a href="#L-31"><span class="linenos">31</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">.Grids</span><span class="w"> </span><span class="kn">import</span> <span class="n">Grids</span>
 </span><span id="L-32"><a href="#L-32"><span class="linenos">32</span></a><span class="kn">from</span><span class="w"> </span><span class="nn">.DFT</span><span class="w"> </span><span class="kn">import</span> <span class="n">DFT</span>
+</span><span id="L-33"><a href="#L-33"><span class="linenos">33</span></a><span class="c1"># from .PBC_ring import ring</span>
 </span></pre></div>
 
 
