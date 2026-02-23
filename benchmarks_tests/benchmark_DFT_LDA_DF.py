@@ -58,8 +58,8 @@ from pyscf import gto, dft, df, scf
 # ──────────────────────────────────────────────────────────────────────────────
 
 # LDA_X + LDA_C_VWN (SVWN / LDA)
-# funcx = 1
-# funcc = 7
+funcx = 1
+funcc = 7
 
 # LDA_X + LDA_C_PZ (SPZ)
 # funcx = 1
@@ -102,8 +102,8 @@ from pyscf import gto, dft, df, scf
 # funcc = 131
 
 # GGA_X_B88 + GGA_C_P86 (BP86) !!TODO: Wrong
-funcx = 106
-funcc = 132
+# funcx = 106
+# funcc = 132
 
 funcidcrysx = [funcx, funcc]
 funcidpyscf = str(funcx)+','+str(funcc)
