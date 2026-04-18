@@ -58,8 +58,8 @@ from pyscf import gto, dft, df, scf
 # ------------------------------------------------------------------------------
 
 # LDA_X + LDA_C_VWN (SVWN / LDA)
-funcx = 1
-funcc = 7
+# funcx = 1
+# funcc = 7
 
 # LDA_X + LDA_C_PZ (SPZ)
 # funcx = 1
@@ -82,8 +82,8 @@ funcc = 7
 # ------------------------------------------------------------------------------
 
 # GGA_X_PBE + GGA_C_PBE (PBE)
-# funcx = 101
-# funcc = 130
+funcx = 101
+funcc = 130
 
 # GGA_X_PBE_SOL + GGA_C_PBE_SOL (PBEsol)
 # funcx = 116
@@ -138,9 +138,9 @@ auxbasis_name = 'def2-universal-jfit'
 # xyzFilename = 'Zn_dimer.xyz'
 # xyzFilename = 'TPP.xyz'
 # xyzFilename = 'Zn_TPP.xyz'
-xyzFilename = 'H2O.xyz'
+# xyzFilename = 'H2O.xyz'
 
-# xyzFilename = 'Caffeine.xyz'
+xyzFilename = 'Caffeine.xyz'
 # xyzFilename = 'Serotonin.xyz'
 # xyzFilename = 'Cholesterol.xyz'
 # xyzFilename = 'C60.xyz'
@@ -150,7 +150,6 @@ xyzFilename = 'H2O.xyz'
 # xyzFilename = 'Ubiquitin.xyz'
 
 ### 1D Carbon Alkanes
-# xyzFilename = 'Ethane.xyz'
 # xyzFilename = 'Decane_C10H22.xyz'
 # xyzFilename = 'Icosane_C20H42.xyz'
 # xyzFilename = 'Tetracontane_C40H82.xyz'
@@ -202,7 +201,7 @@ mf.init_guess = 'minao'
 dmat_init = mf.init_guess_by_minao(molPySCF)
 # mf.init_guess = 'atom'
 # dmat_init = mf.init_guess_by_atom(molPySCF)
-mf.max_cycle = 1
+mf.max_cycle = 35
 mf.conv_tol = 1e-7
 mf.grids.level = 3
 # print('begin df build')
