@@ -98,7 +98,7 @@ from .df_algo10_helpers import pack_basis_arrays
 from .df_algo11_helpers import _lpt_bins
 from .rys_helpers import Roots
 
-__all__ = ['Plan4c2e', 'SCHEMES', 'build_plan', 'direct_jk', 'store_size_gb', 'store_integrals', 'stored_jk']
+__all__ = ['Plan4c2e', 'SCHEMES', 'build_plan', 'restrict_pairs', 'direct_jk', 'store_size_gb', 'store_integrals', 'stored_jk']
 
 TWO_PI_52 = 2.0 * np.pi ** 2.5
 SQRT_PI_HALF = 0.5 * math.sqrt(math.pi)
@@ -953,7 +953,9 @@ def _shell_dmax(dmat, sh_off, sh_nbf):
 @njit(parallel=True, cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False)
 def _direct_pass(bin_off, bin_items, Q, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
                  sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom, dec, dirn, boys,
-                 lmax, scheme, dmat, dsh, dmax, threshold, with_k):
+                 lmax, scheme, dmat, dsh, dmax, threshold, with_k, pair_group, quartet_mode):
+    # quartet_mode 0: every quartet; 1: only quartets whose two shell pairs carry the same label
+    # pair_group; 2: only quartets whose pairs carry different labels.
     nbins = bin_off.shape[0] - 1
     nbf = dmat.shape[0]
     npair = Q.shape[0]
@@ -978,6 +980,10 @@ def _direct_pass(bin_off, bin_items, Q, pair_sh, pair_pp0, pair_ppn, pair_ab, pp
                 qq = qi * Q[j]
                 if qq * dlim < threshold:
                     break
+                if quartet_mode != 0:
+                    same = pair_group[i] == pair_group[j]
+                    if (quartet_mode == 1 and not same) or (quartet_mode == 2 and same):
+                        continue
                 Z = pair_sh[j, 0]
                 W = pair_sh[j, 1]
                 dm = max(dxy4, 4.0 * dsh[Z, W])
@@ -1233,17 +1239,61 @@ def _density_bounds(plan, dmat):
     return dsh, float(dsh.max()) if dsh.size else 0.0
 
 
-def direct_jk(plan, dmat, with_k=True, threshold=None):
+_QUARTET_MODES = {'all': 0, 'same': 1, 'cross': 2}
+
+
+def restrict_pairs(plan, shell_groups):
+    """
+    Keep only the shell pairs of ``plan`` whose two shells carry the same label in
+    ``shell_groups`` (one integer per shell), and remember the label of every kept pair.
+
+    The Coulomb matrix of a density matrix that is block-diagonal in the groups then costs only
+    the quartets between pairs within groups (subsystem DFT and frozen-density embedding in the
+    monomolecular basis expansion); the ``quartets`` argument of :func:`direct_jk` selects the
+    quartets within a group or between different groups. Stored integrals are discarded.
+    """
+    groups = np.ascontiguousarray(shell_groups, dtype=np.int64)
+    if groups.shape[0] != plan.nshells:
+        raise ValueError('shell_groups must give one label per shell.')
+    keep = groups[plan.pair_sh[:, 0]] == groups[plan.pair_sh[:, 1]]
+    plan.Q = np.ascontiguousarray(plan.Q[keep])
+    plan.pair_sh = np.ascontiguousarray(plan.pair_sh[keep])
+    plan.pair_pp0 = np.ascontiguousarray(plan.pair_pp0[keep])
+    plan.pair_ppn = np.ascontiguousarray(plan.pair_ppn[keep])
+    plan.pair_ab = np.ascontiguousarray(plan.pair_ab[keep])
+    plan.npairs = int(plan.Q.shape[0])
+    plan.pair_group = np.ascontiguousarray(groups[plan.pair_sh[:, 0]])
+    plan.values = None
+    plan.store_dense = None
+    plan._bins = {}
+    plan.__dict__.pop('direct_cost', None)
+    return plan
+
+
+def direct_jk(plan, dmat, with_k=True, threshold=None, quartets='all'):
     """
     Coulomb and (``with_k``) exchange matrices of a symmetric density matrix ``dmat``
     (Cartesian AO basis), ``J_ab = sum_cd (ab|cd) D_cd`` and ``K_ac = sum_bd (ab|cd) D_bd``,
     with integrals evaluated on the fly. Returns ``(J, K)``, or ``J`` when ``with_k`` is False.
+
+    ``quartets`` restricts the shell quartets for a plan whose pairs carry group labels
+    (:func:`restrict_pairs`): ``'same'`` keeps the quartets whose two pairs belong to one
+    group, ``'cross'`` those whose pairs belong to different groups, ``'all'`` (default) both.
     """
     dmat = np.ascontiguousarray(dmat, dtype=np.float64)
     thr = plan.threshold if threshold is None else float(threshold)
+    if quartets not in _QUARTET_MODES:
+        raise ValueError(f"quartets must be one of {sorted(_QUARTET_MODES)}.")
+    mode = _QUARTET_MODES[quartets]
+    pair_group = getattr(plan, 'pair_group', None)
+    if pair_group is None:
+        if mode != 0:
+            raise ValueError("quartets='same'/'cross' needs a plan with group labels (restrict_pairs).")
+        pair_group = np.zeros(1, dtype=np.int64)
     bin_off, bin_items = _direct_bins(plan)
     dsh, dmax = _density_bounds(plan, dmat)
-    H, G = _direct_pass(bin_off, bin_items, plan.Q, *_kernel_args(plan), dmat, dsh, dmax, thr, bool(with_k))
+    H, G = _direct_pass(bin_off, bin_items, plan.Q, *_kernel_args(plan), dmat, dsh, dmax, thr, bool(with_k),
+                        pair_group, mode)
     J, K = _reduce(H, G, bool(with_k))
     return (J, K) if with_k else J
 

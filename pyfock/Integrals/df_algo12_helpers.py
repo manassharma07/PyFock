@@ -1217,52 +1217,70 @@ def _J_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_nc
 # ----------------------------------------------------------------------------
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
 def _branches_to_atoms(branch_mom, branch_center, atom_coords, atom_shell_off, atom_shells, atom_lmax,
-                       aux_l, ff, any_ff, lmax, n_big, l_aux_max, pair_off_tab, ent_LM, ent_coef, sign_big):
+                       aux_l, ff, any_ff, lmax, n_big, l_aux_max, pair_off_tab, ent_LM, ent_coef, sign_big, nthreads):
     """
     gamma direction: local expansions ``L_K[lm]`` (``l <= l_K``) at every auxiliary shell's
-    atom from the moments of all its far-field branches.  The branch moments are first
-    contracted with the coupling table, ``Y[b, lm, LM] = sum_jk (-1)^j A^{LM}_{lm,jk} M_b[jk]``,
+    atom from the moments of all its far-field branches.  The moments of a branch are first
+    contracted with the coupling table, ``Y[lm, LM] = sum_jk (-1)^j A^{LM}_{lm,jk} M_b[jk]``,
     so that every branch/atom pair only costs one contraction with the irregular harmonics
-    of the branch-atom vector.  Returns ``(nsh_aux, (l_aux_max+1)^2)``.
+    of the branch-atom vector.
+
+    The branches are the outer loop: ``Y`` of one branch (58 kB for lmax = 12) stays in the
+    cache while the atoms are visited, and every thread accumulates into its own copy of the
+    result.  The other loop order needs ``Y`` of all branches at once (55 MB for 100 water
+    molecules) and reads all of it for every atom, which is limited by the memory bandwidth.
+    Returns ``(nsh_aux, (l_aux_max+1)^2)``.
     """
     natoms = atom_coords.shape[0]
     n_branches = branch_mom.shape[0]
     nsh_aux = aux_l.shape[0]
     n_small = (l_aux_max + 1) * (l_aux_max + 1)
     n_irr = (lmax + l_aux_max + 1) * (lmax + l_aux_max + 1)
-    Y = np.zeros((n_branches, n_small, n_irr))
-    for b in prange(n_branches):
-        for lm in range(n_small):
-            for jk in range(n_big):
-                v = sign_big[jk] * branch_mom[b, jk]
-                if v == 0.0:
-                    continue
-                pidx = lm * n_big + jk
-                for e in range(pair_off_tab[pidx], pair_off_tab[pidx + 1]):
-                    Y[b, lm, ent_LM[e]] += ent_coef[e] * v
-    L_K = np.zeros((nsh_aux, n_small))
-    for A in prange(natoms):
+    L_thr = np.zeros((nthreads, nsh_aux, n_small))
+    for tid in prange(nthreads):
+        Y = np.zeros((n_small, n_irr))
         IR = np.zeros(n_irr)
         V = np.zeros(n_small)
-        lA = atom_lmax[A]
-        nsA = (lA + 1) * (lA + 1)
-        nirrA = (lmax + lA + 1) * (lmax + lA + 1)
-        for b in range(n_branches):
-            if not any_ff[b, A]:
+        L_t = L_thr[tid]
+        for b in range(tid, n_branches, nthreads):
+            empty = True
+            for lm in range(n_small):
+                for LM in range(n_irr):
+                    Y[lm, LM] = 0.0
+                for jk in range(n_big):
+                    v = sign_big[jk] * branch_mom[b, jk]
+                    if v == 0.0:
+                        continue
+                    empty = False
+                    pidx = lm * n_big + jk
+                    for e in range(pair_off_tab[pidx], pair_off_tab[pidx + 1]):
+                        Y[lm, ent_LM[e]] += ent_coef[e] * v
+            if empty:
                 continue
-            mp.irregular_harmonics(branch_center[b, 0] - atom_coords[A, 0], branch_center[b, 1] - atom_coords[A, 1],
-                                   branch_center[b, 2] - atom_coords[A, 2], lmax + lA, IR)
-            for lm in range(nsA):
-                s = 0.0
-                for LM in range(nirrA):
-                    s += IR[LM] * Y[b, lm, LM]
-                V[lm] = s
-            for s_ in range(atom_shell_off[A], atom_shell_off[A + 1]):
-                K = atom_shells[s_]
-                if ff[b, K]:
-                    nK = (aux_l[K] + 1) * (aux_l[K] + 1)
-                    for lm in range(nK):
-                        L_K[K, lm] += V[lm]
+            for A in range(natoms):
+                if not any_ff[b, A]:
+                    continue
+                lA = atom_lmax[A]
+                mp.irregular_harmonics(branch_center[b, 0] - atom_coords[A, 0], branch_center[b, 1] - atom_coords[A, 1],
+                                       branch_center[b, 2] - atom_coords[A, 2], lmax + lA, IR)
+                nsA = (lA + 1) * (lA + 1)
+                nirrA = (lmax + lA + 1) * (lmax + lA + 1)
+                for lm in range(nsA):
+                    s = 0.0
+                    for LM in range(nirrA):
+                        s += IR[LM] * Y[lm, LM]
+                    V[lm] = s
+                for s_ in range(atom_shell_off[A], atom_shell_off[A + 1]):
+                    K = atom_shells[s_]
+                    if ff[b, K]:
+                        nK = (aux_l[K] + 1) * (aux_l[K] + 1)
+                        for lm in range(nK):
+                            L_t[K, lm] += V[lm]
+    L_K = np.zeros((nsh_aux, n_small))
+    for t in range(nthreads):
+        for K in range(nsh_aux):
+            for lm in range(n_small):
+                L_K[K, lm] += L_thr[t, K, lm]
     return L_K
 
 
@@ -1351,7 +1369,7 @@ def _gamma_far_field(L_K, aux_mom, aux_off, aux_nbf, aux_l, naux):
 # Python drivers
 # ----------------------------------------------------------------------------
 def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold, strict_schwarz,
-               sao=False, max_memory_gb=None, ncores=None, options=None):
+               sao=False, max_memory_gb=None, ncores=None, options=None, shell_groups=None):
     """
     Screen, classify (near/far field), evaluate the near-field row blocks (within the
     memory budget) and the far-field moments.  Arguments as in :func:`_plan_metadata`.
@@ -1361,7 +1379,7 @@ def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshol
     DFAlgo12Plan
     """
     plan = _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold,
-                          strict_schwarz, sao, max_memory_gb, ncores, options)
+                          strict_schwarz, sao, max_memory_gb, ncores, options, shell_groups)
     t0 = timer()
     plan.values = np.zeros(plan.n_elements_cached, dtype=np.float64)
     if plan.work_build.size:
@@ -1375,7 +1393,7 @@ def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshol
 
 
 def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold, strict_schwarz,
-                   sao=False, max_memory_gb=None, ncores=None, options=None):
+                   sao=False, max_memory_gb=None, ncores=None, options=None, shell_groups=None):
     """
     Everything except the near-field integral values: screening, the branch geometry and the
     near/far classification, the profitability rule, the near-field column map, the far-field
@@ -1395,6 +1413,11 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     max_memory_gb : float or None              budget for the cached near-field blocks; None = all
     ncores : int or None                       threads (defaults to numba.get_num_threads())
     options : dict or None                     overrides of :data:`DEFAULT_OPTIONS`
+    shell_groups : (nshells,) int array or None
+        Group label of every shell of ``basis``. When given, only shell pairs within a group
+        are part of the plan: ``gamma`` and ``J`` are then those of a density matrix that is
+        block-diagonal in the groups (subsystem DFT in the monomolecular basis expansion,
+        :mod:`pyfock.sDFT`), and every per-pair array of the plan has one entry per such pair.
 
     Returns
     -------
@@ -1444,7 +1467,26 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     plan.Q_aux = np.array([sq2[k0:k0 + nk].max() for k0, nk in zip(plan.aux_off, plan.aux_nbf)], dtype=np.float64)
 
     nsh = plan.shell_off.shape[0]
-    pair_I, pair_J = np.tril_indices(nsh)
+    if shell_groups is None:
+        pair_I, pair_J = np.tril_indices(nsh)
+    else:
+        groups = np.asarray(shell_groups, dtype=np.int64)
+        if groups.shape[0] != nsh:
+            raise ValueError('shell_groups must give one group per shell of the basis')
+        # the same (I >= J, row-major) order as tril_indices, restricted to pairs within a group
+        pair_I, pair_J = [], []
+        order = np.argsort(groups, kind='stable')
+        bounds = np.flatnonzero(np.diff(groups[order])) + 1
+        for members in np.split(order, bounds):
+            members = np.sort(members)
+            ii, jj = np.tril_indices(members.shape[0])
+            pair_I.append(members[ii])
+            pair_J.append(members[jj])
+        pair_I = np.concatenate(pair_I) if pair_I else np.zeros(0, dtype=np.int64)
+        pair_J = np.concatenate(pair_J) if pair_J else np.zeros(0, dtype=np.int64)
+        srt = np.lexsort((pair_J, pair_I))
+        pair_I = pair_I[srt]
+        pair_J = pair_J[srt]
     plan.pair_I = np.ascontiguousarray(pair_I, dtype=np.int64)
     plan.pair_J = np.ascontiguousarray(pair_J, dtype=np.int64)
     npairs = plan.pair_I.shape[0]
@@ -1729,7 +1771,7 @@ def gamma_from_plan(plan, dmat, timings=None, ff_mode=0):
     t1 = timer()
     L_K = _branches_to_atoms(branch_mom, plan.branch_center, plan.atom_coords, plan.atom_shell_off, plan.atom_shells,
                              plan.atom_lmax, plan.aux_l, plan.ff, plan.any_ff, plan.lmax, plan.n_big, plan.l_aux_max,
-                             pair_off_tab, ent_LM, ent_coef, plan.sign_big)
+                             pair_off_tab, ent_LM, ent_coef, plan.sign_big, int(numba.get_num_threads()))
     gamma += _gamma_far_field(L_K, plan.aux_mom, plan.aux_off, plan.aux_nbf, plan.aux_l, plan.naux)
     if timings is not None:
         timings['gamma_pairs'] = timings.get('gamma_pairs', 0.0) + (t1 - t0)
