@@ -142,6 +142,8 @@
 - ✅ **XC integration grids**: Treutler-Ahlrichs radial and Lebedev angular grids with region-wise angular pruning and Becke partitioning (levels 0-9), built by a parallel Numba kernel that screens the partitioning (the grid of a 139-water cluster, 4.7 million points, in 7 s on 4 cores) or on the GPU (same grid); numgrid grids remain available as an alternative scheme
 - ✅ **SANO initial guess**: superposition of atomic natural-orbital densities (ANO-RCC-MB natural orbitals projected onto the calculation basis, no atomic SCF needed) as the default SCF starting point; it roughly halves the number of SCF iterations relative to the core-Hamiltonian guess and prunes the XC grid accurately
 - ✅ **Extrapolated starting densities in geometry optimizations**: `density_guess='extrapolate'` in the ASE calculator carries the converged densities of the last steps along with the atoms and extrapolates them to the new geometry (adapting the density projection/extrapolation code contributed by Prof. Vincenzo Barone), for 16-18 % fewer SCF iterations along the same optimization path
+- ✅ **Frozen-density embedding (FDE)**: an active subsystem in the frozen density of an environment, with freeze-and-thaw cycles, about thirty kinetic-energy functionals for the non-additive kinetic term (LC94/PW91k, TF, APBEK, TW02, ...), LDA, GGA, meta-GGA and global hybrid functionals for the subsystems, monomolecular or supermolecular basis expansion, with or without density fitting; the embedding potential is saved for wave-function-in-DFT calculations with other programs (`pyfock.FDE`, [docs/fde_sdft.md](docs/fde_sdft.md))
+- ✅ **Subsystem DFT (sDFT)**: every molecule of a cluster as a subsystem embedded in all the others, all relaxed together in parallel, with LDA, GGA, meta-GGA and global hybrid functionals; a fast surrogate for Kohn-Sham DFT of molecular clusters (`pyfock.sDFT`)
 - ✅ **Cross-Platform**: Works on Linux, macOS, and Windows
 
 ## Installation
@@ -688,6 +690,41 @@ On a 47-water cluster (def2-SVP, 1175 basis functions, 1.28 million grid points,
 XC term takes 0.29 s instead of 6.3 s (PBE), 0.27 s instead of 3.9 s (LDA) and 0.69 s instead of
 16.5 s (r2SCAN); see [docs/xc_algo3.md](docs/xc_algo3.md) for the design, the validation and the
 single-core, cache-mode and gradient numbers.
+
+### Frozen-Density Embedding and Subsystem DFT
+
+`FDE` solves an active subsystem in the frozen density of an environment (optionally relaxing the
+two against each other in freeze-and-thaw cycles) and stores the embedding potential for
+wave-function-in-DFT calculations with other programs; `sDFT` treats every molecule of a cluster
+as a subsystem embedded in all the others and relaxes them together. Both integrate all grid terms
+on one grid of the whole system with the `XC_algo=3` kernels, fit the total density with
+`DF_algo=12` (or use four-center integrals, `isDF = False`), and take the non-additive kinetic
+energy from a kinetic-energy functional (`kedf`, LC94 by default; `pyfock.XC.kinetic` has 29 of
+them with LibXC's IDs). Closed-shell subsystems on the CPU; LDA, GGA, meta-GGA and global hybrid
+(B3LYP, PBE0) functionals for the subsystems in both, with the exact exchange of a hybrid
+subsystem density-fitted on its own atoms.
+
+```python
+from pyfock import Basis, FDE, Mol, sDFT
+
+fde = FDE(mol, basis, active_atoms=range(24), xc='PBE', kedf='LC94', ncores=8)
+# FDE(..., xc='PBE0', xc_env='PBE'): a hybrid for the active subsystem, a GGA for the environment
+fde.fat_cycles = 3                    # freeze-and-thaw cycles (0, the default: frozen environment)
+energy, dmat_active = fde.scf()       # also writes the embedding potential (embdpot.npz, embdpot)
+vemb = fde.embedding_potential_matrix('pyscf')    # or 'turbomole': the matrix in their basis functions
+
+sdft = sDFT(mol, basis, xc='PBE', kedf='LC94', ncores=8)     # one subsystem per molecule
+energy, dmats = sdft.scf()
+```
+
+`basis_expansion='supermolecular'` gives every subsystem the basis functions of all atoms.
+On four cores of a laptop, sDFT of 100 water molecules (def2-SVP, 2500 basis functions) takes 22 s,
+as much as 156 Kohn-Sham calculations of one molecule, and FDE of caffeine in 51 water molecules
+32 s (23 s with the density of the water from sDFT) against 58 s for Kohn-Sham DFT of the whole
+system; with PBE0 for the caffeine in 22 PBE water molecules FDE takes 12 s against 89 s for a PBE0
+Kohn-Sham calculation of the whole system. See [docs/fde_sdft.md](docs/fde_sdft.md) for the method, the basis-function conventions of
+the stored potential, the validation, how close sDFT is to Kohn-Sham DFT, and the timings, and
+`examples/ex49` to `ex53`.
 
 ### Analytical Forces & Geometry Optimization
 
