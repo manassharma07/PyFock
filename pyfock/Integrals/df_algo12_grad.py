@@ -893,7 +893,7 @@ def grad_contract(plan, dmat, df_coeff, threshold_grad=1e-11, timings=None, near
     L_K1 = a12._branches_to_atoms(branch_mom, plan.branch_center, plan.atom_coords, plan.atom_shell_off,
                                   plan.atom_shells, plan.atom_lmax + 1, plan.aux_l + 1, plan.ff,
                                   plan.any_ff, plan.lmax, plan.n_big, plan.l_aux_max + 1,
-                                  pair_off_tab, ent_LM, ent_coef, plan.sign_big)
+                                  pair_off_tab, ent_LM, ent_coef, plan.sign_big, int(numba.get_num_threads()))
     grad_aux = _aux_far_grad(shell_mom, np.ascontiguousarray(L_K1), plan.aux_l, plan.aux_atom_mol, natoms,
                              pair_off_tab, ent_LM, ent_coef, plan.n_big)
     if timings is not None:
