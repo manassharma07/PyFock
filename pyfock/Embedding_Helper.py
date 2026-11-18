@@ -1,0 +1,634 @@
+"""
+Shared machinery of the embedding modules :mod:`pyfock.FDE` (frozen-density embedding) and
+:mod:`pyfock.sDFT` (subsystem DFT): partitioning of a molecule into subsystems, subsystem
+molecules and basis sets, the starting density, the density-fitted and the four-center Coulomb
+terms of a density that is a sum of subsystem densities, DIIS, and the conversion of AO
+matrices to the conventions of other programs (for exporting the embedding potential).
+"""
+from timeit import default_timer as timer
+
+import numpy as np
+import scipy.linalg
+from scipy.linalg.blas import dtrsv
+
+from . import Integrals
+from . import Guess
+from .Basis import Basis
+from .Data import Data
+from .Mol import Mol
+from .Integrals import df_algo11_exchange as df11x
+from .Integrals import df_algo11_helpers as df11
+from .Integrals import df_algo12_helpers as df12
+from .Integrals import jk_4c2e
+
+__all__ = ['detect_subsystems', 'basis_blocks', 'submolecule', 'atomic_guess', 'nuclear_repulsion',
+           'nuclear_repulsion_between', 'OrbitalSpace', 'DIIS', 'schwarz_factors', 'DensityFit', 'FourCenterCoulomb',
+           'ao_transformation', 'convert_ao_matrix', 'write_turbomole_matrix']
+
+
+# ---------------------------------------------------------------------------------------
+# Subsystems
+# ---------------------------------------------------------------------------------------
+def detect_subsystems(mol, bond_scale=1.25):
+    """
+    Split a molecule into its covalently bound fragments.
+
+    Two atoms are bonded when their distance is below ``bond_scale`` times the sum of their
+    covalent radii; the subsystems are the connected components of that graph (for a water
+    cluster: one subsystem per molecule).
+
+    Returns
+    -------
+    list of list of int
+        Atom indices of every subsystem, each sorted, the subsystems in the order of their
+        first atom.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+    natoms = int(mol.natoms)
+    if natoms == 0:
+        return []
+    numbers = np.asarray(mol.element_numbers(), dtype=np.int64)
+    radii = np.empty(natoms)
+    for i, z in enumerate(numbers):
+        try:
+            radii[i] = float(Data.covalentRadius[int(z)])
+        except (ValueError, IndexError):
+            radii[i] = 1.5
+    radii[radii <= 0.0] = 0.4
+    coords = np.asarray(mol.coords, dtype=np.float64).reshape(-1, 3)
+    pairs = cKDTree(coords).query_pairs(2.0 * float(radii.max()) * bond_scale, output_type='ndarray')
+    if pairs.shape[0]:
+        d = np.linalg.norm(coords[pairs[:, 0]] - coords[pairs[:, 1]], axis=1)
+        pairs = pairs[d < bond_scale * (radii[pairs[:, 0]] + radii[pairs[:, 1]])]
+    graph = coo_matrix((np.ones(pairs.shape[0]), (pairs[:, 0], pairs[:, 1])), shape=(natoms, natoms))
+    ncomp, labels = connected_components(graph, directed=False)
+    order = np.argsort([int(np.flatnonzero(labels == c)[0]) for c in range(ncomp)])
+    return [[int(i) for i in np.flatnonzero(labels == c)] for c in order]
+
+
+def basis_blocks(basis_string, species):
+    """
+    The basis-set (and ECP) blocks of the elements ``species`` taken from a basis-set string in
+    TURBOMOLE format, one block per element. Building a :class:`pyfock.Basis` from this short
+    string instead of the per-atom string of a large molecule keeps the parsing cheap.
+    """
+    wanted = {str(s).lower() for s in species}
+    text = ''
+    ecp_text = ''
+    seen = set()
+    for block in Basis._readTurbomoleBlocks(basis_string):
+        words = block['header'].split()
+        if not words or words[0].lower() not in wanted:
+            continue
+        is_ecp = block['section'] == 'ecp' or 'ecp' in block['header'].lower()
+        key = (words[0].lower(), is_ecp)
+        if key in seen:
+            continue
+        seen.add(key)
+        if is_ecp:
+            ecp_text += Basis._turbomoleBlockToString(block)
+        else:
+            text += Basis._turbomoleBlockToString(block)
+    if ecp_text:
+        text += '\n$ecp' + ecp_text
+    return text
+
+
+def basis_text(species, basis_name):
+    """
+    Basis-set string (TURBOMOLE format, one block per element) of the basis set ``basis_name`` for
+    the elements ``species``, read once per element. ``Basis.load(mol=...)`` reads the file once
+    per atom, which takes seconds for a few hundred atoms.
+    """
+    wanted = sorted({str(s) for s in species})
+    return basis_blocks(''.join(Basis.load(atom=sp, basis_name=basis_name) for sp in wanted), wanted)
+
+
+def _atom_label(mol, i, ghost=False):
+    if ghost or str(mol.atomicSpecies[i]).lower() == 'ghost':
+        return 'Ghost-' + str(mol.basisSpecies[i])
+    return str(mol.atomicSpecies[i])
+
+
+def submolecule(mol, atoms, charge=0, basis_string=None, ghost_atoms=()):
+    """
+    The molecule made of the atoms ``atoms`` of ``mol`` (in that order), optionally followed by
+    nothing else but with the atoms ``ghost_atoms`` of ``mol`` kept as ghost atoms (basis
+    functions without nuclei or electrons) at their positions in the atom order of ``mol``.
+
+    With ``ghost_atoms`` the returned molecule has all atoms ``sorted(atoms + ghost_atoms)`` in
+    the order of ``mol``, so that its basis is the basis of that whole set (supermolecular basis
+    expansion). ``basis_string`` (TURBOMOLE format, see :func:`basis_blocks`) defines the basis
+    attached to the molecule as ``mol.basis``.
+    """
+    ghost_atoms = set(int(i) for i in ghost_atoms)
+    real = [int(i) for i in atoms]
+    if ghost_atoms:
+        order = sorted(set(real) | ghost_atoms)
+    else:
+        order = real
+    atom_list = []
+    for i in order:
+        atom_list.append([_atom_label(mol, i, ghost=(i in ghost_atoms and i not in real)),
+                          float(mol.coords[i][0]), float(mol.coords[i][1]), float(mol.coords[i][2])])
+    basis = None if basis_string is None else {'all': basis_string}
+    sub = Mol(atoms=atom_list, charge=0, basis=basis)
+    # a positive charge removes electrons (the electron count of an ECP basis is already applied)
+    sub.charge = int(charge)
+    sub.nelectrons = int(sub.nelectrons) - int(charge)
+    return sub
+
+
+def nuclear_repulsion(mol):
+    """Nuclear repulsion energy of a molecule (ghost atoms carry no charge)."""
+    Z = np.asarray(mol.Zcharges, dtype=np.float64)
+    R = np.asarray(mol.coordsBohrs, dtype=np.float64).reshape(-1, 3)
+    e = 0.0
+    for i in range(R.shape[0] - 1):
+        if Z[i] == 0.0:
+            continue
+        d = np.sqrt(((R[i + 1:] - R[i]) ** 2).sum(axis=1))
+        e += Z[i] * float(np.sum(Z[i + 1:] / d))
+    return e
+
+
+def nuclear_repulsion_between(mol_a, mol_b):
+    """Repulsion energy between the nuclei of two molecules."""
+    Za = np.asarray(mol_a.Zcharges, dtype=np.float64)
+    Zb = np.asarray(mol_b.Zcharges, dtype=np.float64)
+    Ra = np.asarray(mol_a.coordsBohrs, dtype=np.float64).reshape(-1, 3)
+    Rb = np.asarray(mol_b.coordsBohrs, dtype=np.float64).reshape(-1, 3)
+    e = 0.0
+    for i in range(Ra.shape[0]):
+        if Za[i] == 0.0:
+            continue
+        d = np.sqrt(((Rb - Ra[i]) ** 2).sum(axis=1))
+        ok = (Zb != 0.0) & (d > 1e-10)
+        e += Za[i] * float(np.sum(Zb[ok] / d[ok]))
+    return e
+
+
+# ---------------------------------------------------------------------------------------
+# Starting density
+# ---------------------------------------------------------------------------------------
+_ATOM_GUESS_CACHE = {}
+
+
+def atomic_guess(mol, basis, basis_string=None):
+    """
+    Superposition of spherically averaged atomic densities: every atom gets the density of its
+    free atom (:func:`pyfock.Guess.sano_dmat` of the single atom in its own basis functions),
+    so the matrix is block-diagonal in the atoms and costs one small calculation per element.
+    Ghost atoms get no density.
+
+    Returns the density matrix in the CAO representation; falls back to an empty block for
+    elements without tabulated atomic orbitals (the first diagonalization then fills them).
+    """
+    if basis_string is None:
+        basis_string = basis.basisSet
+    nbf = basis.bfs_nao
+    dmat = np.zeros((nbf, nbf))
+    bf_atoms = np.asarray(basis.bfs_atoms, dtype=np.int64)
+    first = np.searchsorted(bf_atoms, np.arange(mol.natoms), side='left')
+    last = np.searchsorted(bf_atoms, np.arange(mol.natoms), side='right')
+    blocks = {}
+    ecp_core = getattr(mol, 'ecp_core_electrons', [0] * mol.natoms)
+    for i in range(mol.natoms):
+        if str(mol.atomicSpecies[i]).lower() == 'ghost' or mol.Zcharges[i] == 0:
+            continue
+        sp = str(mol.basisSpecies[i])
+        n = int(last[i] - first[i])
+        key = (sp.lower(), n, int(ecp_core[i]))
+        if key not in blocks:
+            cache_key = key + (hash(basis_blocks(basis_string, [sp])),)
+            if cache_key not in _ATOM_GUESS_CACHE:
+                try:
+                    atom = Mol(atoms=[[sp, 0.0, 0.0, 0.0]], basis={'all': basis_blocks(basis_string, [sp])})
+                    d, _ = Guess.sano_dmat(atom, atom.basis)
+                    if d.shape[0] != n:
+                        d = None
+                except Exception:
+                    d = None
+                _ATOM_GUESS_CACHE[cache_key] = d
+            blocks[key] = _ATOM_GUESS_CACHE[cache_key]
+        d = blocks[key]
+        if d is not None:
+            dmat[first[i]:last[i], first[i]:last[i]] = d
+    return dmat
+
+
+# ---------------------------------------------------------------------------------------
+# Linear algebra of one subsystem
+# ---------------------------------------------------------------------------------------
+class OrbitalSpace:
+    """
+    The orbital space of one subsystem: overlap, orthogonalizer and the Cartesian <-> spherical
+    transformations. Kohn-Sham matrices are assembled in the Cartesian (CAO) representation and
+    diagonalized in the *working* representation, which is the spherical (SAO) one when ``sao``
+    is set and the Cartesian one otherwise.
+    """
+
+    def __init__(self, basis, S, sao=False, lindep=1e-7):
+        self.basis = basis
+        self.sao = bool(sao)
+        self.S_cao = S
+        self.S = basis.cart2sph_operator_blockwise(S) if self.sao else S
+        w, v = scipy.linalg.eigh(self.S)
+        keep = w > lindep
+        self.X = np.ascontiguousarray(v[:, keep] / np.sqrt(w[keep]))
+        self.n = int(self.S.shape[0])
+        self._s2c = None
+        self._c2s = None
+
+    def work(self, A_cao):
+        """Operator matrix: CAO -> working representation."""
+        return self.basis.cart2sph_operator_blockwise(A_cao) if self.sao else A_cao
+
+    def density_to_cao(self, D_work):
+        return self.basis.sph2cart_dmat_blockwise(D_work) if self.sao else D_work
+
+    def density_to_work(self, D_cao):
+        if not self.sao:
+            return D_cao
+        if self._s2c is None:
+            self._s2c = self.basis.sph2cart_basis()
+        return self._s2c.T @ D_cao @ self._s2c
+
+    def diagonalize(self, F_work, nocc):
+        """Orbital energies, coefficients (working representation) and the closed-shell density matrix."""
+        Fo = self.X.T @ F_work @ self.X
+        eps, c = scipy.linalg.eigh(Fo, driver='evd')
+        C = self.X @ c
+        Cocc = C[:, :nocc]
+        return eps, C, 2.0 * (Cocc @ Cocc.T)
+
+    def diis_error(self, F_work, D_work):
+        FDS = F_work @ D_work @ self.S
+        return self.X.T @ (FDS - FDS.T) @ self.X
+
+    def density_factor(self, C_work, nocc):
+        """``L`` (CAO, ``nocc`` columns) with ``L L^T`` the closed-shell density matrix of the
+        orbitals ``C_work`` (working representation)."""
+        L = np.sqrt(2.0) * C_work[:, :nocc]
+        if not self.sao:
+            return np.ascontiguousarray(L)
+        if self._c2s is None:
+            self._c2s = self.basis.cart2sph_basis()
+        return np.ascontiguousarray(self._c2s.T @ L)
+
+
+class DIIS:
+    """Pulay's direct inversion in the iterative subspace for Kohn-Sham matrices (or any arrays)."""
+
+    def __init__(self, space=6):
+        self.space = int(space)
+        self.F = []
+        self.e = []
+
+    def reset(self):
+        self.F = []
+        self.e = []
+
+    def extrapolate(self, F, err):
+        self.F.append(np.array(F, copy=True))
+        self.e.append(np.array(err, copy=True).ravel())
+        if len(self.F) > self.space:
+            self.F.pop(0)
+            self.e.pop(0)
+        n = len(self.F)
+        if n == 1:
+            return F
+        B = np.zeros((n + 1, n + 1))
+        B[-1, :] = -1.0
+        B[:, -1] = -1.0
+        B[-1, -1] = 0.0
+        for i in range(n):
+            for j in range(i + 1):
+                B[i, j] = B[j, i] = float(np.dot(self.e[i], self.e[j]))
+        rhs = np.zeros(n + 1)
+        rhs[-1] = -1.0
+        try:
+            c = scipy.linalg.solve(B, rhs)
+        except (scipy.linalg.LinAlgError, ValueError):
+            self.F = self.F[-1:]
+            self.e = self.e[-1:]
+            return F
+        if not np.all(np.isfinite(c)):
+            self.F = self.F[-1:]
+            self.e = self.e[-1:]
+            return F
+        out = c[0] * self.F[0]
+        for i in range(1, n):
+            out = out + c[i] * self.F[i]
+        return out
+
+
+# ---------------------------------------------------------------------------------------
+# Coulomb term with density fitting
+# ---------------------------------------------------------------------------------------
+def schwarz_factors(basis):
+    """``sqrt(|(ij|ij)|)`` for all pairs of functions of a basis (Schwarz screening)."""
+    return np.sqrt(np.abs(Integrals.schwarz_helpers.eri_4c2e_diag(basis)))
+
+
+def density_factor(dmat, tol=1e-10):
+    """
+    ``L`` with ``dmat ~= L L^T`` for a density matrix that does not come from orbitals (a starting
+    density, a density given by the user): the eigenvectors with positive occupation.
+    """
+    occ, vec = scipy.linalg.eigh(0.5 * (dmat + dmat.T), check_finite=False)
+    keep = occ > tol * max(1.0, float(occ.max()))
+    return np.ascontiguousarray(vec[:, keep] * np.sqrt(occ[keep]))
+
+
+class FittedExchange:
+    """
+    Exact exchange of one subsystem by density fitting (RI-K), for global hybrid functionals:
+
+        K_ij = sum_kl D_kl (ik|jl) ~= sum_PQ (ik|P) [(P|Q)^-1]_PQ (Q|jl) D_kl,
+
+    with the orbital pairs and the auxiliary functions of that subsystem only (the exchange of a
+    subsystem involves no other density), exactly as a calculation of the subsystem alone would
+    fit it. The three-center integrals are the shell-pair blocks of DF_algo=11, orthonormalized in
+    the fit metric once (:mod:`pyfock.Integrals.df_algo11_exchange`); every SCF iteration is a half
+    transformation with the occupied orbitals. All blocks are kept in memory:
+    ``(number of significant function pairs) x (auxiliary functions) x 8`` bytes, twice that when
+    the partner-ordered copy is stored.
+    """
+
+    def __init__(self, basis, auxbasis, sqrt_ints4c2e_diag, sao=False, threshold_schwarz=1e-9, strict_schwarz=True,
+                 verbose=True):
+        t0 = timer()
+        metric = Integrals.mmd_2c2e_symm(auxbasis)
+        if sao:
+            # fit in the spherical auxiliary functions; the plan screens with the diagonal of the
+            # metric projected back onto the Cartesian functions
+            metric = auxbasis.cart2sph_operator_blockwise(metric)
+            s2c = auxbasis.sph2cart_basis()
+            diag = np.sum((s2c @ metric) * s2c, axis=1) + 1e-12
+        else:
+            diag = np.diag(metric)
+        plan = df11.build_plan(basis, auxbasis, sqrt_ints4c2e_diag, np.sqrt(np.abs(diag)), threshold_schwarz,
+                               strict_schwarz, sao=bool(sao), max_memory_gb=None)
+        self.exchange = df11x.build_exchange(plan, basis, auxbasis, metric, sao=bool(sao), release_plan_values=True)
+        self.naux = int(metric.shape[0])
+        self.time_setup = timer() - t0
+        self.time = 0.0
+        if verbose:
+            print('Exact exchange (RI-K): ' + str(self.naux) + ' auxiliary functions, '
+                  + format(float(self.exchange.memory_gb), '.2f') + ' GB of orthonormalized three-center rows, '
+                  + format(self.time_setup, '.2f') + ' s.', flush=True)
+
+    def K(self, factor):
+        """Exchange matrix (CAO) of the density ``factor @ factor.T`` (``factor``: CAO, one column per occupied orbital)."""
+        t0 = timer()
+        K = df11x.K_from_exchange(self.exchange, factor)
+        self.time += timer() - t0
+        return K
+
+
+class DensityFit:
+    """
+    Density-fitted Coulomb term of a density that is the sum of subsystem densities.
+
+    The total density is fitted in one auxiliary basis (that of the whole system) with the
+    Coulomb metric, exactly as in :class:`pyfock.DFT`:
+
+        gamma_P = sum_X sum_{ij in X} D^X_ij (ij|P),   c = (P|Q)^-1 gamma,   E_J = 1/2 gamma . c,
+        J^X_ij = sum_P (ij|P) c_P,
+
+    so the Coulomb energy is the variational (robust) density-fitting functional of the total
+    density, including the interaction between the subsystems, and the Coulomb matrix of every
+    subsystem is its derivative. Fitting every subsystem in its own auxiliary functions instead
+    would leave an error that is linear in the fitting error of the neighbouring subsystem
+    (a few mHa per pair of molecules), because Coulomb-metric fits do not conserve the charge.
+
+    The three-center integrals of every subsystem's orbital pairs with all auxiliary functions
+    are handled by DF_algo=12 (:mod:`pyfock.Integrals.df_algo12_helpers`): shell-blocked
+    near-field blocks, multipole expansions for the far field.
+    """
+
+    def __init__(self, auxbasis, sao=False, threshold_schwarz=1e-9, strict_schwarz=True,
+                 multipole_options=None, max_memory_ints3c2e=None, verbose=True):
+        self.auxbasis = auxbasis
+        self.sao = bool(sao)
+        self.threshold_schwarz = float(threshold_schwarz)
+        self.strict_schwarz = bool(strict_schwarz)
+        self.multipole_options = dict(multipole_options or {})
+        self.max_memory_ints3c2e = max_memory_ints3c2e
+        self.timings = {'metric': 0.0, 'cholesky': 0.0, 'plans': 0.0, 'gamma': 0.0, 'solve': 0.0, 'J': 0.0}
+        t0 = timer()
+        V = Integrals.mmd_2c2e_symm(auxbasis)
+        if self.sao:
+            # spherical fit space, represented in the Cartesian auxiliary functions (as in DFT)
+            V = auxbasis.cart2sph_operator_blockwise(V)
+            s2c = auxbasis.sph2cart_basis()
+            V = s2c @ V @ s2c.T
+            V += 1e-12 * np.eye(V.shape[0])
+        self.naux = int(V.shape[0])
+        self.sqrt_diag = np.sqrt(np.abs(np.diag(V)))
+        self.timings['metric'] = timer() - t0
+        t0 = timer()
+        factor, lower = scipy.linalg.cho_factor(V, overwrite_a=True, check_finite=False)
+        # The substitutions below need the factor in column-major order. Depending on the SciPy
+        # version it comes back column- or row-major; a row-major upper factor is a column-major
+        # lower one, so its transpose is used as it is. (scipy.linalg.cho_solve would copy a
+        # row-major factor in every call, 0.2-0.5 s for 8500 auxiliary functions.)
+        if factor.flags.f_contiguous:
+            self._factor, self._lower = factor, bool(lower)
+        else:
+            self._factor, self._lower = np.asfortranarray(factor.T), not lower
+        self.timings['cholesky'] = timer() - t0
+        if verbose:
+            print('Density fitting: ' + str(self.naux) + ' auxiliary functions; two-center integrals '
+                  + format(self.timings['metric'], '.2f') + ' s, Cholesky factorization '
+                  + format(self.timings['cholesky'], '.2f') + ' s.', flush=True)
+
+    def schwarz(self, basis):
+        """``sqrt(|(ij|ij)|)`` of a basis."""
+        return schwarz_factors(basis)
+
+    def make_plan(self, basis, sqrt_ints4c2e_diag=None, shell_groups=None, verbose=True):
+        """Three-center plan of the orbital basis ``basis`` with the auxiliary basis of the whole system."""
+        t0 = timer()
+        if sqrt_ints4c2e_diag is None:
+            sqrt_ints4c2e_diag = self.schwarz(basis)
+        plan = df12.build_plan(basis, self.auxbasis, sqrt_ints4c2e_diag, self.sqrt_diag, self.threshold_schwarz,
+                               self.strict_schwarz, sao=self.sao, max_memory_gb=self.max_memory_ints3c2e,
+                               options=self.multipole_options, shell_groups=shell_groups)
+        self.timings['plans'] += timer() - t0
+        if verbose:
+            print(plan.summary(), flush=True)
+        return plan
+
+    def gamma(self, plan, dmat):
+        t0 = timer()
+        g = df12.gamma_from_plan(plan, dmat)
+        self.timings['gamma'] += timer() - t0
+        return g
+
+    def solve(self, gamma):
+        """Fitting coefficients ``(P|Q)^-1 gamma``: two triangular substitutions with the
+        Cholesky factor where it is stored."""
+        t0 = timer()
+        low = self._lower
+        y = dtrsv(self._factor, np.asarray(gamma, dtype=np.float64), lower=int(low), trans=0 if low else 1)
+        c = dtrsv(self._factor, y, lower=int(low), trans=1 if low else 0, overwrite_x=1)
+        self.timings['solve'] += timer() - t0
+        return c
+
+    def J(self, plan, coeff):
+        t0 = timer()
+        J = df12.J_from_plan(plan, coeff)
+        self.timings['J'] += timer() - t0
+        return J
+
+
+# ---------------------------------------------------------------------------------------
+# Coulomb term from four-center integrals
+# ---------------------------------------------------------------------------------------
+class FourCenterCoulomb:
+    """
+    Coulomb matrices without density fitting, from shell-quartet integrals evaluated on the fly
+    (:mod:`pyfock.Integrals.jk_4c2e`), for a density that is block-diagonal in the subsystems.
+
+    ``basis`` is the basis of the whole system with the shells of every subsystem consecutive
+    (or, for the supermolecular expansion, simply the common basis with ``shell_groups=None``).
+    Only shell pairs within a subsystem are kept, so the cost is that of the subsystem-subsystem
+    interactions, not of the whole basis.
+    """
+
+    def __init__(self, basis, shell_groups=None, threshold=1e-11, rys=True, verbose=True):
+        t0 = timer()
+        self.plan = jk_4c2e.build_plan(basis, threshold=threshold, scheme='rys' if rys else 'os')
+        if shell_groups is not None:
+            jk_4c2e.restrict_pairs(self.plan, np.asarray(shell_groups, dtype=np.int64))
+        self.nao = int(basis.bfs_nao)
+        self.time = timer() - t0
+        if verbose:
+            print('Four-center integrals: ' + str(self.plan.npairs) + ' of ' + str(self.plan.npairs_total)
+                  + ' shell pairs kept' + ('' if shell_groups is None else ' (pairs within a subsystem)')
+                  + ', screening threshold ' + format(threshold, '.1e') + '.', flush=True)
+
+    def J(self, dmat, quartets='all'):
+        """Coulomb matrix of ``dmat``; ``quartets`` 'all', 'same' (both pairs in one subsystem)
+        or 'cross' (pairs in different subsystems)."""
+        return jk_4c2e.direct_jk(self.plan, dmat, with_k=False, quartets=quartets)
+
+    def JK(self, dmat, quartets='all'):
+        """Coulomb and exchange matrices of ``dmat``, ``K_ij = sum_kl D_kl (ik|jl)``. With shell
+        pairs restricted to pairs within a subsystem, ``K`` is the exchange within the subsystems."""
+        return jk_4c2e.direct_jk(self.plan, dmat, with_k=True, quartets=quartets)
+
+
+# ---------------------------------------------------------------------------------------
+# AO conventions of other programs
+# ---------------------------------------------------------------------------------------
+# Real solid harmonics of TURBOMOLE in terms of the real solid harmonics of PyFock's spherical
+# basis (ordered m = -l..l): for every TURBOMOLE function of a shell, in TURBOMOLE's order, the
+# position of the PyFock function and the relative sign.
+#   d: d0, d1a (xz), d1b (yz), d2a (xy), d2b (xx-yy)
+#   f: f0, f1a, f1b, f2a (xyz), f2b, f3a, f3b        f3b = (yyy - 3xxy)/sqrt(24): opposite sign
+#   g: g0, g1a, g1b, g2a, g2b, g3a, g3b, g4a, g4b    g2b and g3b: opposite sign
+# i.e. TURBOMOLE orders m = 0, +1, -1, -2, +2, +3, -3, -4, +4. tests/test_embedding_ao_conventions.py
+# checks the table against TURBOMOLE's definitions of the functions as Cartesian polynomials.
+_TM_ORDER = {
+    0: ((0, 1.0),),
+    1: ((0, 1.0), (1, 1.0), (2, 1.0)),
+    2: ((2, 1.0), (3, 1.0), (1, 1.0), (0, 1.0), (4, 1.0)),
+    3: ((3, 1.0), (4, 1.0), (2, 1.0), (1, 1.0), (5, 1.0), (6, 1.0), (0, -1.0)),
+    4: ((4, 1.0), (5, 1.0), (3, 1.0), (2, 1.0), (6, -1.0), (7, 1.0), (1, -1.0), (0, 1.0), (8, 1.0)),
+}
+
+
+def _pyscf_cart_norms(l):
+    """Norms of the Cartesian functions of angular momentum ``l`` in the convention of
+    PySCF (libcint): unit-normalized for s and p; for l >= 2 the radial part is normalized, so
+    that ``<x^a y^b z^c | x^a y^b z^c> = (2a-1)!!(2b-1)!!(2c-1)!! 4 pi / (2l+1)!!``... relative to
+    the unit-normalized functions of PyFock."""
+    from .Basis import safe_factorial2
+    out = []
+    lmn = [Data.shell_lmn[label] for label in list(Data.shell_lmn)[Data.shell_lmn_offset[l]:Data.shell_lmn_offset[l] + Data.shell_degen[l]]]
+    for a, b, c in lmn:
+        if l <= 1:
+            out.append(1.0)
+        else:
+            num = safe_factorial2(2 * a - 1) * safe_factorial2(2 * b - 1) * safe_factorial2(2 * c - 1)
+            out.append(np.sqrt(4.0 * np.pi * num / safe_factorial2(2 * l + 1)))
+    return np.asarray(out, dtype=np.float64)
+
+
+def ao_transformation(basis, convention='pyscf', spherical=True):
+    """
+    Matrix ``U`` that takes PyFock's Cartesian basis functions to the basis functions of another
+    program: ``chi'_p = sum_i U_pi chi_i``, so an operator matrix transforms as ``A' = U A U^T``
+    (and a density matrix as ``D' = (U^+)^T D U^+`` with the pseudo-inverse of ``U``).
+
+    Parameters
+    ----------
+    basis : Basis
+    convention : {'pyfock', 'pyscf', 'turbomole'}
+        ``'pyfock'``/``'pyscf'``: real solid harmonics ordered ``m = -l..l`` (p functions as
+        x, y, z); PyFock's spherical basis follows this order up to g functions, so the two
+        coincide. With ``spherical=False``: PyFock's unit-normalized Cartesian functions, or
+        PySCF's (``mol.cart = True``: same order, but d and higher functions carry the common
+        radial normalization instead of unit norm).
+        ``'turbomole'``: the spherical functions in TURBOMOLE's order and phases (TURBOMOLE
+        always uses spherical functions).
+    spherical : bool
+        Spherical (default) or Cartesian functions.
+
+    The atoms and, within an atom, the shells keep the order of ``basis`` (that of the basis-set
+    definition, sorted by angular momentum for the usual basis sets), which is the order both
+    programs use when given the same basis-set definition.
+    """
+    convention = str(convention).lower()
+    if convention not in ('pyfock', 'pyscf', 'turbomole'):
+        raise ValueError("Unknown convention '" + convention + "'. Available: 'pyfock', 'pyscf', 'turbomole'.")
+    if convention == 'turbomole' and not spherical:
+        raise ValueError('TURBOMOLE uses spherical basis functions: spherical=False is not available for it.')
+    blocks = []
+    for k in range(basis.nshells):
+        l = int(basis.shells[k]) - 1
+        ncart = (l + 1) * (l + 2) // 2
+        if not spherical:
+            if convention == 'pyscf':
+                blocks.append(np.diag(_pyscf_cart_norms(l)))
+            else:
+                blocks.append(np.eye(ncart))
+            continue
+        T = np.asarray(Basis.cart2sph(l), dtype=np.float64)
+        if convention == 'turbomole':
+            if l not in _TM_ORDER:
+                raise NotImplementedError('TURBOMOLE ordering is tabulated up to g functions.')
+            T = np.array([sign * T[pos] for pos, sign in _TM_ORDER[l]])
+        elif convention == 'pyscf' and l > 4:
+            raise NotImplementedError('The PySCF ordering of the spherical functions is tabulated up to g functions.')
+        blocks.append(T)
+    return scipy.linalg.block_diag(*blocks)
+
+
+def convert_ao_matrix(A_cao, basis, convention='pyscf', spherical=True):
+    """Operator matrix in PyFock's Cartesian basis -> the basis of another program (see :func:`ao_transformation`)."""
+    U = ao_transformation(basis, convention, spherical)
+    return U @ np.asarray(A_cao, dtype=np.float64) @ U.T
+
+
+def write_turbomole_matrix(filename, matrix, label='embedding potential', fmt='%20.14E', packed=False):
+    """
+    Write a symmetric matrix as plain text (atomic units): a comment line, the dimension, then the
+    matrix row by row; with ``packed`` only the lower triangle, row by row ((1,1), (2,1), (2,2), ...),
+    one number per line.
+    """
+    matrix = np.asarray(matrix, dtype=np.float64)
+    n = matrix.shape[0]
+    with open(filename, 'w') as fh:
+        fh.write('# ' + label + ', ' + str(n) + ' x ' + str(n) + ', atomic units, '
+                 + ('lower triangle row by row' if packed else 'row by row') + '\n')
+        fh.write(str(n) + '\n')
+        if packed:
+            np.savetxt(fh, matrix[np.tril_indices(n)], fmt=fmt)
+        else:
+            np.savetxt(fh, matrix, fmt=fmt)

@@ -42,6 +42,8 @@ from .xcfunc_handler import check_implemented, func_compute, get_functional_id, 
 from .xcfunc_handler import get_family, get_functional_citation
 from .xcfunc_handler import is_hybrid, get_exx_coefficient, get_hybrid_components, get_semilocal_family
 from .xcfunc_handler import xc_semilocal_family, LIBXC_FAMILY_TO_SEMILOCAL
+from . import kinetic
+from .kinetic import kedf_compute, resolve_kedf, get_kedf_id, get_kedf_name, get_kedf_citation, KEDF_IDS
 # get_functional_citation, _ALIAS_TO_IDS, _NAME_TO_ID, _FUNCTIONAL_DATA
 
 __all__ = [
@@ -73,6 +75,7 @@ __all__ = [
     'resolve_functional', 'get_functional_citation', 'get_family',
     'is_hybrid', 'get_exx_coefficient', 'get_hybrid_components', 'get_semilocal_family',
     'xc_semilocal_family', 'LIBXC_FAMILY_TO_SEMILOCAL',
+    'kinetic', 'kedf_compute', 'resolve_kedf', 'get_kedf_id', 'get_kedf_name', 'get_kedf_citation', 'KEDF_IDS',
     'is_skala', 'canonical_skala_name', 'load_skala', 'SkalaFunctional', 'SKALA_FUNCTIONALS',
 ]
 
