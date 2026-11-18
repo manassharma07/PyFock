@@ -7,6 +7,8 @@ Modules:
 - `Integrals`: 1e/2e integral routines
 - `XC`, `Grids`: Exchange-correlation and grid definitions
 - `Guess`: Initial density-matrix guesses for the SCF (SANO: superposition of atomic natural-orbital densities)
+- `FDE`: Frozen-density embedding of an active subsystem in an environment, with freeze-and-thaw cycles and the embedding potential for wave-function-in-DFT calculations
+- `sDFT`: Subsystem DFT (all subsystems embedded in each other and relaxed together)
 - `guess_projection`: Starting densities along a geometry path: projection, transfer and extrapolation of converged densities (original code by Prof. Vincenzo Barone)
 - `Utils`, `Graphics`: Helper utilities and visualization
 
@@ -43,6 +45,8 @@ from .Grids import Grids
 from .DFT import DFT
 from .DFT_NumGrad import DFT_NumGrad
 from .DFT_Grad import DFT_Grad
+from .FDE import FDE
+from .sDFT import sDFT
 from .HF_atoms import HF_atoms
 from . import Guess
 from . import guess_projection
