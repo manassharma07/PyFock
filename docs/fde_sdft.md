@@ -309,7 +309,9 @@ grid and exact Coulomb term) reproduces `active_in_embedding_potential` to 2e-7 
 Shared by both classes: `xc`, `xc_nadd`, `kedf`, `basis_expansion`, `conv_crit`, `ncores`, `isDF`,
 `rys`, `threshold_4c2e`, `threshold_schwarz`, `strict_schwarz`, `multipole_options`,
 `max_memory_ints3c2e`, `sao`, `grids`, `gridsLevel`, `grids_scheme`, `grids_options`,
-`prune_grids`, `verbose`.
+`prune_grids`, `harris_step`, `verbose`. With `harris_step = True` both classes also return
+`Harris_energy` (in `energies['harris']` as well) and `harris`, a dictionary with the pieces of that
+energy and the timings of the step (section 6.1).
 
 `FDE`: `active_atoms`, `charge_active`, `xc_env`, `auxbasis_exchange`, `fat_cycles`,
 `fat_conv_crit`, `max_itr`, `env_dmat`, `active_dmat`, `save_ao_values`,
@@ -455,6 +457,83 @@ molecules in their own basis functions (no counterpoise correction):
   for (H2O)20).
 * Of the functionals tried for the dimer and the pentamer (LC94, TW02, APBEK, TF), LC94 is the
   closest to Kohn-Sham DFT; Thomas-Fermi loses two thirds of the binding energy.
+
+### 6.1 The Harris step: the Kohn-Sham functional on the converged subsystem densities
+
+With `harris_step = True` the Kohn-Sham energy functional of the whole system is evaluated once on
+the sum of the converged subsystem densities, without self-consistency (J. Harris, Phys. Rev. B 31,
+1770 (1985); W. M. C. Foulkes and R. Haydock, Phys. Rev. B 39, 12520 (1989)). With `D` the density
+matrix of the sum density in the basis of the whole system (block-diagonal in the monomolecular
+expansion) and `F[D] = T + V_nuc + J[D] + V_xc[D]` the Kohn-Sham matrix built from it,
+
+    E_Harris = E_KS[D] + sum_i^occ 2 eps_i - tr(D F[D]),
+
+where `eps_i` are the lowest eigenvalues of `F[D]` and `E_KS[D]` is the Kohn-Sham energy expression
+at `D`; without exact exchange this is the sum of the occupied eigenvalues minus the Coulomb energy
+and `tr(D V_xc)`, plus `E_xc` and the nuclear repulsion. The kinetic energy is that of orthonormal
+orbitals of the whole system, so the approximate kinetic-energy functional acts on this energy only
+through the density, and the error is of second order in the difference between the subsystem
+density and the Kohn-Sham density. The subsystem calculation itself is not touched: `Total_energy`,
+the densities, the orbitals and the embedding potential stay as they are, and the result is
+`Harris_energy` (`pyfock.Embedding_Helper.harris_energy` does the work; `examples/ex54`).
+
+Water clusters with def2-TZVP (PBE, LC94, monomolecular expansion, density fitting, level-3 grids),
+differences to Kohn-Sham DFT of the whole cluster in mHa:
+
+| system | sDFT - KS | Harris - KS |
+|---|---|---|
+| (H2O)5 | +6.59 | -0.09 |
+| (H2O)10 | +12.21 | -0.11 |
+| (H2O)20 | +13.22 | -0.25 |
+| (H2O)32 | +24.59 | -0.22 |
+| (H2O)47 | +34.76 | -0.25 |
+| (H2O)76 | +64.71 | -0.59 |
+| (H2O)100 | +95.34 | -1.27 |
+
+For 100 configurations of (H2O)20 from molecular dynamics at 300 K the energies relative to their mean
+deviate from Kohn-Sham DFT by 176-289 meV (rms, three sets of 25-50 configurations) with the
+subsystem energy and by 2.3-3.9 meV with the Harris energy; the Harris energy itself lies 0.1-0.2 mHa
+above the Kohn-Sham energy of a cluster. The water dimer of the tests (def2-SVP, level-1 grid),
+again in mHa:
+
+| calculation | subsystem energy - KS | Harris - KS |
+|---|---|---|
+| sDFT, PBE | +2.71 | -0.019 |
+| sDFT, PBE, supermolecular expansion | -1.50 | -0.004 |
+| sDFT, LDA | +3.00 | -0.020 |
+| sDFT, TPSS | +1.75 | -0.002 |
+| sDFT, PBE0 (four-center integrals) | +1.64 | +0.40 |
+| sDFT, B3LYP (four-center integrals) | +2.44 | +0.36 |
+| FDE, PBE, environment kept at its isolated density | +2.79 | -0.068 |
+| FDE, PBE, freeze-and-thaw | +2.71 | -0.019 |
+
+* The densities have to be converged. For (H2O)20 the Harris energy of the densities after four or
+  five cycles of `sDFT` is still 10 mHa off, after six cycles it has its final quality; the density of
+  the starting guess is useless. In `FDE` the freeze-and-thaw cycles pay off in the same way.
+* Global hybrids are less accurate than semilocal functionals: the exact exchange is a functional
+  of the density matrix, and the sum of the subsystem density matrices is not the density matrix of
+  one determinant. The exact exchange of that matrix in the basis of the whole system is needed
+  once, with the memory of a Kohn-Sham calculation of the whole system.
+* `harris['gap']` is the gap between the highest occupied and the lowest unoccupied eigenvalue of
+  `F[D]`. A small gap (0.02 Ha for a hydroxide ion next to a water molecule with def2-SVP, against
+  0.14-0.22 Ha for the water clusters above) means that the subsystem density is far from a
+  Kohn-Sham density and the second-order argument is weak.
+* In `FDE` the step needs one functional for the whole system (`xc_env` equal to `xc`).
+* Cost: one Kohn-Sham matrix of the whole system, i.e. the three-center integrals between the
+  subsystems, the Coulomb and exchange-correlation matrices for all pairs of basis functions, and
+  the lowest eigenvalues of one matrix of the size of the whole basis. In the monomolecular
+  expansion this is about as much as the subsystem calculation itself. Wall times in seconds
+  (def2-TZVP, 2 x Xeon Gold 6140, 8 threads; `max_memory_ints3c2e` applies to the stored integrals
+  of the step as it does in `DFT`):
+
+  | system | basis functions | sDFT | Harris step | Kohn-Sham DFT |
+  |---|---|---|---|---|
+  | (H2O)20 | 960 | 5.8 | 5.6 | 22.5 (10 cycles) |
+  | (H2O)47 | 2256 | 19.6 | 24.2 | 115.0 (16 cycles) |
+  | (H2O)76 | 3648 | 38.1 | 57.0 | 284.6 (17 cycles) |
+  | (H2O)100 | 4800 | 54.7 | 89.6 | 422.4 (14 cycles) |
+
+* There are no forces for the Harris energy.
 
 ## 7. Timings
 

@@ -11,6 +11,9 @@ End-to-end tests of frozen-density embedding (:mod:`pyfock.FDE`) and subsystem D
   and pylibxc.
 * The pieces of the user interface: energy terms, the embedding potential files and conventions, a
   given environment density, a given grid, charged subsystems, atoms in any order.
+* The Harris step (``harris_step``): the Kohn-Sham energy functional of the whole system evaluated once
+  on the converged subsystem densities reproduces a Kohn-Sham calculation of the whole system far
+  better than the subsystem energy does, in both modules and all their modes.
 """
 from __future__ import annotations
 
@@ -41,7 +44,7 @@ def _fde(mol, basis, active, **options):
     settings = dict(xc='PBE', kedf='LC94', ncores=2, conv_crit=1e-9, gridsLevel=1)
     attributes = {}
     for key in ('isDF', 'sao', 'fat_cycles', 'fat_conv_crit', 'env_dmat', 'grids', 'save_embedding_potential',
-                'embedding_potential_file', 'prune_grids', 'save_ao_values'):
+                'embedding_potential_file', 'prune_grids', 'save_ao_values', 'harris_step'):
         if key in options:
             attributes[key] = options.pop(key)
     settings.update(options)
@@ -56,7 +59,7 @@ def _fde(mol, basis, active, **options):
 def _sdft(mol, basis, **options):
     settings = dict(xc='PBE', kedf='LC94', ncores=2, conv_crit=1e-9, gridsLevel=1)
     attributes = {}
-    for key in ('isDF', 'sao', 'grids', 'ao_cutoff'):
+    for key in ('isDF', 'sao', 'grids', 'ao_cutoff', 'harris_step'):
         if key in options:
             attributes[key] = options.pop(key)
     settings.update(options)
@@ -186,6 +189,93 @@ def test_charged_subsystems():
         _sdft(mol, basis, subsystems=[[0, 1], [2, 3, 4]], charges=[0, 0])      # 19 electrons: open shells
     with pytest.raises(ValueError):
         sDFT(mol, basis, subsystems=[[0, 1], [3, 4]])                          # atom 2 is missing
+
+
+# ---------------------------------------------------------------------------------------
+# Harris energy of the converged subsystem densities
+# ---------------------------------------------------------------------------------------
+def _kohn_sham(mol, basis, xc='PBE', isDF=True, sao=False):
+    dft = DFT(mol, basis, xc=xc, gridsLevel=1)
+    dft.ncores = 2
+    dft.conv_crit = 1e-9
+    dft.isDF = isDF
+    dft.sao = sao
+    return _quiet(dft.scf)[0]
+
+
+def test_harris_energy_of_one_subsystem_is_its_kohn_sham_energy():
+    """At a self-consistent Kohn-Sham density the Harris functional takes the Kohn-Sham energy."""
+    mol, basis = _system(WATER)
+    s = _sdft(mol, basis, subsystems=[[0, 1, 2]], harris_step=True)
+    assert abs(s.Harris_energy - s.Total_energy) < 1e-8
+    assert s.energies['harris'] == s.Harris_energy and s.harris['gap'] > 0.1 and s.timings['harris'] > 0.0
+    plain = _sdft(mol, basis, subsystems=[[0, 1, 2]])
+    assert plain.Harris_energy is None and 'harris' not in plain.energies and plain.harris == {}
+    assert abs(plain.Total_energy - s.Total_energy) < 1e-12        # the step changes nothing else
+
+
+@pytest.mark.parametrize('expansion,isDF,sao,xc,tolerance,fraction', [
+    ('monomolecular', True, False, 'PBE', 6e-5, 0.05),
+    ('monomolecular', True, True, 'PBE', 6e-5, 0.05),
+    ('monomolecular', False, False, 'PBE', 6e-5, 0.05),
+    ('supermolecular', True, False, 'PBE', 6e-5, 0.05),
+    ('monomolecular', True, False, 'TPSS', 6e-5, 0.05),
+    # global hybrids: the exact exchange is a functional of the density matrix, and the sum of the subsystem
+    # density matrices is not that of one determinant, so the error is larger (still second order)
+    ('monomolecular', False, False, 'PBE0', 8e-4, 0.5),
+    ('monomolecular', False, True, 'B3LYP', 8e-4, 0.5),
+])
+def test_harris_energy_is_close_to_kohn_sham_dft(dimer, expansion, isDF, sao, xc, tolerance, fraction):
+    mol, basis = dimer
+    s = _sdft(mol, basis, xc=xc, basis_expansion=expansion, isDF=isDF, sao=sao, harris_step=True)
+    E_ks = _kohn_sham(mol, basis, xc, isDF, sao)
+    assert s.converged
+    error = abs(s.Harris_energy - E_ks)
+    assert error < tolerance
+    assert error < fraction * abs(s.Total_energy - E_ks)             # the subsystem energy is off by 1.5-2.9 mHa
+    assert abs(s.harris['functional'] + s.harris['band'] - s.Harris_energy) > 1.0    # the double-counting term
+    assert s.harris['gap'] > 0.1
+
+
+def test_harris_energy_in_fde(dimer):
+    mol, basis = dimer
+    E_ks = _kohn_sham(mol, basis)
+    s = _sdft(mol, basis, harris_step=True)
+    # freeze-and-thaw reaches the densities of subsystem DFT, hence the same Harris energy
+    relaxed = _fde(mol, basis, [0, 1, 2], fat_cycles=10, fat_conv_crit=1e-9, harris_step=True)
+    assert relaxed.fat_converged and abs(relaxed.Harris_energy - s.Harris_energy) < 1e-6
+    assert relaxed.energies['harris'] == relaxed.Harris_energy and relaxed.timings['harris'] > 0.0
+    # the environment kept at the density of the isolated molecule: a poorer density, still far closer than the FDE energy
+    frozen = _fde(mol, basis, [0, 1, 2], harris_step=True)
+    plain = _fde(mol, basis, [0, 1, 2])
+    assert abs(frozen.Total_energy - plain.Total_energy) < 1e-12 and plain.Harris_energy is None
+    assert np.allclose(frozen.embedding_potential, plain.embedding_potential, atol=1e-12)
+    assert abs(relaxed.Harris_energy - E_ks) < abs(frozen.Harris_energy - E_ks) < 2e-4
+    assert abs(frozen.Harris_energy - E_ks) < 0.1 * abs(frozen.Total_energy - E_ks)
+    # both subsystems in the basis of the whole system
+    sup = _fde(mol, basis, [0, 1, 2], basis_expansion='supermolecular', fat_cycles=10, fat_conv_crit=1e-9,
+               harris_step=True)
+    assert abs(sup.Harris_energy - E_ks) < 3e-5
+    # one functional for the whole system is needed
+    with pytest.raises(NotImplementedError):
+        _fde(mol, basis, [0, 1, 2], xc='PBE0', xc_env='PBE', harris_step=True)
+
+
+def test_harris_energy_any_atom_order_and_an_effective_core_potential():
+    mol, basis = _system(THREE_WATERS)
+    ref = _sdft(mol, basis, harris_step=True)
+    E_ks = _kohn_sham(mol, basis)
+    assert abs(ref.Harris_energy - E_ks) < 1.5e-4 and abs(ref.Total_energy - E_ks) > 3e-3
+    order = [0, 3, 6, 1, 4, 7, 2, 5, 8]
+    mol2, basis2 = _system([THREE_WATERS[i] for i in order])
+    assert abs(_sdft(mol2, basis2, harris_step=True).Harris_energy - ref.Harris_energy) < 5e-7
+    atoms = [["I", 0.0, 0.0, 0.0], ["H", 0.0, 0.0, 1.609]] + [[s, x + 0.3, y + 0.2, z + 4.0] for s, x, y, z in WATER]
+    mol, basis = _system(atoms)
+    s = _sdft(mol, basis, harris_step=True)
+    E_ks = _kohn_sham(mol, basis)
+    assert abs(s.Harris_energy - E_ks) < 6e-4 and abs(s.Harris_energy - E_ks) < 0.15 * abs(s.Total_energy - E_ks)
+    fde = _fde(mol, basis, [2, 3, 4], fat_cycles=10, fat_conv_crit=1e-9, harris_step=True)
+    assert abs(fde.Harris_energy - s.Harris_energy) < 5e-6
 
 
 # ---------------------------------------------------------------------------------------
