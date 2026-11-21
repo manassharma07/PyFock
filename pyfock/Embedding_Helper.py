@@ -2,8 +2,9 @@
 Shared machinery of the embedding modules :mod:`pyfock.FDE` (frozen-density embedding) and
 :mod:`pyfock.sDFT` (subsystem DFT): partitioning of a molecule into subsystems, subsystem
 molecules and basis sets, the starting density, the density-fitted and the four-center Coulomb
-terms of a density that is a sum of subsystem densities, DIIS, and the conversion of AO
-matrices to the conventions of other programs (for exporting the embedding potential).
+terms of a density that is a sum of subsystem densities, DIIS, the Harris energy of the converged
+subsystem densities (:func:`harris_energy`), and the conversion of AO matrices to the conventions
+of other programs (for exporting the embedding potential).
 """
 from timeit import default_timer as timer
 
@@ -23,7 +24,7 @@ from .Integrals import jk_4c2e
 
 __all__ = ['detect_subsystems', 'basis_blocks', 'submolecule', 'atomic_guess', 'nuclear_repulsion',
            'nuclear_repulsion_between', 'OrbitalSpace', 'DIIS', 'schwarz_factors', 'DensityFit', 'FourCenterCoulomb',
-           'ao_transformation', 'convert_ao_matrix', 'write_turbomole_matrix']
+           'harris_energy', 'ao_transformation', 'convert_ao_matrix', 'write_turbomole_matrix']
 
 
 # ---------------------------------------------------------------------------------------
@@ -521,6 +522,165 @@ class FourCenterCoulomb:
         """Coulomb and exchange matrices of ``dmat``, ``K_ij = sum_kl D_kl (ik|jl)``. With shell
         pairs restricted to pairs within a subsystem, ``K`` is the exchange within the subsystems."""
         return jk_4c2e.direct_jk(self.plan, dmat, with_k=True, quartets=quartets)
+
+
+# ---------------------------------------------------------------------------------------
+# Kohn-Sham energy functional of the whole system on a sum of subsystem densities
+# ---------------------------------------------------------------------------------------
+def harris_energy(mol, basis, dmat, coords, weights, xc, auxbasis=None, df=None, dfplan=None, isDF=True, sao=False,
+                  ncores=1, threshold_schwarz=1e-9, strict_schwarz=True, multipole_options=None,
+                  max_memory_ints3c2e=None, threshold_4c2e=1e-11, rys=True,
+                  auxbasis_exchange='def2-universal-jkfit', factor=None, verbose=False):
+    """
+    Harris energy of a density that is a sum of subsystem densities: the Kohn-Sham energy
+    functional of the whole system evaluated once, without self-consistency.
+
+    With ``D`` the density matrix of the sum density in the basis of the whole system (block-diagonal
+    in the monomolecular expansion) and ``F[D] = T + V_nuc + J[D] + V_xc[D]`` the Kohn-Sham matrix
+    built from it,
+
+        E_Harris = E_KS[D] + sum_i^occ 2 eps_i - tr(D F[D]),
+
+    where ``eps_i`` are the lowest eigenvalues of ``F[D]`` in the basis of the whole system and
+    ``E_KS[D]`` is the Kohn-Sham energy expression at ``D`` (kinetic energy ``tr(D T)``). For a
+    functional without exact exchange this is the familiar form: the sum of the occupied
+    eigenvalues minus the Coulomb energy and ``tr(D V_xc)`` plus ``E_xc`` and the nuclear
+    repulsion. The kinetic energy is that of orthonormal orbitals of the whole system, so no
+    kinetic-energy functional enters, and the error of the result is of second order in the
+    difference between the given density and the self-consistent Kohn-Sham density. The cost is one
+    Kohn-Sham matrix of the whole system (all pairs of basis functions, not only those within a
+    subsystem) and its lowest eigenvalues.
+
+    Parameters
+    ----------
+    mol, basis : Mol, Basis
+        The whole system and its orbital basis.
+    dmat : (nao, nao) ndarray
+        Density matrix of the sum density in ``basis`` (Cartesian functions).
+    coords, weights : ndarray
+        Integration grid of the whole system.
+    xc : str, int or list
+        Exchange-correlation functional of the whole system: LDA, GGA, meta-GGA or a global hybrid
+        (natively implemented ones). For a hybrid the exact exchange of ``dmat`` in the basis of the
+        whole system is needed once, with the memory of a Kohn-Sham calculation of the whole system.
+    auxbasis : Basis, optional
+        Auxiliary basis of the whole system (density fitting); default def2-universal-jfit.
+    df : DensityFit, optional
+        An existing fit object for ``auxbasis`` (its two-center integrals are reused).
+    dfplan : optional
+        An existing three-center plan of ``df`` for all pairs of functions of ``basis``.
+    isDF : bool
+        Density fitting (True) or four-center integrals (False) for the Coulomb term.
+    factor : ndarray, optional
+        ``L`` with ``dmat = L L^T`` (Cartesian functions), for the exact exchange of a hybrid with
+        density fitting; computed from ``dmat`` when not given.
+    The remaining arguments are those of :class:`pyfock.sDFT`.
+
+    Returns
+    -------
+    dict
+        ``harris`` (the energy, Hartree), ``functional`` (``E_KS[D]``), ``band`` (sum of the
+        occupied eigenvalues times two), ``gap`` (lowest unoccupied minus highest occupied
+        eigenvalue of ``F[D]``; None when there is no unoccupied one) and ``timings`` (seconds).
+    """
+    from .Integrals import eval_xc_emb as emb
+    from .Integrals.eval_xc_3 import build_xc_plan
+    tm = {}
+    ncores = max(1, int(ncores))
+    nelec = int(mol.nelectrons)
+    if nelec % 2 != 0:
+        raise ValueError('The Harris energy is implemented for an even number of electrons (closed shells).')
+    nocc = nelec // 2
+    D = np.ascontiguousarray(dmat, dtype=np.float64)
+    nao = int(basis.bfs_nao)
+    if D.shape != (nao, nao):
+        raise ValueError('dmat must be the density matrix in the basis of the whole system.')
+    funcs = emb.EmbeddingFunctionals(xc, None, None, hybrid=True)
+    exx = funcs.exx
+
+    # ---- one-electron part
+    t0 = timer()
+    S = Integrals.overlap_mat_symm(basis)
+    H = Integrals.kin_mat_symm(basis) + Integrals.nuc_mat_symm(basis, mol)
+    if getattr(basis, 'has_ecp', False):
+        H = H + Integrals.ecp_mat_symm(basis)
+    Enn = nuclear_repulsion(mol)
+    tm['one_electron'] = timer() - t0
+
+    # ---- Coulomb (and, without density fitting, the exact exchange from the same integrals)
+    t0 = timer()
+    K = None
+    sqrt_diag = schwarz_factors(basis) if isDF else None
+    if isDF:
+        own_timings = None
+        if df is None:
+            if auxbasis is None:
+                auxbasis = Basis(mol, {'all': Basis.load(mol=mol, basis_name='def2-universal-jfit')})
+            df = DensityFit(auxbasis, sao=sao, threshold_schwarz=threshold_schwarz, strict_schwarz=strict_schwarz,
+                            multipole_options=multipole_options, max_memory_ints3c2e=max_memory_ints3c2e,
+                            verbose=False)
+        else:
+            own_timings = dict(df.timings)          # the caller's profile of its own passes stays as it is
+        if dfplan is None:
+            dfplan = df.make_plan(basis, sqrt_diag, verbose=False)
+        gamma = df.gamma(dfplan, D)
+        coeff = df.solve(gamma)
+        J = df.J(dfplan, coeff)
+        EJ = 0.5 * float(np.dot(gamma, coeff))
+        if own_timings is not None:
+            df.timings.update(own_timings)
+    else:
+        fc = FourCenterCoulomb(basis, None, threshold=threshold_4c2e, rys=rys, verbose=False)
+        if exx != 0.0:
+            J, K = fc.JK(D)
+        else:
+            J = fc.J(D)
+        EJ = 0.5 * float(np.sum(D * J))
+    tm['coulomb'] = timer() - t0
+
+    # ---- exchange-correlation of the sum density (the functional of an isolated system)
+    t0 = timer()
+    xcplan = build_xc_plan(basis, np.ascontiguousarray(coords, dtype=np.float64),
+                           np.ascontiguousarray(weights, dtype=np.float64), ncores=ncores)
+    en, Vxc = emb.eval_embedded(xcplan, D, funcs, emb.zero_background(funcs, xcplan.ngrids), ncores=ncores)
+    Exc = float(en['Exc'])
+    tm['xc'] = timer() - t0
+
+    # ---- exact exchange of a hybrid functional
+    Ex = 0.0
+    if exx != 0.0:
+        t0 = timer()
+        if isDF:
+            species = {str(sp) for sp in mol.basisSpecies}
+            aux_k = submolecule(mol, range(int(mol.natoms)), 0, basis_text(species, str(auxbasis_exchange))).basis
+            xk = FittedExchange(basis, aux_k, sqrt_diag, sao=sao, threshold_schwarz=threshold_schwarz,
+                                strict_schwarz=strict_schwarz, verbose=False)
+            K = xk.K(np.ascontiguousarray(factor) if factor is not None else density_factor(D))
+        Ex = -0.25 * exx * float(np.sum(D * K))
+        Vxc = Vxc - 0.5 * exx * K
+        tm['exchange'] = timer() - t0
+
+    # ---- occupied eigenvalues of the Kohn-Sham matrix of the given density
+    t0 = timer()
+    F = H + J + Vxc
+    E_func = float(np.sum(D * H)) + EJ + Exc + Ex + Enn
+    space = OrbitalSpace(basis, S, sao=sao)
+    Fo = space.X.T @ space.work(F) @ space.X
+    nmo = int(Fo.shape[0])
+    if nmo < nocc:
+        raise ValueError('The basis has fewer functions than occupied orbitals.')
+    eps = scipy.linalg.eigh(Fo, eigvals_only=True, subset_by_index=[0, min(nocc, nmo - 1)], check_finite=False)
+    band = 2.0 * float(np.sum(eps[:nocc]))
+    gap = float(eps[nocc] - eps[nocc - 1]) if eps.shape[0] > nocc else None
+    tm['eigenvalues'] = timer() - t0
+    E_harris = E_func + band - float(np.sum(D * F))
+    if verbose:
+        print('Harris energy: Kohn-Sham matrix of the whole system (' + str(nao) + ' basis functions) in '
+              + format(sum(tm.values()), '.2f') + ' s (one-electron ' + format(tm['one_electron'], '.2f')
+              + ', Coulomb ' + format(tm['coulomb'], '.2f') + ', exchange-correlation ' + format(tm['xc'], '.2f')
+              + (', exact exchange ' + format(tm['exchange'], '.2f') if 'exchange' in tm else '')
+              + ', eigenvalues ' + format(tm['eigenvalues'], '.2f') + ').', flush=True)
+    return {'harris': E_harris, 'functional': E_func, 'band': band, 'gap': gap, 'timings': tm}
 
 
 # ---------------------------------------------------------------------------------------
