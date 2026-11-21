@@ -38,6 +38,13 @@ calculation of the whole system isolates the error of the kinetic-energy functio
 basis-set restriction. The *supermolecular* expansion (every subsystem in the basis of the whole
 system) is available for testing; it costs more than Kohn-Sham DFT of the whole system.
 
+With ``harris_step`` set, the Kohn-Sham energy functional of the whole system is evaluated once on
+the converged sum density, without self-consistency (the Harris functional,
+:func:`pyfock.Embedding_Helper.harris_energy`): one Kohn-Sham matrix in the basis of the whole
+system and its occupied eigenvalues. This energy (``Harris_energy``) does not contain the
+approximate kinetic-energy functional any more and is much closer to a Kohn-Sham calculation of
+the whole system than the subsystem energy is; the subsystem densities are not changed.
+
 Only closed-shell subsystems and CPUs are supported. See docs/fde_sdft.md.
 """
 import copy
@@ -222,12 +229,27 @@ class sDFT:
         see docs/fde_sdft.md). """
         self.dmats_guess = None
         """ Starting density matrices, one per subsystem (CAO); default: superposition of atomic densities. """
+        self.harris_step = False
+        """ After the subsystems have converged, evaluate the Kohn-Sham energy functional of the whole system
+        once on the sum of the subsystem densities (the Harris functional): one Kohn-Sham matrix in the basis
+        of the whole system and its occupied eigenvalues, without further self-consistency
+        (`pyfock.Embedding_Helper.harris_energy`). The result is `Harris_energy`; `Total_energy`, the
+        densities and the orbitals of the subsystems are not changed. The approximate kinetic-energy
+        functional then acts on this energy only through the density, to second order, which removes most of
+        the error of the subsystem-DFT energy against a Kohn-Sham calculation of the whole system. The step
+        needs the integrals between the subsystems once: in the monomolecular expansion it costs about as
+        much as the subsystem calculation itself (see docs/fde_sdft.md). """
         self.verbose = True
         """ Print the progress of the calculation. """
 
         # results
         self.Total_energy = None
         """ Total energy (Hartree). """
+        self.Harris_energy = None
+        """ Harris energy of the converged subsystem densities (Hartree), when `harris_step` is set. """
+        self.harris = {}
+        """ Details of the Harris step: 'functional' (Kohn-Sham energy expression at the sum density),
+        'band' (twice the sum of the occupied eigenvalues), 'gap' and 'timings'. """
         self.energies = {}
         """ Energy terms of the last `scf()` call. """
         self.dmats = None
@@ -310,15 +332,38 @@ class sDFT:
             self._print('Running on ' + str(numba.get_num_threads()) + ' threads.')
             self.funcs = emb.EmbeddingFunctionals(self.xc, self.xc_nadd, self.kedf, hybrid=True)
             self._print(self.funcs.describe())
+            self.Harris_energy = None
+            self.harris = {}
+            self._dfplan_all = None
             if self.basis_expansion == 'monomolecular':
                 E = self._scf_monomolecular()
             else:
                 E = self._scf_supermolecular()
+            if self.harris_step:
+                self._harris()
+            self._dfplan_all = None           # the stored three-center integrals are not kept after the run
         finally:
             limiter.restore_original_limits()
         self.timings['total'] = timer() - t_scf
         self._print_summary()
         return E, self.dmats
+
+    def _harris(self):
+        """Harris energy of the converged subsystem densities (see `harris_step`)."""
+        t0 = timer()
+        isDF = bool(self.isDF)
+        res = EH.harris_energy(self.mol, self.basis, self.total_density_matrix(), self.grids.coords,
+                               self.grids.weights, self.xc, auxbasis=self.auxbasis,
+                               df=self._df if isDF else None, dfplan=self._dfplan_all if isDF else None,
+                               isDF=isDF, sao=self.sao, ncores=int(self.ncores),
+                               threshold_schwarz=self.threshold_schwarz, strict_schwarz=self.strict_schwarz,
+                               multipole_options=self.multipole_options,
+                               max_memory_ints3c2e=self.max_memory_ints3c2e, threshold_4c2e=self.threshold_4c2e,
+                               rys=self.rys, auxbasis_exchange=self.auxbasis_exchange, verbose=self.verbose)
+        self.Harris_energy = res['harris']
+        self.energies['harris'] = res['harris']
+        self.harris = {key: res[key] for key in ('functional', 'band', 'gap', 'timings')}
+        self.timings['harris'] = timer() - t0
 
     # ------------------------------------------------------------------------------------
     def _make_grid(self, mol):
@@ -628,6 +673,7 @@ class sDFT:
                                max_memory_ints3c2e=self.max_memory_ints3c2e, verbose=self.verbose)
             dfplan = df.make_plan(basis, sqrt_diag, verbose=self.verbose)
             self._df = df
+            self._dfplan_all = dfplan         # all pairs of functions: what the Harris step needs
         else:
             fc = EH.FourCenterCoulomb(basis, None, threshold=self.threshold_4c2e, rys=self.rys, verbose=self.verbose)
         tm['coulomb_setup'] = timer() - t0
@@ -821,6 +867,10 @@ class sDFT:
         self._print('-' * 70)
         self._print(f"{'Total energy':<{label_w}}{en['total']:>22.10f}")
         self._print('-' * 70)
+        if 'harris' in en:
+            self._print(f"{'Harris energy of the converged densities':<{label_w}}{en['harris']:>22.10f}")
+            self._print(f"{'  minus the total energy above':<{label_w}}{en['harris'] - en['total']:>22.10f}")
+            self._print('-' * 70)
         tm = self.timings
         self._print('\n' + '-' * 61)
         self._print('Profiling (wall times in seconds)')
@@ -831,7 +881,8 @@ class sDFT:
                 ('Grid construction', 'grids'), ('Grid partition (XC plan, pruning)', 'xc_plan'),
                 ('Coulomb matrices (all cycles)', 'coulomb'), ('XC and non-additive terms (all cycles)', 'xc'),
                 ('Exact exchange (all cycles)', 'exchange'),
-                ('DIIS and diagonalization (all cycles)', 'diag'), ('Complete calculation', 'total')]
+                ('DIIS and diagonalization (all cycles)', 'diag'),
+                ('Harris energy (whole-system Kohn-Sham matrix)', 'harris'), ('Complete calculation', 'total')]
         for name, key in rows:
             if key in tm:
                 self._print(f'{name:<48}{tm[key]:>12.2f}')

@@ -41,6 +41,11 @@ How the terms are computed (see docs/fde_sdft.md):
   four-center integrals of the Coulomb term with ``isDF = False``.
 * Basis: the *monomolecular* expansion (default) gives every subsystem the basis functions of its
   own atoms; the *supermolecular* expansion gives both subsystems the basis of the whole system.
+* Harris step (``harris_step``, off by default): at the end the Kohn-Sham energy functional of the
+  whole system is evaluated once on the sum of the two densities, without self-consistency
+  (:func:`pyfock.Embedding_Helper.harris_energy`); the result, ``Harris_energy``, is much closer to
+  a Kohn-Sham calculation of the whole system than the embedding energy. The densities and the
+  embedding potential are not changed.
 
 Only closed-shell subsystems and CPUs are supported.
 """
@@ -232,12 +237,26 @@ class FDE:
         """ Base name of the embedding-potential files: `<name>.npz` (NumPy archive with the matrix in the
         Cartesian and spherical conventions, see `embedding_potential_matrix`) and `<name>` (plain text, spherical
         basis functions in TURBOMOLE's order). """
+        self.harris_step = False
+        """ At the end, evaluate the Kohn-Sham energy functional of the whole system once on the sum of the two
+        subsystem densities (the Harris functional): one Kohn-Sham matrix in the basis of the whole system and
+        its occupied eigenvalues, without further self-consistency (`pyfock.Embedding_Helper.harris_energy`).
+        The result is `Harris_energy`; `Total_energy`, the densities and the embedding potential are not
+        changed. The approximate kinetic-energy functional then acts on this energy only through the
+        densities, to second order, so the better these are (freeze-and-thaw cycles), the closer the result
+        is to a Kohn-Sham calculation of the whole system. The step needs the integrals between the two
+        subsystems once and requires one functional for the whole system (`xc_env` equal to `xc`). """
         self.verbose = True
         """ Print the progress of the calculation. """
 
         # results
         self.Total_energy = None
         """ Total energy of the embedded system (Hartree). """
+        self.Harris_energy = None
+        """ Harris energy of the final subsystem densities (Hartree), when `harris_step` is set. """
+        self.harris = {}
+        """ Details of the Harris step: 'functional' (Kohn-Sham energy expression at the sum density),
+        'band' (twice the sum of the occupied eigenvalues), 'gap' and 'timings'. """
         self.energies = {}
         """ Energy terms of the last `scf()` call. """
         self.dmat_active = None
@@ -700,6 +719,12 @@ class FDE:
             self._print('Frozen-density embedding' + (' with freeze-and-thaw cycles' if self.fat_cycles > 0 else ''))
             self._print('=' * 78)
             self._print('Running on ' + str(numba.get_num_threads()) + ' threads.')
+            self.Harris_energy = None
+            self.harris = {}
+            if self.harris_step and self.xc_env is not None \
+                    and sorted(emb._resolve_xc(self.xc_env)) != sorted(emb._resolve_xc(self.xc)):
+                raise NotImplementedError('The Harris step evaluates one exchange-correlation functional for the '
+                                          'whole system: xc_env has to be the functional of the active subsystem.')
             self._setup()
             A, B = self._A, self._B
             self.fat_energies = []
@@ -728,11 +753,46 @@ class FDE:
                 if not self.fat_converged:
                     self._print('Freeze-and-thaw cycles NOT converged after ' + str(self.fat_cycles) + ' cycles.')
             self._finalize(E)
+            if self.harris_step:
+                self._harris()
         finally:
             limiter.restore_original_limits()
         self.timings['total'] = timer() - t_scf
         self._print_timings()
         return self.Total_energy, self.dmat_active
+
+    def _harris(self):
+        """Harris energy of the final densities of the two subsystems (see `harris_step`)."""
+        t0 = timer()
+        A, B = self._A, self._B
+        basis = self.basis
+        nao = int(basis.bfs_nao)
+        if self.basis_expansion == 'supermolecular':
+            D = A.D + B.D
+            dfplan = A.dfplan if self.isDF else None       # all pairs of functions of the whole basis
+        else:
+            bf_atoms = np.asarray(basis.bfs_atoms, dtype=np.int64)
+            D = np.zeros((nao, nao))
+            for X in (A, B):
+                idx = np.flatnonzero(np.isin(bf_atoms, X.atoms))
+                D[np.ix_(idx, idx)] = X.D
+            dfplan = None
+        isDF = bool(self.isDF)
+        res = EH.harris_energy(self.mol, basis, D, A.xcplan.coords, A.xcplan.weights, self.xc,
+                               auxbasis=self.auxbasis, df=self._df if isDF else None, dfplan=dfplan, isDF=isDF,
+                               sao=self.sao, ncores=int(self.ncores), threshold_schwarz=self.threshold_schwarz,
+                               strict_schwarz=self.strict_schwarz, multipole_options=self.multipole_options,
+                               max_memory_ints3c2e=self.max_memory_ints3c2e, threshold_4c2e=self.threshold_4c2e,
+                               rys=self.rys, auxbasis_exchange=self.auxbasis_exchange, verbose=self.verbose)
+        self.Harris_energy = res['harris']
+        self.energies['harris'] = res['harris']
+        self.harris = {key: res[key] for key in ('functional', 'band', 'gap', 'timings')}
+        self.timings['harris'] = timer() - t0
+        label_w = 44
+        self._print('-' * 70)
+        self._print(f"{'Harris energy of the final densities':<{label_w}}{res['harris']:>22.10f}")
+        self._print(f"{'  minus the total energy above':<{label_w}}{res['harris'] - self.Total_energy:>22.10f}")
+        self._print('-' * 70)
 
     # ------------------------------------------------------------------------------------
     def _finalize(self, E):
@@ -895,6 +955,7 @@ class FDE:
                 ('Coulomb matrices (SCF iterations)', 'coulomb'), ('XC and non-additive terms (SCF iterations)', 'xc'),
                 ('Exact exchange (SCF iterations)', 'exchange'),
                 ('DIIS and diagonalization', 'diag'), ('Embedding potential and final energies', 'embedding_potential'),
+                ('Harris energy (whole-system Kohn-Sham matrix)', 'harris'),
                 ('SCF of the active subsystem (all)', 'scf_active'), ('SCF of the environment (all)', 'scf_environment'),
                 ('Complete calculation', 'total')]
         for name, key in rows:
