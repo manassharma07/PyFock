@@ -57,6 +57,7 @@ import numba
 from numba import njit, prange
 
 from .rys_helpers import Roots, Recur_3c2e_new, Shift_3c2e
+from .parallel_helpers import lpt_assign
 from .df_algo10_helpers import (
     STRICT_PAIR_CUTOFF, EXP_ARG_CUTOFF, MAX_RYS_ROOTS,
     pack_basis_arrays, aux_shell_arrays, sao_aux_projectors)
@@ -719,21 +720,11 @@ def _lpt_bins(items, costs, nbins):
     ``bin_items[bin_off[b]:bin_off[b+1]]``.  The Numba workqueue threading layer
     only schedules ``prange`` statically, so the balance is done here explicitly.
     """
-    import heapq
-    items = np.asarray(items, dtype=np.int64)
+    items = np.ascontiguousarray(items, dtype=np.int64)
     nbins = max(1, int(nbins))
-    order = np.argsort(-np.asarray(costs, dtype=np.float64), kind='stable')
-    heap = [(0.0, b) for b in range(nbins)]
-    heapq.heapify(heap)
-    lists = [[] for _ in range(nbins)]
-    for idx in order:
-        load, b = heapq.heappop(heap)
-        lists[b].append(int(items[idx]))
-        heapq.heappush(heap, (load + float(costs[idx]), b))
-    bin_off = np.zeros(nbins + 1, dtype=np.int64)
-    bin_off[1:] = np.cumsum([len(l) for l in lists])
-    bin_items = np.array([i for l in lists for i in l], dtype=np.int64)
-    return bin_off, bin_items
+    costs = np.ascontiguousarray(costs, dtype=np.float64)
+    order = np.ascontiguousarray(np.argsort(-costs, kind='stable'), dtype=np.int64)
+    return lpt_assign(items, costs, order, nbins)
 
 
 def _kernel_args(plan):

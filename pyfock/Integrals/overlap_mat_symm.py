@@ -94,6 +94,51 @@ def overlap_mat_symm(basis, slice=None):
     S = overlap_mat_symm_internal(bfs_coords[0], bfs_contr_prim_norms[0], bfs_lmn[0], bfs_nprim[0], bfs_coeffs, bfs_prim_norms, bfs_expnts, a, b, c, d)
     return S
 
+@njit(cache=True)
+def overlap_element(i, j, bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts):
+    """Overlap integral of the basis functions ``i`` and ``j`` (one element of :func:`overlap_mat_symm_internal`)."""
+    # (coordinate arithmetic in scalars: no temporary arrays in the primitive loops)
+    Ix = bfs_coords[i, 0]
+    Iy = bfs_coords[i, 1]
+    Iz = bfs_coords[i, 2]
+    lmni = bfs_lmn[i]
+    Ni = bfs_contr_prim_norms[i]
+    result = 0.0
+    Jx = bfs_coords[j, 0]
+    Jy = bfs_coords[j, 1]
+    Jz = bfs_coords[j, 2]
+    IJx = Ix - Jx
+    IJy = Iy - Jy
+    IJz = Iz - Jz
+    tempfac = IJx*IJx + IJy*IJy + IJz*IJz
+    Nj = bfs_contr_prim_norms[j]
+    lmnj = bfs_lmn[j]
+    for ik in range(bfs_nprim[i]):
+        alphaik = bfs_expnts[i][ik]
+        dik = bfs_coeffs[i][ik]
+        Nik = bfs_prim_norms[i][ik]
+        for jk in range(bfs_nprim[j]):
+            alphajk = bfs_expnts[j][jk]
+            gamma = alphaik + alphajk
+            screenfactor = np.exp(-alphaik*alphajk/gamma*tempfac)
+            if (abs(screenfactor)<1.0e-12):
+                continue
+            djk = bfs_coeffs[j][jk]
+            Njk = bfs_prim_norms[j][jk]
+            Px = (alphaik*Ix + alphajk*Jx)/gamma
+            Py = (alphaik*Iy + alphajk*Jy)/gamma
+            Pz = (alphaik*Iz + alphajk*Jz)/gamma
+            Sx = calcS(lmni[0],lmnj[0],gamma,Px - Ix,Px - Jx)
+            Sy = calcS(lmni[1],lmnj[1],gamma,Py - Iy,Py - Jy)
+            Sz = calcS(lmni[2],lmnj[2],gamma,Pz - Iz,Pz - Jz)
+            temp = dik*djk
+            temp = temp*Nik*Njk
+            temp = temp*Ni*Nj
+            temp = temp*screenfactor*Sx*Sy*Sz
+            result += temp
+    return result
+
+
 @njit(parallel=True, cache=True)
 def overlap_mat_symm_internal(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts, start_row, end_row, start_col, end_col):
     # This function calculates the overlap matrix and uses the symmetry property to only calculate half-ish the elements
@@ -133,47 +178,10 @@ def overlap_mat_symm_internal(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_npr
     S = np.zeros(matrix_shape) 
 
     for i in prange(start_row, end_row):
-        I = bfs_coords[i]
-        lmni = bfs_lmn[i]
-        Ni = bfs_contr_prim_norms[i]
         for j in prange(start_col, end_col): #Because we are only evaluating the lower triangular matrix.
             if lower_tri or upper_tri or (both_tri_symm and j<=i) or both_tri_nonsymm:
-                result = 0.0
-                
-                J = bfs_coords[j]
-                IJ = I - J  
-                tempfac = np.sum(IJ**2)
-                
-                Nj = bfs_contr_prim_norms[j]
-                
-                lmnj = bfs_lmn[j]
-                for ik in prange(bfs_nprim[i]):
-                    alphaik = bfs_expnts[i][ik]
-                    dik = bfs_coeffs[i][ik]
-                    Nik = bfs_prim_norms[i][ik]
-                    for jk in prange(bfs_nprim[j]):
-                        
-                        alphajk = bfs_expnts[j][jk]
-                        gamma = alphaik + alphajk
-                        screenfactor = np.exp(-alphaik*alphajk/gamma*tempfac)
-                        if (abs(screenfactor)<1.0e-12):
-                            continue
-                        
-                        djk = bfs_coeffs[j][jk] 
-                        Njk = bfs_prim_norms[j][jk]
-                        
-                        P = (alphaik*I + alphajk*J)/gamma
-                        PI = P - I
-                        PJ = P - J
-                        Sx = calcS(lmni[0],lmnj[0],gamma,PI[0],PJ[0])
-                        Sy = calcS(lmni[1],lmnj[1],gamma,PI[1],PJ[1])
-                        Sz = calcS(lmni[2],lmnj[2],gamma,PI[2],PJ[2])
-                        temp = dik*djk
-                        temp = temp*Nik*Njk
-                        temp = temp*Ni*Nj
-                        temp = temp*screenfactor*Sx*Sy*Sz
-                        result += temp
-                S[i - start_row, j - start_col] = result
+                S[i - start_row, j - start_col] = overlap_element(i, j, bfs_coords, bfs_contr_prim_norms, bfs_lmn,
+                                                                  bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts)
 
     if both_tri_symm:
         #We save time by evaluating only the lower diagonal elements and then use symmetry Si,j=Sj,i 

@@ -282,3 +282,21 @@ def test_scf_and_forces_through_dft_objects():
     assert dft.XC_algo == 3 and dft.xc_plan is not None and dft.xc_plan.cache is None
     assert 'on every leaf' in out.getvalue() and 'XC plan:' in out.getvalue()
     assert abs(energy - results[3][0]) < 1e-9
+
+
+def test_parallel_partition_is_the_serial_one():
+    """The k-d partition built with several threads (large nodes split with all threads, subtrees one per
+    thread) has the leaves and the point order of the serial bisection, also with many equal coordinates."""
+    import numba
+    from pyfock.Integrals.eval_xc_3_helpers import _kd_order, kd_order_parallel
+    rng = np.random.default_rng(8)
+    cases = [rng.uniform(-10, 10, size=(150000, 3)),
+             rng.integers(0, 5, size=(120000, 3)).astype(np.float64),
+             np.column_stack([rng.integers(0, 2, 90000).astype(float), np.zeros(90000), rng.random(90000)])]
+    for X in cases:
+        X = np.ascontiguousarray(X)
+        ref = _kd_order(X, 256)
+        for nt in (2, 3, 4):
+            numba.set_num_threads(min(nt, numba.config.NUMBA_NUM_THREADS))
+            out = kd_order_parallel(X, 256, nt)
+            assert all(np.array_equal(r, o) for r, o in zip(ref, out))

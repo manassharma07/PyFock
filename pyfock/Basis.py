@@ -34,6 +34,14 @@ def _looks_like_float(value):
         return False
 
 
+# Basis-set files already read in this process, keyed by the file name as given.
+# Each entry holds the identity, size and modification/change times of the file (a
+# changed or replaced file is read again) and its blocks as strings. Only the most
+# recently used files are kept.
+_basis_file_cache = {}
+_BASIS_FILE_CACHE_SIZE = 16
+
+
 #Class to store basis function properties
 class Basis:
     """
@@ -287,8 +295,10 @@ class Basis:
         """
         #Convert the keys of basis dictionary to lower case to avoid ambiguity
         self.basisSet = self.createCompleteBasisSet(mol, basis)
-        self.readBasisFunctionInfo(mol, self.basisSet)
-        self.readECPInfo(mol, self.basisSet)
+        # Split the basis set into blocks once; the blocks of each atom are then looked up by element
+        blocks = Basis._indexTurbomoleBlocks(Basis._readTurbomoleBlocks(self.basisSet))
+        self.readBasisFunctionInfo(mol, self.basisSet, blocks)
+        self.readECPInfo(mol, self.basisSet, blocks)
         self.applyECPToMol(mol)
         self.totalnprims = sum(self.nprims)
         self.nshells = len(self.nprims)
@@ -303,65 +313,49 @@ class Basis:
         # normalization factors of primitives,
         # normalization factor for the contraction.
         #---------------------------------------
+        # Shells with the same primitives and angular momentum (the same shell of the same element
+        # on different atoms) have the same labels, normalization factors and radius cutoffs.
+        # These are worked out once for each distinct shell and reused for its copies.
+        shell_functions = {}
         offset = 0
-        ishell = 0
         # Loop through all the shells
-        for i in range(len(self.nprims)):
+        for ishell in range(len(self.nprims)):
             # Number of primitives in a shell
-            numprim = self.nprims[i]
+            numprim = self.nprims[ishell]
             # Angular momentum of a shell
-            lm = self.shells[i] - 1
+            lm = self.shells[ishell] - 1
             # no of bfs in this shell 
             nbf_shell = Data.shell_degen[lm]
             self.bfs_nbfshell.append(nbf_shell)
-            # Assign the lmn triplets and other information corresponding to basis functions
-            # by looping through the degeneracy of the shells.
-            # Example: If the degeneracy is 1 then we loop through [0,1) that is we look
-            # for the 0th element in the Data.shell_lmn dictionary as that corresponds to the 's' lmn triplet.
-            # Similarly if the denegeracy was 3 as for 'p' shell, then we loop from [1,3] and get the 
-            # lmn triplets corresponding to 'p' shell and so on. 
-            offset_shell_labels = Data.shell_lmn_offset[lm]
-            for j in range(offset_shell_labels, nbf_shell + offset_shell_labels):
+            # The exponents and contraction coefficients of the shell
+            expnts = self.prim_expnts[offset : offset+numprim ]
+            coeffs = self.prim_coeffs[offset : offset+numprim ]
+            key = (numprim, lm, tuple(expnts), tuple(coeffs))
+            if key not in shell_functions:
+                shell_functions[key] = self._shellBasisFunctions(numprim, expnts, coeffs, lm, tmoleFormat)
+            radius_cutoff, functions = shell_functions[key]
+            for label, lmn, lm_bf, norms, contr_norm in functions:
                 #Assign the label to the basis function
-                if tmoleFormat:
-                    label = list(Data.shell_lmn_tmole)[j]
-                else:
-                    label = list(Data.shell_lmn)[j]
                 self.bfs_label.append(label)
                 # Assign l,m,n triplet for a basis function
-                if tmoleFormat:
-                    lmn = Data.shell_lmn_tmole[label]
-                else:
-                    lmn = Data.shell_lmn[label]
                 self.bfs_lmn.append(lmn)
                 # Assign the number of primitives in a basis function 
                 self.bfs_nprim.append(numprim)
                 # Assign the the total angular momentum of a basis function
-                self.bfs_lm.append(sum(lmn))
-                # Assign the exponents and contraction coefficients 
-                expnts = self.prim_expnts[offset : offset+numprim ]
-                self.bfs_expnts.append(expnts)
-                coeffs = self.prim_coeffs[offset : offset+numprim ]
-                self.bfs_coeffs.append(coeffs)
+                self.bfs_lm.append(lm_bf)
+                # Assign the exponents and contraction coefficients (each basis function gets its own lists)
+                self.bfs_expnts.append(self.prim_expnts[offset : offset+numprim ])
+                self.bfs_coeffs.append(self.prim_coeffs[offset : offset+numprim ])
                 # Assign Radius Cutoffs
-                radius_cutoff = 0.0
-                # Loop over primitives
-                eeta_log = np.log(1.0E-9)
-                for iprim_ in range(len(expnts)):
-                    radius_cutoff = np.maximum(radius_cutoff, np.sqrt(1.0/expnts[iprim_]*(np.log(expnts[iprim_])/2.0 - eeta_log)))
                 self.bfs_radius_cutoff.append(radius_cutoff)
                 # Assign the normalization factors for all the primitives corresponding to a BF
-                norms = []
-                for k in range(offset,offset+numprim):
-                    norms.append(self.normalizationFactor(self.prim_expnts[k],lmn[0],lmn[1],lmn[2]))
-                self.bfs_prim_norms.append(norms)
-                self.bfs_contr_prim_norms.append(self.normalizationFactorContraction(expnts, coeffs, norms, lmn[0],lmn[1],lmn[2], lm))
+                self.bfs_prim_norms.append(list(norms))
+                self.bfs_contr_prim_norms.append(contr_norm)
                 # Assign coordinates to the basis functions
-                self.bfs_coords.append(self.shell_coords[i])
+                self.bfs_coords.append(self.shell_coords[ishell])
                 # Assign shell index to the basis functions
                 self.bfs_shell_index.append(ishell)
-                
-            ishell += 1    
+
             offset = offset + numprim
         self.bfs_nao = len(self.bfs_label)   
 
@@ -460,15 +454,64 @@ class Basis:
         factor = np.power(temp*sum,-1/2)
         return factor
 
+    def _shellBasisFunctions(self, numprim, expnts, coeffs, lm, tmoleFormat):
+        """
+        Radius cutoff and basis functions of a shell.
+
+        Args:
+            numprim (int): Number of primitives in the shell
+            expnts (list): Exponents of the primitives
+            coeffs (list): Contraction coefficients of the primitives
+            lm (int): Angular momentum of the shell
+            tmoleFormat (bool): Whether to use TURBOMOLE format ordering for basis functions
+
+        Returns:
+            tuple: The radius cutoff of the basis functions of the shell, and a list with a tuple
+            (label, (l, m, n) triplet, angular momentum, normalization factors of the primitives,
+            normalization factor of the contraction) for each basis function of the shell
+        """
+        if tmoleFormat:
+            shell_lmn = Data.shell_lmn_tmole
+        else:
+            shell_lmn = Data.shell_lmn
+        labels = list(shell_lmn)
+        # Radius cutoff (the same for all basis functions of the shell)
+        radius_cutoff = 0.0
+        eeta_log = np.log(1.0E-9)
+        # Loop over primitives
+        for iprim_ in range(len(expnts)):
+            radius_cutoff = np.maximum(radius_cutoff, np.sqrt(1.0/expnts[iprim_]*(np.log(expnts[iprim_])/2.0 - eeta_log)))
+        # Assign the lmn triplets and other information corresponding to basis functions
+        # by looping through the degeneracy of the shells.
+        # Example: If the degeneracy is 1 then we loop through [0,1) that is we look
+        # for the 0th element in the Data.shell_lmn dictionary as that corresponds to the 's' lmn triplet.
+        # Similarly if the denegeracy was 3 as for 'p' shell, then we loop from [1,3] and get the
+        # lmn triplets corresponding to 'p' shell and so on.
+        nbf_shell = Data.shell_degen[lm]
+        offset_shell_labels = Data.shell_lmn_offset[lm]
+        functions = []
+        for j in range(offset_shell_labels, nbf_shell + offset_shell_labels):
+            label = labels[j]
+            lmn = shell_lmn[label]
+            # The normalization factors for all the primitives corresponding to a BF
+            norms = []
+            for k in range(numprim):
+                norms.append(self.normalizationFactor(expnts[k],lmn[0],lmn[1],lmn[2]))
+            contr_norm = self.normalizationFactorContraction(expnts, coeffs, norms, lmn[0],lmn[1],lmn[2], lm)
+            functions.append((label, lmn, sum(lmn), norms, contr_norm))
+        return radius_cutoff, functions
+
 
     def _readTurbomoleBlocks(text):
         blocks = []
-        lines = text.splitlines()
+        # Every line is used without its surrounding white space, so strip each line once
+        lines = [line.strip() for line in text.splitlines()]
+        nlines = len(lines)
         section = 'basis'
         i = 0
 
-        while i < len(lines):
-            line = lines[i].strip()
+        while i < nlines:
+            line = lines[i]
             lower = line.lower()
             if lower.startswith('$basis'):
                 section = 'basis'
@@ -483,23 +526,24 @@ class Basis:
                 continue
 
             if line == '*':
-                if i + 1 >= len(lines):
+                if i + 1 >= nlines:
                     break
-                header = lines[i + 1].strip()
+                header = lines[i + 1]
                 if header == '' or header == '*' or header.startswith('$'):
                     i += 1
                     continue
 
                 j = i + 2
-                if j < len(lines) and lines[j].strip() == '*':
+                if j < nlines and lines[j] == '*':
                     j += 1
 
                 block_lines = []
-                while j < len(lines) and lines[j].strip() != '*':
-                    block_line = lines[j].strip()
-                    if block_line.lower().startswith('$basis'):
+                while j < nlines and lines[j] != '*':
+                    block_line = lines[j]
+                    # Only a line starting with '$' can be a '$basis' or '$ecp' line
+                    if block_line.startswith('$') and block_line.lower().startswith('$basis'):
                         section = 'basis'
-                    elif block_line.lower().startswith('$ecp'):
+                    elif block_line.startswith('$') and block_line.lower().startswith('$ecp'):
                         section = 'ecp'
                     else:
                         block_lines.append(block_line)
@@ -518,26 +562,35 @@ class Basis:
 
         return blocks
 
-    def _findTurbomoleBlock(text, key, block_type='basis'):
-        blocks = Basis._readTurbomoleBlocks(text)
-        key_lower = key.lower()
-        block_type = block_type.lower()
+    def _indexTurbomoleBlocks(blocks):
+        """
+        Dictionary that maps (element in lower case, 'basis' or 'ecp') to the first block of
+        that type for the element, in the order of the blocks. A block is an ECP block if it
+        is in an ECP section or if its header contains 'ecp' (in any case).
 
+        Args:
+            blocks (list): Blocks from _readTurbomoleBlocks
+
+        Returns:
+            dict: The first block of each element and block type
+        """
+        index = {}
         for block in blocks:
             header_words = block['header'].split()
             if len(header_words) == 0:
                 continue
-            if header_words[0].lower() != key_lower:
-                continue
+            if block['section'] == 'ecp' or 'ecp' in block['header'].lower():
+                block_type = 'ecp'
+            else:
+                block_type = 'basis'
+            key = (header_words[0].lower(), block_type)
+            if key not in index:
+                index[key] = block
+        return index
 
-            header_lower = block['header'].lower()
-            is_ecp = block['section'] == 'ecp' or 'ecp' in header_lower
-            if block_type == 'ecp' and is_ecp:
-                return block
-            if block_type == 'basis' and not is_ecp:
-                return block
-
-        return None
+    def _findTurbomoleBlock(text, key, block_type='basis'):
+        index = Basis._indexTurbomoleBlocks(Basis._readTurbomoleBlocks(text))
+        return index.get((key.lower(), block_type.lower()))
 
     def _turbomoleBlockToString(block):
         if block is None:
@@ -563,17 +616,75 @@ class Basis:
         """
         #This functions returns the basis set block corresponding to a particular atom (key)
         #The file to be read from is assumed to follow TURBOMOLE's format
-        file = open(filename, 'r')
-        fileContentsInString=file.read()
-        file.close()
-        block = Basis._findTurbomoleBlock(fileContentsInString, key, block_type=block_type)
-        if block is None:
+        block_strings = Basis._readBasisSetFile(filename)
+        return Basis._blockFromFile(block_strings, key, filename, block_type, quiet)
+
+    def _readBasisSetFile(filename):
+        """
+        Blocks of a basis-set file in TURBOMOLE format as strings (see _turbomoleBlockToString),
+        keyed by (element in lower case, 'basis' or 'ecp') as in _indexTurbomoleBlocks.
+        The file is read and parsed only once and kept in memory; it is read again when
+        it has been changed or replaced.
+
+        Args:
+            filename (str): Path to the basis set file
+
+        Returns:
+            dict: Block strings of the file
+        """
+        status = os.stat(filename)
+        stamp = (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+        cached = _basis_file_cache.pop(filename, None)
+        if cached is None or cached[0] != stamp:
+            with open(filename, 'r') as file:
+                fileContentsInString = file.read()
+            index = Basis._indexTurbomoleBlocks(Basis._readTurbomoleBlocks(fileContentsInString))
+            block_strings = {key: Basis._turbomoleBlockToString(block) for key, block in index.items()}
+            cached = (stamp, block_strings)
+        # The most recently used file goes to the end; the least recently used one is dropped
+        _basis_file_cache[filename] = cached
+        if len(_basis_file_cache) > _BASIS_FILE_CACHE_SIZE:
+            _basis_file_cache.pop(next(iter(_basis_file_cache)), None)
+        return cached[1]
+
+    def _blockFromFile(block_strings, key, filename, block_type, quiet):
+        """
+        Block of the atomic species key from the block strings of a file (see _readBasisSetFile),
+        or False (with a message for a missing basis block unless quiet) if the file has none.
+        """
+        block_string = block_strings.get((key.lower(), block_type.lower()))
+        if block_string is None:
             if block_type == 'basis' and not quiet:
                 print('The basis set corresponding to atom',key, ' was not found in ',filename)
             return False
-        return Basis._turbomoleBlockToString(block)
-        
-        
+        return block_string
+
+    def _readBlocksForSpecies(species, filename, quiet):
+        """
+        Basis set block followed by the ECP block (if there is one) of each atomic species in
+        the list species, read from a TURBOMOLE format file, as one string.
+
+        Args:
+            species (list): Atomic species symbols, one per atom
+            filename (str): Path to the basis set file
+            quiet (bool): Suppress missing-basis messages when True
+
+        Returns:
+            str: The blocks of all the atoms
+        """
+        if len(species) == 0:
+            return ''
+        block_strings = Basis._readBasisSetFile(filename)
+        pieces = []
+        for key in species:
+            basis_block = Basis._blockFromFile(block_strings, key, filename, 'basis', quiet)
+            if basis_block is not False:
+                pieces.append(basis_block)
+            ecp_block = Basis._blockFromFile(block_strings, key, filename, 'ecp', True)
+            if ecp_block is not False:
+                pieces.append(ecp_block)
+        return ''.join(pieces)
+
 
     
       
@@ -624,20 +735,12 @@ class Basis:
             print('Error: A basis set name is needed!')
             return basisSet
         #If mol is provided then load the same basis set to all atoms
+        #(the basis set block and the ECP block, if any, of each atom in turn)
         if not mol is None:
-            for i in range(mol.natoms):
-                basis_block = Basis.readBasisSetFromFile(mol.basisSpecies[i], basis_name, block_type='basis', quiet=quiet)
-                if basis_block is not False:
-                    basisSet = basisSet + basis_block
-                ecp_block = Basis.readBasisSetFromFile(mol.basisSpecies[i], basis_name, block_type='ecp', quiet=True)
-                if ecp_block is not False:
-                    basisSet = basisSet + ecp_block
+            species = [mol.basisSpecies[i] for i in range(mol.natoms)]
+            basisSet = basisSet + Basis._readBlocksForSpecies(species, basis_name, quiet)
         elif atom is not None:
-            basis_block = Basis.readBasisSetFromFile(atom, basis_name, block_type='basis', quiet=quiet)
-            basisSet = basis_block if basis_block is not False else ''
-            ecp_block = Basis.readBasisSetFromFile(atom, basis_name, block_type='ecp', quiet=True)
-            if ecp_block is not False:
-                basisSet = basisSet + ecp_block
+            basisSet = Basis._readBlocksForSpecies([atom], basis_name, quiet)
         basisSet =  basisSet.replace('D+', 'E+')
         basisSet =  basisSet.replace('D-', 'E-')
         return basisSet
@@ -663,20 +766,12 @@ class Basis:
             print('Error: A basis set name is needed!')
             return basisSet
         #If mol is provided then load the same basis set to all atoms
+        #(the basis set block and the ECP block, if any, of each atom in turn)
         if not mol is None:
-            for i in range(mol.natoms):
-                basis_block = Basis.readBasisSetFromFile(mol.basisSpecies[i], basis_name, block_type='basis', quiet=quiet)
-                if basis_block is not False:
-                    basisSet = basisSet + basis_block
-                ecp_block = Basis.readBasisSetFromFile(mol.basisSpecies[i], basis_name, block_type='ecp', quiet=True)
-                if ecp_block is not False:
-                    basisSet = basisSet + ecp_block
+            species = [mol.basisSpecies[i] for i in range(mol.natoms)]
+            basisSet = basisSet + Basis._readBlocksForSpecies(species, basis_name, quiet)
         elif atom is not None:
-            basis_block = Basis.readBasisSetFromFile(atom, basis_name, block_type='basis', quiet=quiet)
-            basisSet = basis_block if basis_block is not False else ''
-            ecp_block = Basis.readBasisSetFromFile(atom, basis_name, block_type='ecp', quiet=True)
-            if ecp_block is not False:
-                basisSet = basisSet + ecp_block
+            basisSet = Basis._readBlocksForSpecies([atom], basis_name, quiet)
         basisSet =  basisSet.replace('D+', 'E+')
         basisSet =  basisSet.replace('D-', 'E-')
         return basisSet
@@ -705,9 +800,12 @@ class Basis:
                 #TODO otherwise the basis set contains repeat basis sets for repeated atoms
                 #TODO The current form may(it doesn't yet) cause problem when creating basis function information
                 #TODO For even further generality let users label atoms, so that different basis may be used for same atoms with different labels
+                pieces = []
                 for i in range(mol.natoms):
                     if mol.atomicSpecies[i].lower() in basis:
-                        totBasisSet = totBasisSet+ basis[mol.basisSpecies[i].lower()]+'\n'
+                        pieces.append(basis[mol.basisSpecies[i].lower()])
+                        pieces.append('\n')
+                totBasisSet = ''.join(pieces)
                 totBasisSet =  totBasisSet.replace('D+', 'E+')
                 totBasisSet =  totBasisSet.replace('D-', 'E-')
                 return totBasisSet
@@ -983,13 +1081,14 @@ class Basis:
     #             #Or assign the default basis set
     #                 self.basis_name_local[mol.atomicSpecies[i]] = basis_name_local['default']
 
-    def readBasisFunctionInfo(self, mol, basisSet):
+    def readBasisFunctionInfo(self, mol, basisSet, blocks=None):
         """
         Read and parse the basis set information to populate basis function properties.
         
         Args:
             mol: Mol object containing molecular information
             basisSet (str): Complete basis set string in TURBOMOLE format
+            blocks (dict, optional): Blocks of basisSet from _indexTurbomoleBlocks, if already available
             
         Returns:
             None - populates internal data structures with basis function information
@@ -997,68 +1096,41 @@ class Basis:
         #TODO Add error checks,
         #TODO Like check if the basis set contains the needed atoms or not, and other checks that you can think of
         #TODO Also, add error messages explaining what is happening
+        if blocks is None:
+            blocks = Basis._indexTurbomoleBlocks(Basis._readTurbomoleBlocks(basisSet))
 
         #Read the basis set and set the basis set information
+        #The shells of each element are read from its block once and used for all its atoms
+        element_shells = {}
         indx_shell = 0
         for i in range(mol.natoms):
-            block = Basis._findTurbomoleBlock(basisSet, mol.basisSpecies[i], block_type='basis')
-            if block is None:
-                print('The basis set corresponding to atom ',mol.basisSpecies[i], ' was not found in the provided basis set.')
-                continue
-
-            lines = block['lines']
-            currentLineNo = 0
-            while currentLineNo < len(lines):
-                line = lines[currentLineNo].strip()
-                splitLine = line.split()
-                if len(splitLine) < 2:
-                    currentLineNo = currentLineNo + 1
+            key = mol.basisSpecies[i].lower()
+            if key not in element_shells:
+                block = blocks.get((key, 'basis'))
+                if block is None:
+                    print('The basis set corresponding to atom ',mol.basisSpecies[i], ' was not found in the provided basis set.')
                     continue
+                element_shells[key] = Basis._readShells(block['lines'])
 
-                try:
-                    nprim_shell = int(splitLine[0])
-                except ValueError:
-                    currentLineNo = currentLineNo + 1
-                    continue
-
-                shell_label = splitLine[1].lower()
-                if shell_label not in Data.shell_dict:
-                    currentLineNo = currentLineNo + 1
-                    continue
-
-                #Read the shell information
-                #Read the number of primitives in the given shell  Ex: '3  s'
+            for nprim_shell, shell_label, l, expnts, coeffs in element_shells[key]:
+                #The number of primitives in the given shell  Ex: '3  s'
                 self.nprims.append(nprim_shell)
-                #Read the shell type Ex: '3  s'
+                #The shell type Ex: '3  s'
                 self.shellsLabel.append(shell_label)
-                #Get the angular momentum 'l' corresponding to the shell type.
+                #The angular momentum 'l' corresponding to the shell type.
                 #Ex: 's'->1, 'p'->2, 'd'->3, etc.
-                l = Data.shell_dict[shell_label]
                 self.shells.append(l)
                 self.shell_degen.append(Data.shell_degen[l-1])
                 self.shell_coords.append(mol.coordsBohrs[i])
-
-                for k in range(nprim_shell):
-                    currentLineNo = currentLineNo + 1
-                    line = lines[currentLineNo].strip()
-                    splitLine = line.split()
-                    splitLine[0] = splitLine[0].replace('D+', 'E+')
-                    splitLine[0] = splitLine[0].replace('D-', 'E-')
-                    splitLine[1] = splitLine[1].replace('D+', 'E+')
-                    splitLine[1] = splitLine[1].replace('D-', 'E-')
-                    self.prim_expnts.append(float(splitLine[0]))
-                    self.prim_coeffs.append(float(splitLine[1]))
-                    self.prim_coords.append(mol.coordsBohrs[i])
-                    self.prim_atoms.append(i)
-                    self.prim_shells.append(indx_shell)
+                #The primitives of the shell
+                self.prim_expnts.extend(expnts)
+                self.prim_coeffs.extend(coeffs)
+                self.prim_coords.extend([mol.coordsBohrs[i] for k in range(nprim_shell)])
+                self.prim_atoms.extend([i] * nprim_shell)
+                self.prim_shells.extend([indx_shell] * nprim_shell)
 
                 indx_shell +=1
-                for ibf in range(int(l*(l+1)/2.0)):
-                    self.bfs_atoms.append(i)
-
-                currentLineNo = currentLineNo + 1
-
-                        
+                self.bfs_atoms.extend([i] * int(l*(l+1)/2.0))
 
         #Now that the reading of shells and their primitives is done
         
@@ -1066,65 +1138,79 @@ class Basis:
         # basis functions
         #for i in range(shells
 
-    def readECPInfo(self, mol, basisSet):
+    def _readShells(lines):
         """
-        Read TURBOMOLE-style effective core potential blocks from the basis string.
+        Read the shells of a basis set block in TURBOMOLE format.
+
+        Args:
+            lines (list): Lines of the block (see _readTurbomoleBlocks)
+
+        Returns:
+            list: A tuple (number of primitives, shell label, angular momentum 'l' + 1, exponents,
+            contraction coefficients) for each shell of the block
         """
-        for i in range(mol.natoms):
-            block = Basis._findTurbomoleBlock(basisSet, mol.basisSpecies[i], block_type='ecp')
-            if block is None:
+        shells = []
+        currentLineNo = 0
+        while currentLineNo < len(lines):
+            line = lines[currentLineNo].strip()
+            splitLine = line.split()
+            if len(splitLine) < 2:
+                currentLineNo = currentLineNo + 1
                 continue
 
-            ncore = 0
-            lmax = -1
-            local_l = -1
-            local_label = ''
-            local_terms = []
-            projector_terms = {}
-            current_channel = None
+            try:
+                nprim_shell = int(splitLine[0])
+            except ValueError:
+                currentLineNo = currentLineNo + 1
+                continue
 
-            for line in block['lines']:
-                line = line.strip()
-                if line == '':
-                    continue
-                lower = line.lower()
-                if 'ncore' in lower:
-                    ncore_match = re.search(r'ncore\s*=\s*([0-9]+)', lower)
-                    lmax_match = re.search(r'lmax\s*=\s*([0-9]+)', lower)
-                    if ncore_match is not None:
-                        ncore = int(ncore_match.group(1))
-                    if lmax_match is not None:
-                        lmax = int(lmax_match.group(1))
-                    continue
+            shell_label = splitLine[1].lower()
+            if shell_label not in Data.shell_dict:
+                currentLineNo = currentLineNo + 1
+                continue
 
+            #Get the angular momentum 'l' corresponding to the shell type.
+            #Ex: 's'->1, 'p'->2, 'd'->3, etc.
+            l = Data.shell_dict[shell_label]
+            expnts = []
+            coeffs = []
+            for k in range(nprim_shell):
+                currentLineNo = currentLineNo + 1
+                line = lines[currentLineNo].strip()
                 splitLine = line.split()
-                if len(splitLine) == 0:
-                    continue
+                splitLine[0] = splitLine[0].replace('D+', 'E+')
+                splitLine[0] = splitLine[0].replace('D-', 'E-')
+                splitLine[1] = splitLine[1].replace('D+', 'E+')
+                splitLine[1] = splitLine[1].replace('D-', 'E-')
+                expnts.append(float(splitLine[0]))
+                coeffs.append(float(splitLine[1]))
+            shells.append((nprim_shell, shell_label, l, expnts, coeffs))
 
-                first = splitLine[0].lower()
-                if len(splitLine) == 1 and not _looks_like_float(first):
-                    if '-' in first:
-                        channel_label = first.split('-')[0]
-                        current_channel = ('projector', Data.shell_dict[channel_label] - 1)
-                        if current_channel[1] not in projector_terms:
-                            projector_terms[current_channel[1]] = []
-                    else:
-                        local_label = first
-                        local_l = Data.shell_dict[local_label] - 1
-                        current_channel = ('local', local_l)
-                    continue
+            currentLineNo = currentLineNo + 1
+        return shells
 
-                if current_channel is None or len(splitLine) < 3:
-                    continue
+    def readECPInfo(self, mol, basisSet, blocks=None):
+        """
+        Read TURBOMOLE-style effective core potential blocks from the basis string.
 
-                coeff = float(splitLine[0].replace('D+', 'E+').replace('D-', 'E-'))
-                power = int(float(splitLine[1]))
-                exponent = float(splitLine[2].replace('D+', 'E+').replace('D-', 'E-'))
-                term = (coeff, power, exponent)
-                if current_channel[0] == 'local':
-                    local_terms.append(term)
-                else:
-                    projector_terms[current_channel[1]].append(term)
+        Args:
+            mol: Mol object containing molecular information
+            basisSet (str): Complete basis set string in TURBOMOLE format
+            blocks (dict, optional): Blocks of basisSet from _indexTurbomoleBlocks, if already available
+        """
+        if blocks is None:
+            blocks = Basis._indexTurbomoleBlocks(Basis._readTurbomoleBlocks(basisSet))
+
+        #The ECP of each element is read from its block once and copied for all its atoms
+        element_ecps = {}
+        for i in range(mol.natoms):
+            key = mol.basisSpecies[i].lower()
+            block = blocks.get((key, 'ecp'))
+            if block is None:
+                continue
+            if key not in element_ecps:
+                element_ecps[key] = Basis._readECPBlock(block['lines'])
+            ncore, lmax, local_l, local_label, local_terms, projector_terms = element_ecps[key]
 
             if ncore == 0 and len(local_terms) == 0 and len(projector_terms) == 0:
                 continue
@@ -1137,8 +1223,8 @@ class Basis:
                 'lmax': lmax,
                 'local_l': local_l,
                 'local_label': local_label,
-                'local_terms': local_terms,
-                'projector_terms': projector_terms,
+                'local_terms': list(local_terms),
+                'projector_terms': {l_projector: list(terms) for l_projector, terms in projector_terms.items()},
                 'coords': np.array(mol.coordsBohrs[i], dtype=np.float64),
             }
             self.ecps.append(ecp)
@@ -1147,6 +1233,71 @@ class Basis:
             self.ecp_total_core_electrons += ncore
 
         self.has_ecp = len(self.ecps) > 0
+
+    def _readECPBlock(lines):
+        """
+        Read the effective core potential of an ECP block in TURBOMOLE format.
+
+        Args:
+            lines (list): Lines of the block (see _readTurbomoleBlocks)
+
+        Returns:
+            tuple: (ncore, lmax, local_l, local_label, local_terms, projector_terms), where the
+            terms are (coefficient, power, exponent) tuples and projector_terms is a dictionary
+            mapping the angular momentum of each projector to its terms
+        """
+        ncore = 0
+        lmax = -1
+        local_l = -1
+        local_label = ''
+        local_terms = []
+        projector_terms = {}
+        current_channel = None
+
+        for line in lines:
+            line = line.strip()
+            if line == '':
+                continue
+            lower = line.lower()
+            if 'ncore' in lower:
+                ncore_match = re.search(r'ncore\s*=\s*([0-9]+)', lower)
+                lmax_match = re.search(r'lmax\s*=\s*([0-9]+)', lower)
+                if ncore_match is not None:
+                    ncore = int(ncore_match.group(1))
+                if lmax_match is not None:
+                    lmax = int(lmax_match.group(1))
+                continue
+
+            splitLine = line.split()
+            if len(splitLine) == 0:
+                continue
+
+            first = splitLine[0].lower()
+            if len(splitLine) == 1 and not _looks_like_float(first):
+                if '-' in first:
+                    channel_label = first.split('-')[0]
+                    current_channel = ('projector', Data.shell_dict[channel_label] - 1)
+                    if current_channel[1] not in projector_terms:
+                        projector_terms[current_channel[1]] = []
+                else:
+                    local_label = first
+                    local_l = Data.shell_dict[local_label] - 1
+                    current_channel = ('local', local_l)
+                continue
+
+            if current_channel is None or len(splitLine) < 3:
+                continue
+
+            coeff = float(splitLine[0].replace('D+', 'E+').replace('D-', 'E-'))
+            power = int(float(splitLine[1]))
+            exponent = float(splitLine[2].replace('D+', 'E+').replace('D-', 'E-'))
+            term = (coeff, power, exponent)
+            if current_channel[0] == 'local':
+                local_terms.append(term)
+            else:
+                projector_terms[current_channel[1]].append(term)
+
+        return ncore, lmax, local_l, local_label, local_terms, projector_terms
 
     def applyECPToMol(self, mol):
         """
@@ -1216,10 +1367,23 @@ class Basis:
         # self.nprims_angmom_list = result
         return result
 
+# Double factorials already computed, keyed by the (integer) argument
+_factorial2_cache = {}
+
 def safe_factorial2(n):
     if n <= 0:
         return 1.0
-    return factorial2(n)
+    if not isinstance(n, (int, np.integer)):
+        return factorial2(n)
+    value = _factorial2_cache.get(n)
+    if value is None:
+        value = factorial2(n)
+        _factorial2_cache[n] = value
+    # factorial2 may return a zero-dimensional array, which can be changed in place:
+    # every caller gets its own copy so that the stored value stays as computed
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    return value
 
 @njit(cache=True, parallel=True, fastmath=True)
 def _transform_kernel_sph2cart(

@@ -60,11 +60,8 @@ from .Basis import Basis
 from .Grids import Grids
 from .Integrals import eval_xc_emb as emb
 from .Integrals.eval_xc_3 import build_xc_plan
-from .Integrals.df_algo10_helpers import pack_basis_arrays
-from .Integrals.overlap_mat_symm import overlap_mat_symm_internal
-from .Integrals.kin_mat_symm import kin_mat_symm_internal_optimized
-from .Integrals.nuc_mat_symm import nuc_mat_symm_internal
-from .Integrals.schwarz_helpers import rys_eri_4c2e_diag_internal
+from .Integrals.eval_xc_3_helpers import pruning_mask
+from .Integrals.block_one_electron import block_one_electron
 from . import Embedding_Helper as EH
 
 __all__ = ['sDFT']
@@ -380,9 +377,8 @@ class sDFT:
 
     def _prune(self, grids, plan, rho, build):
         """Drop the points with a negligible starting density and partition the remaining grid again."""
-        keep_plan = np.abs(rho * plan.weights) >= 1e-11
-        keep = np.zeros(plan.ngrids, dtype=bool)
-        keep[plan.perm] = keep_plan
+        keep = np.empty(plan.ngrids, dtype=np.bool_)
+        pruning_mask(np.ascontiguousarray(rho, dtype=np.float64), plan.weights, plan.perm, 1e-11, keep)
         ndel = int(keep.shape[0] - np.count_nonzero(keep))
         if ndel > 0:
             if hasattr(grids, 'prune_by_mask'):
@@ -419,31 +415,25 @@ class sDFT:
                     + ' basis functions; ' + ('spherical' if self.sao else 'Cartesian') + ' basis functions.')
         tm['subsystems'] = timer() - t0
 
-        # ---- one-electron integrals of every subsystem block (all nuclei)
+        # ---- one-electron integrals of every subsystem block (all nuclei) and the Schwarz factors of the
+        # pairs within the subsystems, all blocks in one parallel pass; the blocks are stored one after the
+        # other, which is the layout of SubsystemGrid.pack
         t0 = timer()
-        packed = pack_basis_arrays(basis)
-        Z = np.array(mol.Zcharges)
-        Rn = np.ascontiguousarray(np.asarray(mol.coordsBohrs, dtype=np.float64).reshape(-1, 3))
+        S_1e, T_1e, V_1e, Q_1e = block_one_electron(basis, mol, b0, schwarz_screening=self.strict_schwarz,
+                                                    ncores=ncores)
+        blk = np.zeros(nsub + 1, dtype=np.int64)
+        blk[1:] = np.cumsum(sub_n ** 2)
         sqrt_diag = np.zeros((nao, nao))
         for I in range(nsub):
             a, b = int(b0[I]), int(b0[I + 1])
-            d = rys_eri_4c2e_diag_internal(*(np.ascontiguousarray(arr[a:b]) for arr in packed))
-            sqrt_diag[a:b, a:b] = np.sqrt(np.abs(d))
-        S_blk, H_blk = [], []
-        dummy = np.zeros((1, 1))
-        Vecp = Integrals.ecp_mat_symm(basis) if getattr(basis, 'has_ecp', False) else None
-        for I in range(nsub):
-            a, b = int(b0[I]), int(b0[I + 1])
-            S_blk.append(overlap_mat_symm_internal(*packed, a, b, a, b))
-            T = kin_mat_symm_internal_optimized(*packed, a, b, a, b)
-            if self.strict_schwarz:
-                V = nuc_mat_symm_internal(*packed, a, b, a, b, Z, Rn, int(mol.natoms), sqrt_diag, True)
-            else:
-                V = nuc_mat_symm_internal(*packed, a, b, a, b, Z, Rn, int(mol.natoms), dummy, False)
-            H = T + V
-            if Vecp is not None:
-                H = H + Vecp[a:b, a:b]
-            H_blk.append(H)
+            sqrt_diag[a:b, a:b] = Q_1e[blk[I]:blk[I + 1]].reshape(b - a, b - a)
+        S_blk = [S_1e[blk[I]:blk[I + 1]].reshape(int(sub_n[I]), int(sub_n[I])) for I in range(nsub)]
+        H_1e = T_1e + V_1e
+        if getattr(basis, 'has_ecp', False):
+            Vecp = Integrals.ecp_mat_symm(basis)
+            for I in range(nsub):
+                a, b = int(b0[I]), int(b0[I + 1])
+                H_1e[blk[I]:blk[I + 1]] += Vecp[a:b, a:b].ravel()
         Enn = EH.nuclear_repulsion(mol)
         tm['one_electron'] = timer() - t0
 
@@ -509,7 +499,7 @@ class sDFT:
                                  np.ascontiguousarray(g.weights, dtype=np.float64), ncores=ncores)
         plan = build(grids)
         if generated and self.prune_grids:
-            sg0 = emb.SubsystemGrid(plan, sh_sub)
+            sg0 = emb.SubsystemGrid(plan, sh_sub, potential=False)
             plan = self._prune(grids, plan, emb.subsystem_density(sg0, sg0.pack(D_blk), ncores), build)
         else:
             self._print('Grid: ' + str(plan.ngrids) + ' points.')
@@ -522,12 +512,14 @@ class sDFT:
         t0 = timer()
         spaces = _BlockSpaces(basis, b0, S_blk, [n // 2 for n in nel], self.sao)
         ptr = sgrid.sub_ptr
-        H_flat = sgrid.pack(H_blk)
+        H_flat = H_1e
         D_flat = sgrid.pack(D_blk)
         Dw = spaces.density_to_work(spaces.gather(D_flat, ptr))
-        rows = np.concatenate([np.repeat(np.arange(b0[I], b0[I + 1]), sub_n[I]) for I in range(nsub)])
-        cols = np.concatenate([np.tile(np.arange(b0[I], b0[I + 1]), sub_n[I]) for I in range(nsub)])
+        # position of every element of the flat blocks in a matrix of the whole basis (row-major)
+        flat_idx = np.concatenate([(np.arange(b0[I], b0[I + 1])[:, None] * nao + np.arange(b0[I], b0[I + 1])[None, :]).ravel()
+                                   for I in range(nsub)])
         D_full = np.zeros((nao, nao))
+        J_full = np.zeros((nao, nao)) if self.isDF else None
         tm['setup_linear_algebra'] = timer() - t0
 
         rho_xc = float(self.rho_cutoff if self.rho_cutoff_xc is None else self.rho_cutoff_xc)
@@ -545,23 +537,23 @@ class sDFT:
             t_it = timer()
             # ---- Coulomb matrices of all subsystems (potential of the total density)
             t0 = timer()
-            D_full[rows, cols] = D_flat
+            np.put(D_full, flat_idx, D_flat)
             if self.isDF:
                 gamma = df.gamma(dfplan, D_full)
                 coeff = df.solve(gamma)
-                J_flat = df.J(dfplan, coeff)[rows, cols]
+                J_flat = np.take(df.J(dfplan, coeff, out=J_full), flat_idx)
                 EJ = 0.5 * float(np.dot(gamma, coeff))
             else:
                 # the four-center matrices are updated with the change of the density; with a hybrid
                 # functional the same pass gives the exchange within the subsystems
                 if J_flat is not None:
-                    D_full[rows, cols] = D_flat - D_last
+                    np.put(D_full, flat_idx, D_flat - D_last)
                 if exx != 0.0:
                     dJ, dK = fc.JK(D_full)
-                    K_flat = dK[rows, cols] if K_flat is None else K_flat + dK[rows, cols]
+                    K_flat = np.take(dK, flat_idx) if K_flat is None else K_flat + np.take(dK, flat_idx)
                 else:
                     dJ = fc.J(D_full)
-                J_flat = dJ[rows, cols] if J_flat is None else J_flat + dJ[rows, cols]
+                J_flat = np.take(dJ, flat_idx) if J_flat is None else J_flat + np.take(dJ, flat_idx)
                 D_last = D_flat.copy()
                 EJ = 0.5 * float(np.dot(D_flat, J_flat))
             tm['coulomb'] = tm.get('coulomb', 0.0) + timer() - t0
@@ -612,9 +604,7 @@ class sDFT:
         self.dmats = [np.array(D) for D in sgrid.unpack(D_flat)]
         self.mo_energies = spaces.per_subsystem(eps)
         self.mo_coefficients = spaces.per_subsystem(C)
-        T_flat = sgrid.pack([kin_mat_symm_internal_optimized(*packed, int(b0[I]), int(b0[I + 1]), int(b0[I]), int(b0[I + 1]))
-                             for I in range(nsub)])
-        Ekin = float(np.dot(D_flat, T_flat))
+        Ekin = float(np.dot(D_flat, T_1e))
         self.energies = {'total': E, 'kinetic': Ekin, 'nuclear_attraction_and_ecp': E1 - Ekin,
                          'nuclear_repulsion': Enn, 'coulomb': EJ, 'xc': en['Exc'],
                          'kinetic_nonadditive': en['T_nadd'], 'electrons': en['nelec'],
@@ -892,6 +882,47 @@ class sDFT:
                         % (d['metric'], d['cholesky'], d['plans'], d['gamma'], d['solve'], d['J']))
 
 
+@numba.njit(parallel=True, cache=True)
+def _eigh_batch(X, F, nocc, eps, C, D):
+    """Member ``k`` of a batch: the eigenvalues ``eps[k]`` and orbitals ``C[k] = X_k c`` of
+    ``X_k^T F_k X_k`` (``c`` its eigenvectors) and the closed-shell density matrix
+    ``D[k] = 2 C_k[:, :nocc] C_k[:, :nocc]^T``; the members in parallel."""
+    nmem, nw, m = X.shape
+    for k in numba.prange(nmem):
+        Xk = X[k]
+        Fk = F[k]
+        FX = np.zeros((nw, m))
+        for i in range(nw):
+            for l in range(nw):
+                f = Fk[i, l]
+                for j in range(m):
+                    FX[i, j] += f * Xk[l, j]
+        Fo = np.zeros((m, m))
+        for l in range(nw):
+            for i in range(m):
+                x = Xk[l, i]
+                for j in range(m):
+                    Fo[i, j] += x * FX[l, j]
+        e, c = np.linalg.eigh(Fo)
+        Ck = C[k]
+        for j in range(m):
+            eps[k, j] = e[j]
+        for i in range(nw):
+            for j in range(m):
+                Ck[i, j] = 0.0
+            for l in range(m):
+                x = Xk[i, l]
+                for j in range(m):
+                    Ck[i, j] += x * c[l, j]
+        Dk = D[k]
+        for i in range(nw):
+            for j in range(nw):
+                s = 0.0
+                for o in range(nocc):
+                    s += Ck[i, o] * Ck[j, o]
+                Dk[i, j] = 2.0 * s
+
+
 class _BlockSpaces:
     """
     Linear algebra of many small subsystem blocks, batched over the subsystems that have the same
@@ -982,16 +1013,28 @@ class _BlockSpaces:
         return out
 
     def diagonalize(self, F):
-        """Orbital energies, coefficients and closed-shell density matrices (working representation)."""
+        """Orbital energies, coefficients and closed-shell density matrices (working representation);
+        with several threads the members of a batch are diagonalized in parallel."""
         eps, C, D = [], [], []
         for g, Fg in zip(self.groups, F):
-            Fo = np.matmul(np.matmul(g['X'].transpose(0, 2, 1), Fg), g['X'])
-            e, c = np.linalg.eigh(Fo)
-            Cg = np.matmul(g['X'], c)
-            Co = Cg[:, :, :g['nocc']]
+            if numba.get_num_threads() == 1:
+                Fo = np.matmul(np.matmul(g['X'].transpose(0, 2, 1), Fg), g['X'])
+                e, c = np.linalg.eigh(Fo)
+                Cg = np.matmul(g['X'], c)
+                Co = Cg[:, :, :g['nocc']]
+                eps.append(e)
+                C.append(Cg)
+                D.append(2.0 * np.matmul(Co, Co.transpose(0, 2, 1)))
+                continue
+            X = np.ascontiguousarray(g['X'])
+            nmem, nw, m = X.shape
+            e = np.empty((nmem, m))
+            Cg = np.empty((nmem, nw, m))
+            Dg = np.empty((nmem, nw, nw))
+            _eigh_batch(X, np.ascontiguousarray(Fg, dtype=np.float64), int(g['nocc']), e, Cg, Dg)
             eps.append(e)
             C.append(Cg)
-            D.append(2.0 * np.matmul(Co, Co.transpose(0, 2, 1)))
+            D.append(Dg)
         return eps, C, D
 
     def density_factors(self, C):

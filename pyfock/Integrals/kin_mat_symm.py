@@ -80,6 +80,108 @@ def kin_mat_symm(basis, slice=None):
     
     return T
 
+@njit(cache=True, fastmath=True)
+def kinetic_element(i, j, bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts):
+    """Kinetic-energy integral of the basis functions ``i`` and ``j`` (one element of
+    :func:`kin_mat_symm_internal_optimized`)."""
+    CUTOFF = 1.0e-9  # Threshold for early termination
+    # (coordinate arithmetic in scalars: no temporary arrays in the primitive loops)
+    Ix = bfs_coords[i, 0]
+    Iy = bfs_coords[i, 1]
+    Iz = bfs_coords[i, 2]
+    Ni = bfs_contr_prim_norms[i]
+    lmni = bfs_lmn[i]
+    nprim_i = bfs_nprim[i]
+    lmni_0, lmni_1, lmni_2 = lmni[0], lmni[1], lmni[2]
+    Jx = bfs_coords[j, 0]
+    Jy = bfs_coords[j, 1]
+    Jz = bfs_coords[j, 2]
+    IJx = Ix - Jx
+    IJy = Iy - Jy
+    IJz = Iz - Jz
+    Nj = bfs_contr_prim_norms[j]
+    lmnj = bfs_lmn[j]
+    nprim_j = bfs_nprim[j]
+    
+    # Pre-compute commonly used values
+    lmnj_0, lmnj_1, lmnj_2 = lmnj[0], lmnj[1], lmnj[2]
+    fac1 = IJx * IJx + IJy * IJy + IJz * IJz
+    fac2 = Ni * Nj
+    fac3 = 2 * (lmnj_0 + lmnj_1 + lmnj_2) + 3
+    fac4 = lmnj_0 * (lmnj_0 - 1)
+    fac5 = lmnj_1 * (lmnj_1 - 1)
+    fac6 = lmnj_2 * (lmnj_2 - 1)
+    
+    result_sum = 0.0
+    
+    for ik in range(nprim_i):  # Use actual number of primitives
+        alphaik = bfs_expnts[i, ik]
+        dik = bfs_coeffs[i, ik]
+        Nik = bfs_prim_norms[i, ik]
+        
+        for jk in range(nprim_j):  # Use actual number of primitives
+            alphajk = bfs_expnts[j, jk]
+            gamma = alphaik + alphajk
+            
+            # Early termination check
+            temp_1 = np.exp(-alphaik * alphajk / gamma * fac1)
+            if temp_1 < CUTOFF:
+                continue
+            
+            djk = bfs_coeffs[j, jk]
+            Njk = bfs_prim_norms[j, jk]
+            
+            # Pre-compute P, PI, PJ once
+            gamma_inv = 1.0 / gamma
+            Px = (alphaik * Ix + alphajk * Jx) * gamma_inv
+            Py = (alphaik * Iy + alphajk * Jy) * gamma_inv
+            Pz = (alphaik * Iz + alphajk * Jz) * gamma_inv
+            
+            # Pre-compute coefficient term
+            temp_coeff = (dik * djk * Nik * Njk * fac2 * temp_1)
+            
+            # Calculate overlaps more efficiently
+            # Group similar calculations together
+            PI_0, PI_1, PI_2 = Px - Ix, Py - Iy, Pz - Iz
+            PJ_0, PJ_1, PJ_2 = Px - Jx, Py - Jy, Pz - Jz
+            
+            # Base overlap
+            Sx_base = calcS(lmni_0, lmnj_0, gamma, PI_0, PJ_0)
+            Sy_base = calcS(lmni_1, lmnj_1, gamma, PI_1, PJ_1)
+            Sz_base = calcS(lmni_2, lmnj_2, gamma, PI_2, PJ_2)
+            overlap1 = Sx_base * Sy_base * Sz_base
+            
+            # +2 overlaps
+            Sx_p2 = calcS(lmni_0, lmnj_0 + 2, gamma, PI_0, PJ_0)
+            Sy_p2 = calcS(lmni_1, lmnj_1 + 2, gamma, PI_1, PJ_1)
+            Sz_p2 = calcS(lmni_2, lmnj_2 + 2, gamma, PI_2, PJ_2)
+            
+            overlap2 = Sx_p2 * Sy_base * Sz_base
+            overlap3 = Sx_base * Sy_p2 * Sz_base
+            overlap4 = Sx_base * Sy_base * Sz_p2
+            
+            # -2 overlaps (only if needed)
+            overlap5 = overlap6 = overlap7 = 0.0
+            if fac4 != 0.0:
+                Sx_m2 = calcS(lmni_0, lmnj_0 - 2, gamma, PI_0, PJ_0)
+                overlap5 = Sx_m2 * Sy_base * Sz_base
+            if fac5 != 0.0:
+                Sy_m2 = calcS(lmni_1, lmnj_1 - 2, gamma, PI_1, PJ_1)
+                overlap6 = Sx_base * Sy_m2 * Sz_base
+            if fac6 != 0.0:
+                Sz_m2 = calcS(lmni_2, lmnj_2 - 2, gamma, PI_2, PJ_2)
+                overlap7 = Sx_base * Sy_base * Sz_m2
+            
+            # Combine terms
+            part1 = overlap1 * alphajk * fac3
+            part2 = 2 * alphajk * alphajk * (overlap2 + overlap3 + overlap4)
+            part3 = 0.5 * (fac4 * overlap5 + fac5 * overlap6 + fac6 * overlap7)
+            
+            result = temp_coeff * (part1 - part2 - part3)
+            result_sum += result
+    return result_sum
+
+
 @njit(parallel=True, cache=True, fastmath=True)  # Added fastmath for better performance
 def kin_mat_symm_internal_optimized(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, 
                                    bfs_coeffs, bfs_prim_norms, bfs_expnts, 
@@ -103,106 +205,12 @@ def kin_mat_symm_internal_optimized(bfs_coords, bfs_contr_prim_norms, bfs_lmn, b
     
     T = np.zeros((num_rows, num_cols))
     
-    # Pre-compute some constants
-    CUTOFF = 1.0e-9  # Threshold for early termination
-    
     for i in prange(start_row, end_row):
-        I = bfs_coords[i]
-        Ni = bfs_contr_prim_norms[i]
-        lmni = bfs_lmn[i]
-        nprim_i = bfs_nprim[i]
-        
-        # Pre-compute for this row
-        lmni_0, lmni_1, lmni_2 = lmni[0], lmni[1], lmni[2]
-        
         for j in range(start_col, end_col):
             if not (lower_tri or upper_tri or (both_tri_symm and j <= i) or both_tri_nonsymm):
                 continue
-                
-            J = bfs_coords[j]
-            IJ = I - J
-            Nj = bfs_contr_prim_norms[j]
-            lmnj = bfs_lmn[j]
-            nprim_j = bfs_nprim[j]
-            
-            # Pre-compute commonly used values
-            lmnj_0, lmnj_1, lmnj_2 = lmnj[0], lmnj[1], lmnj[2]
-            fac1 = np.sum(IJ * IJ)  # Slightly faster than IJ**2
-            fac2 = Ni * Nj
-            fac3 = 2 * (lmnj_0 + lmnj_1 + lmnj_2) + 3
-            fac4 = lmnj_0 * (lmnj_0 - 1)
-            fac5 = lmnj_1 * (lmnj_1 - 1)
-            fac6 = lmnj_2 * (lmnj_2 - 1)
-            
-            result_sum = 0.0
-            
-            for ik in range(nprim_i):  # Use actual number of primitives
-                alphaik = bfs_expnts[i, ik]
-                dik = bfs_coeffs[i, ik]
-                Nik = bfs_prim_norms[i, ik]
-                
-                for jk in range(nprim_j):  # Use actual number of primitives
-                    alphajk = bfs_expnts[j, jk]
-                    gamma = alphaik + alphajk
-                    
-                    # Early termination check
-                    temp_1 = np.exp(-alphaik * alphajk / gamma * fac1)
-                    if temp_1 < CUTOFF:
-                        continue
-                    
-                    djk = bfs_coeffs[j, jk]
-                    Njk = bfs_prim_norms[j, jk]
-                    
-                    # Pre-compute P, PI, PJ once
-                    gamma_inv = 1.0 / gamma
-                    P = (alphaik * I + alphajk * J) * gamma_inv
-                    PI = P - I
-                    PJ = P - J
-                    
-                    # Pre-compute coefficient term
-                    temp_coeff = (dik * djk * Nik * Njk * fac2 * temp_1)
-                    
-                    # Calculate overlaps more efficiently
-                    # Group similar calculations together
-                    PI_0, PI_1, PI_2 = PI[0], PI[1], PI[2]
-                    PJ_0, PJ_1, PJ_2 = PJ[0], PJ[1], PJ[2]
-                    
-                    # Base overlap
-                    Sx_base = calcS(lmni_0, lmnj_0, gamma, PI_0, PJ_0)
-                    Sy_base = calcS(lmni_1, lmnj_1, gamma, PI_1, PJ_1)
-                    Sz_base = calcS(lmni_2, lmnj_2, gamma, PI_2, PJ_2)
-                    overlap1 = Sx_base * Sy_base * Sz_base
-                    
-                    # +2 overlaps
-                    Sx_p2 = calcS(lmni_0, lmnj_0 + 2, gamma, PI_0, PJ_0)
-                    Sy_p2 = calcS(lmni_1, lmnj_1 + 2, gamma, PI_1, PJ_1)
-                    Sz_p2 = calcS(lmni_2, lmnj_2 + 2, gamma, PI_2, PJ_2)
-                    
-                    overlap2 = Sx_p2 * Sy_base * Sz_base
-                    overlap3 = Sx_base * Sy_p2 * Sz_base
-                    overlap4 = Sx_base * Sy_base * Sz_p2
-                    
-                    # -2 overlaps (only if needed)
-                    overlap5 = overlap6 = overlap7 = 0.0
-                    if fac4 != 0.0:
-                        Sx_m2 = calcS(lmni_0, lmnj_0 - 2, gamma, PI_0, PJ_0)
-                        overlap5 = Sx_m2 * Sy_base * Sz_base
-                    if fac5 != 0.0:
-                        Sy_m2 = calcS(lmni_1, lmnj_1 - 2, gamma, PI_1, PJ_1)
-                        overlap6 = Sx_base * Sy_m2 * Sz_base
-                    if fac6 != 0.0:
-                        Sz_m2 = calcS(lmni_2, lmnj_2 - 2, gamma, PI_2, PJ_2)
-                        overlap7 = Sx_base * Sy_base * Sz_m2
-                    
-                    # Combine terms
-                    part1 = overlap1 * alphajk * fac3
-                    part2 = 2 * alphajk * alphajk * (overlap2 + overlap3 + overlap4)
-                    part3 = 0.5 * (fac4 * overlap5 + fac5 * overlap6 + fac6 * overlap7)
-                    
-                    result = temp_coeff * (part1 - part2 - part3)
-                    result_sum += result
-            
-            T[i - start_row, j - start_col] = result_sum
+            T[i - start_row, j - start_col] = kinetic_element(i, j, bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim,
+                                                              bfs_coeffs, bfs_prim_norms, bfs_expnts)
     
     # Handle symmetry
     if both_tri_symm:

@@ -9,6 +9,7 @@ of other programs (for exporting the embedding potential).
 from timeit import default_timer as timer
 
 import numpy as np
+import numba
 import scipy.linalg
 from scipy.linalg.blas import dtrsv
 
@@ -21,6 +22,7 @@ from .Integrals import df_algo11_exchange as df11x
 from .Integrals import df_algo11_helpers as df11
 from .Integrals import df_algo12_helpers as df12
 from .Integrals import jk_4c2e
+from .Integrals.cholesky_helpers import cho_solve_rows
 
 __all__ = ['detect_subsystems', 'basis_blocks', 'submolecule', 'atomic_guess', 'nuclear_repulsion',
            'nuclear_repulsion_between', 'OrbitalSpace', 'DIIS', 'schwarz_factors', 'DensityFit', 'FourCenterCoulomb',
@@ -65,8 +67,13 @@ def detect_subsystems(mol, bond_scale=1.25):
         pairs = pairs[d < bond_scale * (radii[pairs[:, 0]] + radii[pairs[:, 1]])]
     graph = coo_matrix((np.ones(pairs.shape[0]), (pairs[:, 0], pairs[:, 1])), shape=(natoms, natoms))
     ncomp, labels = connected_components(graph, directed=False)
-    order = np.argsort([int(np.flatnonzero(labels == c)[0]) for c in range(ncomp)])
-    return [[int(i) for i in np.flatnonzero(labels == c)] for c in order]
+    # the components in the order of their first atom, the atoms of each in ascending order
+    first = np.full(ncomp, natoms, dtype=np.int64)
+    np.minimum.at(first, labels, np.arange(natoms))
+    order = np.argsort(first)
+    by_label = np.argsort(labels, kind='stable')
+    bounds = np.searchsorted(labels[by_label], np.arange(ncomp + 1))
+    return [by_label[bounds[c]:bounds[c + 1]].tolist() for c in order]
 
 
 def basis_blocks(basis_string, species):
@@ -100,8 +107,8 @@ def basis_blocks(basis_string, species):
 def basis_text(species, basis_name):
     """
     Basis-set string (TURBOMOLE format, one block per element) of the basis set ``basis_name`` for
-    the elements ``species``, read once per element. ``Basis.load(mol=...)`` reads the file once
-    per atom, which takes seconds for a few hundred atoms.
+    the elements ``species``, one block per element (``Basis.load(mol=...)`` gives one block per
+    atom).
     """
     wanted = sorted({str(s) for s in species})
     return basis_blocks(''.join(Basis.load(atom=sp, basis_name=basis_name) for sp in wanted), wanted)
@@ -432,15 +439,28 @@ class DensityFit:
         self.sqrt_diag = np.sqrt(np.abs(np.diag(V)))
         self.timings['metric'] = timer() - t0
         t0 = timer()
-        factor, lower = scipy.linalg.cho_factor(V, overwrite_a=True, check_finite=False)
-        # The substitutions below need the factor in column-major order. Depending on the SciPy
-        # version it comes back column- or row-major; a row-major upper factor is a column-major
-        # lower one, so its transpose is used as it is. (scipy.linalg.cho_solve would copy a
-        # row-major factor in every call, 0.2-0.5 s for 8500 auxiliary functions.)
-        if factor.flags.f_contiguous:
-            self._factor, self._lower = factor, bool(lower)
+        self._rows = numba.get_num_threads() > 1
+        if self._rows:
+            # Several threads: the upper factor of the column-major view of V, which leaves the
+            # lower factor stored by rows in V's memory (no copy); OpenBLAS factors the upper
+            # triangle faster than the lower one on many threads (0.78 s instead of 0.87 s for
+            # 11815 functions on 32 cores). The solves run in parallel (solve below).
+            V = np.ascontiguousarray(V)
+            _, info = scipy.linalg.lapack.dpotrf(V.T, lower=0, overwrite_a=1, clean=0)
+            if info != 0:
+                raise np.linalg.LinAlgError('The Coulomb metric is not positive definite (LAPACK potrf info '
+                                            + str(info) + ').')
+            self._factor, self._lower = V, True
         else:
-            self._factor, self._lower = np.asfortranarray(factor.T), not lower
+            factor, lower = scipy.linalg.cho_factor(V, overwrite_a=True, check_finite=False)
+            # The substitutions below need the factor in column-major order. Depending on the SciPy
+            # version it comes back column- or row-major; a row-major upper factor is a column-major
+            # lower one, so its transpose is used as it is. (scipy.linalg.cho_solve would copy a
+            # row-major factor in every call, 0.2-0.5 s for 8500 auxiliary functions.)
+            if factor.flags.f_contiguous:
+                self._factor, self._lower = factor, bool(lower)
+            else:
+                self._factor, self._lower = np.asfortranarray(factor.T), not lower
         self.timings['cholesky'] = timer() - t0
         if verbose:
             print('Density fitting: ' + str(self.naux) + ' auxiliary functions; two-center integrals '
@@ -472,17 +492,24 @@ class DensityFit:
 
     def solve(self, gamma):
         """Fitting coefficients ``(P|Q)^-1 gamma``: two triangular substitutions with the
-        Cholesky factor where it is stored."""
+        Cholesky factor where it is stored. They read the whole factor and are limited by the
+        memory bandwidth, so with several threads they run blocked and in parallel
+        (:func:`pyfock.Integrals.cholesky_helpers.cho_solve_rows`)."""
         t0 = timer()
         low = self._lower
-        y = dtrsv(self._factor, np.asarray(gamma, dtype=np.float64), lower=int(low), trans=0 if low else 1)
-        c = dtrsv(self._factor, y, lower=int(low), trans=1 if low else 0, overwrite_x=1)
+        if self._rows:
+            c = cho_solve_rows(self._factor, gamma)
+        else:
+            y = dtrsv(self._factor, np.asarray(gamma, dtype=np.float64), lower=int(low), trans=0 if low else 1)
+            c = dtrsv(self._factor, y, lower=int(low), trans=1 if low else 0, overwrite_x=1)
         self.timings['solve'] += timer() - t0
         return c
 
-    def J(self, plan, coeff):
+    def J(self, plan, coeff, out=None):
+        """Coulomb matrix of the fitted density; ``out`` as in :func:`pyfock.Integrals.df_algo12_helpers.J_from_plan`
+        (an array kept from the previous call with the same plan is rewritten in place)."""
         t0 = timer()
-        J = df12.J_from_plan(plan, coeff)
+        J = df12.J_from_plan(plan, coeff, out=out)
         self.timings['J'] += timer() - t0
         return J
 
