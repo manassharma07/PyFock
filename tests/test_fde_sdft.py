@@ -163,6 +163,19 @@ def test_three_subsystems_any_atom_order():
     assert abs(_sdft(mol, basis, ao_cutoff=1e-7).Total_energy - ref.Total_energy) < 1e-6
 
 
+def test_thread_count_does_not_change_subsystem_dft():
+    """With eight threads the fitting equations are solved in parallel and the grid kernel and the
+    one-electron integrals take their work dynamically: the same result as with one thread."""
+    atoms = THREE_WATERS + [[s, x + 2.6, y + 2.8, z - 0.6] for s, x, y, z in WATER]
+    mol, basis = _system(atoms)
+    one = _sdft(mol, basis, ncores=1)
+    many = _sdft(mol, basis, ncores=8)
+    assert one.converged and many.converged and one.niter == many.niter
+    assert abs(many.Total_energy - one.Total_energy) < 1e-9
+    for D1, D8 in zip(one.dmats, many.dmats):
+        assert np.abs(D1 - D8).max() < 1e-7
+
+
 def test_subsystems_of_different_size_and_an_effective_core_potential():
     atoms = [["I", 0.0, 0.0, 0.0], ["H", 0.0, 0.0, 1.609]] + [[s, x + 0.3, y + 0.2, z + 4.0] for s, x, y, z in WATER]
     mol, basis = _system(atoms)

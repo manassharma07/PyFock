@@ -37,8 +37,10 @@ the two situations that occur:
     leaf evaluates the basis functions it needs once, builds each subsystem's density from that
     subsystem's block, evaluates the functionals of the total density once, and contracts every
     subsystem's potential with its own functions only: the two matrix products per leaf cost
-    ``sum_I n_I^2`` instead of ``(sum_I n_I)^2``. The subsystem blocks of the potential are
-    accumulated per thread and reduced in a fixed order.
+    ``sum_I n_I^2`` instead of ``(sum_I n_I)^2``. The threads take chunks of leaves one at a
+    time (dynamic schedule); every chunk keeps its own part of the subsystem blocks of the
+    potential, and these parts are summed in a fixed order, so the result does not depend on the
+    number of threads.
 
 The functionals are the natively implemented ones (LDA, GGA; meta-GGAs for the subsystem
 functional of :func:`eval_embedded`). The Numba kernels are in
@@ -53,7 +55,8 @@ from pyfock.XC import kinetic
 from .eval_xc_2 import _xc_functionals
 from .eval_xc_3 import (_run_kernel, _resolve_native_kernel_functionals, _EMPTY, _EMPTY_I)
 from .eval_xc_3_helpers import _assemble_v
-from .eval_xc_emb_helpers import (NACC, _emb_kernel, _sub_kernel, _energy_density_kernel, _build_ao_cache_seg,
+from .eval_xc_emb_helpers import (NACC, _emb_kernel, _sub_kernel, _reduce_subsystems, _energy_density_kernel,
+                                  _build_ao_cache_seg, _chunk_entry_counts, _chunk_entry_fill, _entries_by_subsystem,
                                   emb_workspace_size, sub_workspace_size, max_segments)
 
 __all__ = ['EmbeddingFunctionals', 'Background', 'density_on_grid', 'make_background', 'build_ao_cache',
@@ -270,15 +273,24 @@ def _radial_tables(plan):
         bf_coef = sd['bf_coef']
         sh_bf0 = sd['sh_bf0']
         sh_coef = np.ascontiguousarray(bf_coef[sh_bf0])
-        bf_scale = np.ones(plan.nbf)
-        for s in range(plan.nsh):
-            i0 = int(sh_bf0[s])
-            npr = int(sd['sh_nprim'][s])
-            pmax = int(np.argmax(np.abs(bf_coef[i0, :npr])))
-            for i in range(i0, i0 + int(sd['sh_nbf'][s])):
-                bf_scale[i] = bf_coef[i, pmax] / bf_coef[i0, pmax]
-                if not np.allclose(bf_coef[i, :npr], bf_scale[i] * bf_coef[i0, :npr], rtol=1e-12, atol=0.0):
-                    raise ValueError('Basis function normalization does not factorize over the primitives of its shell.')
+        nbf = int(plan.nbf)
+        if nbf == 0:
+            tables = (sh_coef, np.ones(0))
+            plan._emb_tables = tables
+            return tables
+        # for every function: its shell, the first function of the shell and the primitive with the
+        # largest coefficient of that first function (the first such one)
+        shell_of_bf = np.repeat(np.arange(plan.nsh), sd['sh_nbf'])
+        i0 = sh_bf0[shell_of_bf]
+        live = np.arange(sh_coef.shape[1])[None, :] < sd['sh_nprim'][:, None]
+        pmax = np.argmax(np.where(live, np.abs(sh_coef), -1.0), axis=1)[shell_of_bf]
+        rows = np.arange(nbf)
+        bf_scale = bf_coef[rows, pmax] / bf_coef[i0, pmax]
+        live_bf = live[shell_of_bf]
+        a = bf_coef
+        b = bf_scale[:, None] * bf_coef[i0]
+        if np.any(live_bf & ~(np.abs(a - b) <= 1e-12 * np.abs(b))):
+            raise ValueError('Basis function normalization does not factorize over the primitives of its shell.')
         tables = (sh_coef, bf_scale)
         plan._emb_tables = tables
     return tables
@@ -405,8 +417,9 @@ def eval_embedded(plan, dmat, funcs, background, ncores=1, pot_sub=True, decompo
 class SubsystemGrid:
     """
     What :func:`eval_subsystems` needs besides the grid partition: which subsystem every shell of
-    the (whole-system) basis belongs to, the layout of the density-matrix blocks, the static
-    schedule and the per-thread workspaces.
+    the (whole-system) basis belongs to, the layout of the density-matrix blocks, the chunks of
+    leaves the threads take one at a time, the layout of the results of every chunk and the
+    per-thread workspaces.
 
     Parameters
     ----------
@@ -414,9 +427,18 @@ class SubsystemGrid:
         Partition of the grid for the basis of the whole system.
     shell_subsystem : (nshells,) int array
         Subsystem index of every shell. The shells of a subsystem have to be consecutive.
+    chunks : int
+        Number of chunks of consecutive leaves (of equal estimated cost) the grid is cut into. The
+        threads take them dynamically, most expensive first; every chunk keeps its own
+        contributions, which are summed in a fixed order afterwards, so the results do not depend
+        on the number of threads. More chunks balance the threads better and need more memory for
+        the contributions (blocks over the functions of every subsystem that occur on a chunk).
+    potential : bool
+        Prepare the layout of the potential contributions (needed by :func:`eval_subsystems`);
+        ``False`` is enough for :func:`subsystem_density`.
     """
 
-    def __init__(self, plan, shell_subsystem):
+    def __init__(self, plan, shell_subsystem, chunks=2048, potential=True):
         sd = plan.shell
         sh_sub = np.ascontiguousarray(shell_subsystem, dtype=np.int64)
         if sh_sub.shape[0] != plan.nsh:
@@ -442,45 +464,85 @@ class SubsystemGrid:
         self.max_seg = max(1, int(self.max_seg))
         self.max_segn = max(1, int(self.max_segn))
         # cost of a leaf: basis functions (linear) and the matrix products of every subsystem
+        nleaf = int(plan.nleaf)
         k = (plan.leaf_hi - plan.leaf_lo).astype(np.float64)
         n = plan.leaf_nbf.astype(np.float64)
-        self._leaf_cost = 60.0 * k * n + 4.0 * k * n * min(float(self.max_segn), 8.0) + 1.0
-        self._bins = {}
+        cost = 60.0 * k * n + 4.0 * k * n * min(float(self.max_segn), 8.0) + 1.0
+        # chunks of consecutive leaves (neighbours in space) of equal estimated cost
+        if nleaf > 0:
+            nch = max(1, min(nleaf, int(chunks)))
+            csum = np.cumsum(cost)
+            cuts = np.searchsorted(csum, csum[-1] * np.arange(1, nch) / nch)
+            ptr = np.unique(np.concatenate(([0], cuts, [nleaf]))).astype(np.int64)
+            chunk_cost = np.add.reduceat(cost, ptr[:-1])
+            union_max = int(min(int(plan.nbf), int(np.add.reduceat(plan.leaf_nbf, ptr[:-1]).max())))
+        else:
+            ptr = np.zeros(1, dtype=np.int64)
+            chunk_cost = np.zeros(0)
+            union_max = 1
+        self.chunk_leaf_ptr = ptr
+        """Leaves ``chunk_leaf_ptr[c]:chunk_leaf_ptr[c + 1]`` form chunk ``c``."""
+        self.nchunks = int(ptr.shape[0] - 1)
+        self.chunk_order = np.ascontiguousarray(np.argsort(-chunk_cost, kind='stable'), dtype=np.int64)
+        """The order in which the threads take the chunks: most expensive first."""
+        self.potential = bool(potential)
         self._ws = {}
+        if not self.potential:
+            empty = np.zeros(0, dtype=np.int64)
+            self.ent_ptr = np.zeros(self.nchunks + 1, dtype=np.int64)
+            self.ent_sub = self.ent_nf = self.ent_off = self.ent_f = self.sub_ent = empty
+            self.ent_fptr = np.zeros(1, dtype=np.int64)
+            self.sub_ent_ptr = np.zeros(self.nsub + 1, dtype=np.int64)
+            self.V_store = np.zeros(0)
+            self.acc_chunk = np.zeros((self.nchunks, NACC))
+            self.acc_ent = np.zeros((0, 3))
+            return
+        # entries: the subsystems with functions on a chunk, with those functions
+        nthreads = max(1, int(numba.get_num_threads()))
+        bf_sub = np.ascontiguousarray(np.repeat(sh_sub, sh_nbf), dtype=np.int64)
+        nchunks = self.nchunks
+        n_ent = np.zeros(nchunks, dtype=np.int64)
+        n_fun = np.zeros(nchunks, dtype=np.int64)
+        n_store = np.zeros(nchunks, dtype=np.int64)
+        _chunk_entry_counts(ptr, plan.leaf_sh_ptr, plan.leaf_sh, sh_bf0, sh_nbf, bf_sub, int(plan.nbf), union_max,
+                            nthreads, n_ent, n_fun, n_store)
+        ent_ptr = np.zeros(nchunks + 1, dtype=np.int64)
+        fun_ptr = np.zeros(nchunks + 1, dtype=np.int64)
+        store_ptr = np.zeros(nchunks + 1, dtype=np.int64)
+        ent_ptr[1:] = np.cumsum(n_ent)
+        fun_ptr[1:] = np.cumsum(n_fun)
+        store_ptr[1:] = np.cumsum(n_store)
+        nent = int(ent_ptr[-1])
+        self.ent_ptr = ent_ptr
+        self.ent_sub = np.empty(nent, dtype=np.int64)
+        self.ent_nf = np.empty(nent, dtype=np.int64)
+        self.ent_fptr = np.empty(nent + 1, dtype=np.int64)
+        self.ent_off = np.empty(nent, dtype=np.int64)
+        self.ent_f = np.empty(int(fun_ptr[-1]), dtype=np.int64)
+        _chunk_entry_fill(ptr, plan.leaf_sh_ptr, plan.leaf_sh, sh_bf0, sh_nbf, bf_sub, int(plan.nbf), union_max,
+                          nthreads, ent_ptr, fun_ptr, store_ptr, self.ent_sub, self.ent_nf, self.ent_fptr, self.ent_off,
+                          self.ent_f)
+        self.ent_fptr[nent] = fun_ptr[-1]
+        self.sub_ent_ptr, self.sub_ent = _entries_by_subsystem(self.ent_sub, self.nsub)
+        # results of every chunk (written by the kernel, summed by _reduce_subsystems)
+        self.V_store = np.empty(int(store_ptr[-1]))
+        self.acc_chunk = np.zeros((nchunks, NACC))
+        self.acc_ent = np.zeros((nent, 3))
 
-    def bins(self, nthreads, chunks_per_thread=32):
-        """Static schedule: the leaves are cut into consecutive chunks (neighbours in space) of equal
-        estimated cost, and the chunks are dealt out to the threads in turn, so that the errors of
-        the cost estimate, which vary slowly in space, average out over each thread's share."""
-        nthreads = int(nthreads)
-        if nthreads not in self._bins:
-            nleaf = self.plan.nleaf
-            nchunks = max(nthreads, min(nleaf, nthreads * int(chunks_per_thread)))
-            csum = np.cumsum(self._leaf_cost) if nleaf > 0 else np.zeros(0)
-            total = csum[-1] if nleaf > 0 else 0.0
-            cuts = np.zeros(nchunks + 1, dtype=np.int64)
-            if nleaf > 0:
-                cuts[1:nchunks] = np.searchsorted(csum, total * np.arange(1, nchunks) / nchunks)
-            cuts[nchunks] = nleaf
-            lists = [[] for _ in range(nthreads)]
-            for c in range(nchunks):
-                lists[c % nthreads].append(np.arange(cuts[c], cuts[c + 1], dtype=np.int64))
-            bin_ptr = np.zeros(nthreads + 1, dtype=np.int64)
-            leaves = []
-            for t in range(nthreads):
-                mine = np.concatenate(lists[t]) if lists[t] else np.zeros(0, dtype=np.int64)
-                leaves.append(mine)
-                bin_ptr[t + 1] = bin_ptr[t] + mine.shape[0]
-            self._bins[nthreads] = (bin_ptr, np.ascontiguousarray(np.concatenate(leaves)) if leaves else np.zeros(0, np.int64))
-        return self._bins[nthreads]
+    @property
+    def memory_gb(self):
+        """Memory of the chunk results and the chunk layout (GB)."""
+        arrays = (self.V_store, self.acc_chunk, self.acc_ent, self.ent_sub, self.ent_nf, self.ent_fptr, self.ent_off,
+                  self.ent_f, self.sub_ent)
+        return sum(a.nbytes for a in arrays) / 1e9
 
     def workspace(self, nthreads, nd):
         key = (int(nthreads), int(nd))
         if key not in self._ws:
             self._ws.clear()
-            nw, ni = sub_workspace_size(nd, self.plan.max_k, self.plan.max_nb, self.max_seg, self.max_segn)
-            self._ws[key] = (np.empty((key[0], nw)), np.empty((key[0], ni), dtype=np.int64),
-                             np.empty((key[0], int(self.sub_ptr[-1]))))
+            nw, ni = sub_workspace_size(nd, self.plan.max_k, self.plan.max_nb, self.max_seg, self.max_segn, self.nsub,
+                                        self.plan.nbf)
+            self._ws[key] = (np.empty((key[0], nw)), np.empty((key[0], ni), dtype=np.int64))
         return self._ws[key]
 
     def pack(self, blocks):
@@ -498,39 +560,45 @@ class SubsystemGrid:
     def describe(self):
         plan = self.plan
         return ('Subsystem grid: ' + str(self.nsub) + ' subsystems on ' + str(plan.ngrids) + ' points in '
-                + str(plan.nleaf) + ' leaves; basis functions per leaf: ' + str(int(np.round(plan.leaf_nbf.mean())))
-                + ' on average, from at most ' + str(self.max_seg) + ' subsystems (at most ' + str(self.max_segn)
-                + ' functions of one subsystem)')
+                + str(plan.nleaf) + ' leaves (' + str(self.nchunks) + ' chunks); basis functions per leaf: '
+                + str(int(np.round(plan.leaf_nbf.mean()))) + ' on average, from at most ' + str(self.max_seg)
+                + ' subsystems (at most ' + str(self.max_segn) + ' functions of one subsystem); '
+                + format(self.memory_gb, '.3f') + ' GB for the contributions of the chunks')
+
+    def _run(self, nthreads, nd, fam_s, D_flat, funcs, rho_bg, grad_bg, has_bg, mode, rho_out, rho_sub, rho_xc):
+        plan = self.plan
+        sd = plan.shell
+        ws, iws = self.workspace(nthreads, nd)
+        counter = np.zeros(1, dtype=np.int64)
+        _sub_kernel(nd, fam_s, plan.coords, plan.weights, D_flat, self.sub_ptr, self.sub_n, self.sh_sub, self.sh_loc,
+                    sd['sh_coords'], sd['sh_rcut2'], sd['sh_nprim'], sd['sh_expnts'], self.sh_coef, sd['sh_bf0'],
+                    sd['sh_nbf'], sd['sh_L'], sd['bf_lmn'], self.bf_scale,
+                    plan.leaf_lo, plan.leaf_hi, plan.leaf_sh_ptr, plan.leaf_sh,
+                    self.chunk_leaf_ptr, self.chunk_order, self.ent_ptr, self.ent_sub, self.ent_nf, self.ent_off,
+                    self.ent_fptr, self.ent_f, counter, nthreads,
+                    funcs[0], funcs[1], funcs[2], funcs[3], funcs[4], funcs[5], funcs[6], funcs[7], funcs[8],
+                    rho_bg, grad_bg, has_bg, mode, rho_out, float(rho_sub), float(rho_xc),
+                    self.V_store, self.acc_chunk, self.acc_ent, plan.max_k, plan.max_nb, self.max_seg, self.max_segn,
+                    ws, iws)
 
 
-def subsystem_density(sgrid, D_flat, ncores=1, small_n=8):
+def subsystem_density(sgrid, D_flat, ncores=1):
     """
     Total density ``sum_I rho_I`` of the subsystem density-matrix blocks ``D_flat`` on the grid
     of ``sgrid`` (in the order of the plan's points); used to prune the grid.
     """
     nthreads = _threads(ncores)
     plan = sgrid.plan
-    sd = plan.shell
     D_flat = np.ascontiguousarray(D_flat, dtype=np.float64)
-    bin_ptr, bin_leaves = sgrid.bins(nthreads)
-    ws, iws, V_thr = sgrid.workspace(nthreads, 1)
     rho = np.zeros(plan.ngrids)
     ids = np.zeros(1, dtype=np.int64)
     one = np.zeros(1)
-    with threadpool_limits(limits=1, user_api='blas'):
-        _sub_kernel(1, 1, plan.coords, plan.weights, D_flat, sgrid.sub_ptr, sgrid.sub_n, sgrid.sh_sub, sgrid.sh_loc,
-                    sd['sh_coords'], sd['sh_rcut2'], sd['sh_nprim'], sd['sh_expnts'], sgrid.sh_coef, sd['sh_bf0'],
-                    sd['sh_nbf'], sd['sh_L'], sd['bf_lmn'], sgrid.bf_scale,
-                    plan.leaf_lo, plan.leaf_hi, plan.leaf_sh_ptr, plan.leaf_sh,
-                    bin_ptr, bin_leaves, nthreads,
-                    ids, one, True, ids, one, 0, ids, np.zeros((1, 8)), one,
-                    _EMPTY, np.zeros((3, 0)), False, 1, rho, 0.0, 0.0,
-                    V_thr, np.zeros((nthreads, NACC)), np.zeros((nthreads, sgrid.nsub, 3)),
-                    plan.max_k, plan.max_nb, sgrid.max_seg, sgrid.max_segn, int(small_n), ws, iws)
+    funcs = (ids, one, True, ids, one, 0, ids, np.zeros((1, 8)), one)
+    sgrid._run(nthreads, 1, 1, D_flat, funcs, _EMPTY, np.zeros((3, 0)), False, 1, rho, 0.0, 0.0)
     return rho
 
 
-def eval_subsystems(sgrid, D_flat, funcs, ncores=1, background=None, small_n=8, rho_sub=1e-13, rho_xc=None):
+def eval_subsystems(sgrid, D_flat, funcs, ncores=1, background=None, rho_sub=1e-13, rho_xc=None):
     """
     Exchange-correlation and non-additive kinetic terms of subsystem DFT in the monomolecular
     basis expansion: all subsystems in one pass over the grid.
@@ -546,9 +614,6 @@ def eval_subsystems(sgrid, D_flat, funcs, ncores=1, background=None, small_n=8, 
     background : Background, optional
         An additional frozen density on the grid (plan order), which is part of the total
         density but not relaxed.
-    small_n : int
-        Groups of at most this many functions of one subsystem on a leaf are contracted with
-        explicit loops instead of BLAS calls.
     rho_sub : float
         The terms of a subsystem's own density (the kinetic functional of ``rho_I`` and, when the
         two xc functionals differ, the xc functionals of ``rho_I``) are evaluated only at the
@@ -570,19 +635,18 @@ def eval_subsystems(sgrid, D_flat, funcs, ncores=1, background=None, small_n=8, 
         evaluated) and the kinetic-functional energy of every subsystem.
     V_flat : ndarray
         Potential-matrix blocks in the layout of ``D_flat``.
+
+    The result does not depend on the number of threads (the contributions of the chunks of the
+    grid are summed in a fixed order).
     """
     nthreads = _threads(ncores)
     plan = sgrid.plan
-    sd = plan.shell
     nd = funcs.nd
+    if not sgrid.potential:
+        raise ValueError('This SubsystemGrid was made with potential=False (densities only).')
     D_flat = np.ascontiguousarray(D_flat, dtype=np.float64)
     if D_flat.shape[0] != sgrid.sub_ptr[-1]:
         raise ValueError('D_flat has the wrong length.')
-    bin_ptr, bin_leaves = sgrid.bins(nthreads)
-    ws, iws, V_thr = sgrid.workspace(nthreads, nd)
-    V_thr[:] = 0.0
-    acc = np.zeros((nthreads, NACC))
-    acc_sub = np.zeros((nthreads, sgrid.nsub, 3))
     if background is None:
         rho_bg = _EMPTY
         grad_bg = np.zeros((3, 0))
@@ -593,28 +657,17 @@ def eval_subsystems(sgrid, D_flat, funcs, ncores=1, background=None, small_n=8, 
         rho_bg = background.rho
         grad_bg = background.grad
         has_bg = True
-    with threadpool_limits(limits=1, user_api='blas'):
-        _sub_kernel(nd, int(funcs.fam_s), plan.coords, plan.weights, D_flat, sgrid.sub_ptr, sgrid.sub_n, sgrid.sh_sub,
-                    sgrid.sh_loc,
-                    sd['sh_coords'], sd['sh_rcut2'], sd['sh_nprim'], sd['sh_expnts'], sgrid.sh_coef, sd['sh_bf0'],
-                    sd['sh_nbf'], sd['sh_L'], sd['bf_lmn'], sgrid.bf_scale,
-                    plan.leaf_lo, plan.leaf_hi, plan.leaf_sh_ptr, plan.leaf_sh,
-                    bin_ptr, bin_leaves, nthreads,
-                    funcs.fids_s, funcs.coefs_s, funcs.same_xc, funcs.fids_n, funcs.coefs_n,
-                    funcs.nk, funcs.forms_k, funcs.params_k, funcs.coefs_k,
-                    rho_bg, grad_bg, has_bg, 0, _EMPTY, float(rho_sub),
-                    float(rho_sub if rho_xc is None else rho_xc),
-                    V_thr, acc, acc_sub, plan.max_k, plan.max_nb, sgrid.max_seg, sgrid.max_segn, int(small_n),
-                    ws, iws)
-    M = V_thr.sum(axis=0)
-    V_flat = np.empty_like(M)
-    for I in range(sgrid.nsub):
-        n = sgrid.sub_n[I]
-        blk = M[sgrid.sub_ptr[I]:sgrid.sub_ptr[I + 1]].reshape(n, n)
-        V_flat[sgrid.sub_ptr[I]:sgrid.sub_ptr[I + 1]] = (blk + blk.T).ravel()
-    a = acc.sum(axis=0)
+    tables = (funcs.fids_s, funcs.coefs_s, funcs.same_xc, funcs.fids_n, funcs.coefs_n, funcs.nk, funcs.forms_k,
+              funcs.params_k, funcs.coefs_k)
+    sgrid._run(nthreads, nd, int(funcs.fam_s), D_flat, tables, rho_bg, grad_bg, has_bg, 0, _EMPTY, rho_sub,
+               rho_sub if rho_xc is None else rho_xc)
+    V_flat = np.empty(int(sgrid.sub_ptr[-1]))
+    en_sub = np.empty((sgrid.nsub, 3))
+    _reduce_subsystems(sgrid.V_store, sgrid.acc_ent, sgrid.ent_nf, sgrid.ent_off, sgrid.ent_fptr, sgrid.ent_f,
+                       sgrid.sub_ent_ptr, sgrid.sub_ent, sgrid.sub_ptr, sgrid.sub_n, sgrid.sub_bf0, V_flat, en_sub)
+    a = sgrid.acc_chunk.sum(axis=0)
     en = {'nelec': float(a[0]), 'Exc_tot': float(a[2]), 'T_tot': float(a[5]), 'T_act': float(a[6]),
-          'subsystems': acc_sub.sum(axis=0)}
+          'subsystems': en_sub}
     en['T_nadd'] = en['T_tot'] - en['T_act']
     if funcs.same_xc:
         en['Exc'] = en['Exc_tot']

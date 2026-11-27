@@ -147,6 +147,101 @@ def eri_4c2e_diag_internal(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim,
         
     return fourC2E_diag
 
+@njit(cache=True, fastmath=True, error_model="numpy")
+def eri_diag_element(i, j, bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts):
+    """``(ij|ij)`` of the basis functions ``i`` and ``j``: one element of :func:`rys_eri_4c2e_diag_internal`,
+    with the same arithmetic. That kernel keeps its own copy of the loop body: calling this function for every
+    pair from it made it 1.5 times slower."""
+    pi = 3.141592653589793
+    twopisq = 19.739208802178716  #2*PI^2
+    I = bfs_coords[i]
+    Ni = bfs_contr_prim_norms[i]
+    lmni = bfs_lmn[i]
+    la, ma, na = lmni
+    nprimi = bfs_nprim[i]
+    K = I
+    lc, mc, nc = lmni
+    J = bfs_coords[j]
+    IJ = I - J
+    L = J
+    IJsq = np.sum(IJ**2)
+    Nj = bfs_contr_prim_norms[j]
+    lmnj = bfs_lmn[j]
+    lb, mb, nb = lmnj
+    tempcoeff3 = (Ni*Nj)**2
+    nprimj = bfs_nprim[j]
+
+
+    ld, md, nd = lmnj
+    
+    
+    norder = int((la+ma+na+lb+mb+nb+lc+mc+nc+ld+md+nd)/2 + 1 ) 
+    roots = np.zeros((10))
+    weights = np.zeros((10))
+    n = int(max(la+lb,ma+mb,na+nb))
+    m = int(max(lc+ld,mc+md,nc+nd))
+    G = np.zeros((n+1,m+1))
+    val = 0.0
+    
+    #Loop over primitives
+    for ik in range(nprimi):   
+        dik = bfs_coeffs[i][ik]
+        Nik = bfs_prim_norms[i][ik]
+        alphaik = bfs_expnts[i][ik]
+        tempcoeff4 = tempcoeff3*(dik*Nik)**2
+        
+        for jk in range(nprimj):
+            alphajk = bfs_expnts[j][jk]
+            gammaP = alphaik + alphajk
+            screenfactorAB = np.exp(-alphaik*alphajk/gammaP*IJsq)
+            djk = bfs_coeffs[j][jk] 
+            Njk = bfs_prim_norms[j][jk]      
+            P = (alphaik*I + alphajk*J)/gammaP
+            PI = P - I
+            PJ = P - J  
+            
+              
+            tempcoeff5 = tempcoeff4*(djk*Njk)**2
+
+
+            gammaQ = gammaP
+            screenfactorKL = screenfactorAB
+            dlk = djk
+            Nlk = Njk     
+            Q = P       
+            PQ = P - Q
+            PQsq = np.sum(PQ**2)
+            
+            QK = PI
+            QL = PJ
+            tempcoeff6 = tempcoeff5*dlk*Nlk
+            
+          
+                      
+            
+
+            # (ss|ss) case
+            if (la+ma+na+lb+mb+nb+lc+mc+nc+ld+md+nd)==0: 
+                val += tempcoeff6*twopisq/(gammaP*gammaQ)*np.sqrt(pi/(gammaP+gammaQ))\
+                    *screenfactorAB*screenfactorKL*Fboys(0,PQsq/(1/gammaP+1/gammaQ))
+            elif norder<=10:
+                rho = gammaP*gammaQ/(gammaP+gammaQ)
+                val += tempcoeff6*coulomb_rys(roots,weights,G,PQsq, rho, norder,n,m,la,lb,lc,ld,ma,mb,mc,md,na,nb,nc,nd,alphaik, alphajk, alphaik, alphajk,I,J,K,L)
+            else:                                
+                onefourthgammaPinv = 0.25/gammaP
+                fac1 = twopisq/gammaP*screenfactorAB   
+                fac2 = fac1/gammaQ
+                omega = (fac2)*np.sqrt(pi/(gammaP + gammaQ))*screenfactorKL
+                delta = 0.25*(1/gammaQ) + onefourthgammaPinv          
+                PQsqBy4delta = np.sum(PQ**2)/(4*delta)         
+                    
+                sum1 = innerLoop4c2e(la,lb,lc,ld,ma,mb,mc,md,na,nb,nc,nd,gammaP,gammaQ,PI,PJ,QK,QL,PQ,PQsqBy4delta,delta)
+                    
+                val += omega*sum1*tempcoeff6
+                    
+    return val
+
+
 @njit(parallel=parallel_options, cache=True, fastmath=True, error_model="numpy")
 def rys_eri_4c2e_diag_internal(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts):
     # This function calculates the "diagonal" elements of the 4c2e ERI array

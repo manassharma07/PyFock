@@ -124,6 +124,172 @@ def nuc_mat_symm(basis, mol, slice=None, sqrt_ints4c2e_diag=None):
     
     return V 
 
+@njit(cache=True, fastmath=True, error_model="numpy")
+def nuclear_element(i, j, bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts,
+                    Z, coordsMol, natoms):
+    """Nuclear attraction integral of the basis functions ``i`` and ``j`` with all nuclei (one element
+    of :func:`nuc_mat_symm_internal`)."""
+    # (all coordinate arithmetic in scalars: no temporary arrays inside the primitive and nucleus loops)
+    PIx2 = 6.283185307179586 #2*PI
+    Ix = bfs_coords[i, 0]
+    Iy = bfs_coords[i, 1]
+    Iz = bfs_coords[i, 2]
+    Ni = bfs_contr_prim_norms[i]
+    lmni = bfs_lmn[i]
+    la, ma, na = lmni
+    result = 0.0
+    Jx = bfs_coords[j, 0]
+    Jy = bfs_coords[j, 1]
+    Jz = bfs_coords[j, 2]
+    IJx = Ix - Jx
+    IJy = Iy - Jy
+    IJz = Iz - Jz
+    IJsq = IJx*IJx + IJy*IJy + IJz*IJz
+        
+    Nj = bfs_contr_prim_norms[j]
+
+    temp_NiNj = Ni*Nj
+    
+    lmnj = bfs_lmn[j]
+    
+    lb, mb, nb = lmnj
+
+    facl = np.zeros(la+lb+1)
+    facm = np.zeros(ma+mb+1)
+    facn = np.zeros(na+nb+1)
+    F_ = np.zeros((la+lb+ma+mb+na+nb+1)) 
+    vntk = np.zeros((na+nb+1, (na+nb)//2+1, (na+nb)//2+1)) # Good for upto j shells; j orbitals have an angular momentum of 7;
+    vmsj = np.zeros((ma+mb+1, (ma+mb)//2+1, (ma+mb)//2+1)) # Good for upto j shells; j orbitals have an angular momentum of 7;
+
+    #Loop over primitives
+    for ik in range(bfs_nprim[i]):     #Parallelising over primitives doesn't seem to make a difference
+        alphaik = bfs_expnts[i,ik]
+        dik = bfs_coeffs[i,ik]
+        Nik = bfs_prim_norms[i,ik]
+        temp_alphaikIjsq = alphaik*IJsq
+        aIx = alphaik*Ix
+        aIy = alphaik*Iy
+        aIz = alphaik*Iz
+        temp_NiNjNikdik = temp_NiNj*Nik*dik
+        if abs(temp_NiNjNikdik)<1e-10:
+            continue
+        for jk in range(bfs_nprim[j]):
+            
+            alphajk = bfs_expnts[j,jk]
+            gamma = alphaik + alphajk
+            gamma_inv = 1/gamma
+            # screenfactor = np.exp(-alphaik*alphajk*gamma_inv*IJsq)
+            screenfactor = np.exp(-temp_alphaikIjsq*alphajk*gamma_inv)
+            if screenfactor<1.0e-8:   
+            # Going lower than E-8 doesn't change the max error. There could still be some effects from error compounding but the max error doesnt budge.
+            #TODO: This is quite low. But since this is the slowest part.
+            #But I had to do this because this is a very slow part of the program.
+            #Will have to check how the accuracy is affected and if the screening factor
+            #can be reduced further.
+                continue
+            tempfac = (PIx2*gamma_inv)*screenfactor
+            if abs(tempfac)<1e-10:
+                    continue
+            
+
+            
+            djk = bfs_coeffs[j,jk] 
+            
+            Njk = bfs_prim_norms[j,jk]
+
+            # screenfactor_2 = djk*Njk*temp_NiNjNikdik*screenfactor*gamma_inv*np.sqrt(gamma_inv)*15.5031383401
+            # if abs(screenfactor_2)<1.0e-10: # The threshold used here should be the same as Schwarz screening threshold (for 4c2e and 3c2e ERIs)
+            #     continue 
+            
+            epsilon = 0.25*gamma_inv
+            Px = (aIx + alphajk*Jx)*gamma_inv
+            Py = (aIy + alphajk*Jy)*gamma_inv
+            Pz = (aIz + alphajk*Jz)*gamma_inv
+            
+
+            for l in range(0, la+lb+1):
+                facl[l] = c2k(l,la,lb,Px - Ix,Px - Jx)
+            for m in range(0, ma+mb+1):
+                facm[m] = c2k(m,ma,mb,Py - Iy,Py - Jy)
+            for n in range(0, na+nb+1):
+                facn[n] = c2k(n,na,nb,Pz - Iz,Pz - Jz)
+
+
+            Vc = 0.0
+            #Loop over nuclei
+            for iatom in range(natoms): #Parallelising over atoms seems to be faster for Cholestrol.xyz with def2-QZVPPD (628 sec)
+                Zc = Z[iatom]
+                PCx = Px - coordsMol[iatom, 0]
+                PCy = Py - coordsMol[iatom, 1]
+                PCz = Pz - coordsMol[iatom, 2]
+                temp_gamma_sum_PCsq = gamma*(PCx*PCx + PCy*PCy + PCz*PCz)
+                # temp_gamma_sum_PCsq = gamma*(PCx*PCx + PCy*PCy + PCz*PCz) #Dot product
+
+                fac1 = -Zc*tempfac
+                # if abs(fac1)<1e-10:
+                #     continue
+                sum_Vl = 0.0
+
+                for li in range(la+lb+ma+mb+na+nb + 1):
+                    F_[li] = Fboys(li,temp_gamma_sum_PCsq)
+                for m in range(0,ma+mb+1):
+                    # if abs(facm[m])<1e-10:
+                    #     continue
+                    for s in range(0, int(m/2)+1):
+                        for j1 in range(0, int((m-2*s)/2)+1):
+                            vmsj[m,s,j1] = vlriPartial(PCy,m,s,j1)*epsilon**(s+j1)*facm[m]
+                for n in range(0,na+nb+1):
+                    # if abs(facn[n])<1e-10:
+                    #     continue
+                    for t in range(0, int(n/2)+1):
+                        for k in range(0, int((n-2*t)/2)+1):
+                            vntk[n,t,k] = vlriPartial(PCz,n,t,k)*epsilon**(t+k)*facn[n] 
+                
+                
+                for l in range(0,la+lb+1):
+                    # if abs(facl[l])<1e-10:
+                    #     continue
+                    # facl = c2k(l,la,lb,Px - Ix,Px - Jx)
+                    # fac_l = fastFactorial(l)
+                    for r in range(0, int(l/2)+1):
+                        # fac_r = fastFactorial(r)
+                        for i1 in range(0, int((l-2*r)/2)+1):
+                            v_lri = vlriPartial(PCx,l,r,i1)*epsilon**(r+i1)*facl[l]
+                            if abs(v_lri)< 1e-10:
+                                continue
+                            # v_lri = (-1)**l*((-1)**i1*fac_l*PCx**(l-2*r-2*i1)/(fac_r*fastFactorial(i1)*fastFactorial(l-2*r-2*i1)))*epsilon**(r+i1)*facl[l]
+                            sum_Vm = 0.0
+                            for m in range(0,ma+mb+1):
+                                # facm = c2k(m,ma,mb,Py - Iy,Py - Jy)
+                                # fac_m = fastFactorial(m)
+                                for s in range(0, int(m/2)+1):
+                                    # fac_s = fastFactorial(s)
+                                    for j1 in range(0, int((m-2*s)/2)+1):
+                                        # v_msj = vlriPartial(PCy,m,s,j1)*epsilon**(s+j1)*facm[m]
+                                        v_msj = vmsj[m,s,j1]
+                                        # v_msj = (-1)**m*((-1)**j1*fac_m*PCy**(m-2*s-2*j1)/(fac_s*fastFactorial(j1)*fastFactorial(m-2*s-2*j1)))*epsilon**(s+j1)*facm[m]
+                                        sum_Vn = 0.0
+                                        for n in range(0,na+nb+1):
+                                            # facn = c2k(n,na,nb,Pz - Iz,Pz - Jz)
+                                            # fac_n = fastFactorial(n)
+                                            for t in range(0, int(n/2)+1):
+                                                # fac_t = fastFactorial(t)
+                                                for k in range(0, int((n-2*t)/2)+1):
+                                                    # v_ntk = vlriPartial(PCz,n,t,k)*epsilon**(t+k)*facn[n]
+                                                    v_ntk = vntk[n,t,k]
+                                                    # v_ntk = (-1)**n*((-1)**k*fac_n*PCz**(n-2*t-2*k)/(fac_t*fastFactorial(k)*fastFactorial(n-2*t-2*k)))*epsilon**(t+k)*facn[n]
+                                                    # F = Fboys(l+m+n-2*(r+s+t)-(i1+j1+k),temp_gamma_sum_PCsq) 
+                                                    F = F_[l+m+n-2*(r+s+t)-(i1+j1+k)]
+                                                    
+                                                    sum_Vn += v_ntk*F
+                                        sum_Vm += v_msj*sum_Vn
+                            sum_Vl += v_lri*sum_Vm
+                    
+                Vc += sum_Vl*fac1
+            result += Vc*djk*Njk*temp_NiNjNikdik
+    return result
+
+
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy")
 def nuc_mat_symm_internal(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts, start_row, end_row, start_col, end_col, Z, coordsMol, natoms, sqrt_ints4c2e_diag, isSchwarz = False):
     # This function calculates the nuclear potential matrix and uses the symmetry property to only calculate half-ish the elements
@@ -162,169 +328,19 @@ def nuc_mat_symm_internal(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, 
 
     # Initialize the matrix with zeros
     V = np.zeros(matrix_shape) 
-    PI = 3.141592653589793
-    PIx2 = 6.283185307179586 #2*PI
     
     
     #Loop over BFs
     for i in prange(start_row, end_row): 
-        I = bfs_coords[i]
-        Ni = bfs_contr_prim_norms[i]
-        lmni = bfs_lmn[i]
-        la, ma, na = lmni
         for j in prange(start_col, end_col):
-            
-            
             if lower_tri or upper_tri or (both_tri_symm and j<=i) or both_tri_nonsymm:
                 if isSchwarz:
                     sqrt_ij = sqrt_ints4c2e_diag[i,j]
                     if sqrt_ij*sqrt_ij<1e-13:
                         continue
-                result = 0.0
-                J = bfs_coords[j]
-                IJ = I - J  
-                IJsq = np.sum(IJ**2)
-                # IJsq = IJ[0]*IJ[0] + IJ[1]*IJ[1] + IJ[2]*IJ[2] #Dot product
-                
-                Nj = bfs_contr_prim_norms[j]
-
-                temp_NiNj = Ni*Nj
-                
-                lmnj = bfs_lmn[j]
-                
-                lb, mb, nb = lmnj
-
-                facl = np.zeros(la+lb+1)
-                facm = np.zeros(ma+mb+1)
-                facn = np.zeros(na+nb+1)
-                F_ = np.zeros((la+lb+ma+mb+na+nb+1)) 
-                vntk = np.zeros((na+nb+1, (na+nb)//2+1, (na+nb)//2+1)) # Good for upto j shells; j orbitals have an angular momentum of 7;
-                vmsj = np.zeros((ma+mb+1, (ma+mb)//2+1, (ma+mb)//2+1)) # Good for upto j shells; j orbitals have an angular momentum of 7;
-
-                #Loop over primitives
-                for ik in range(bfs_nprim[i]):     #Parallelising over primitives doesn't seem to make a difference
-                    alphaik = bfs_expnts[i,ik]
-                    dik = bfs_coeffs[i,ik]
-                    Nik = bfs_prim_norms[i,ik]
-                    temp_alphaikIjsq = alphaik*IJsq
-                    temp_alphaikI = alphaik*I
-                    temp_NiNjNikdik = temp_NiNj*Nik*dik
-                    if abs(temp_NiNjNikdik)<1e-10:
-                        continue
-                    for jk in range(bfs_nprim[j]):
-                        
-                        alphajk = bfs_expnts[j,jk]
-                        gamma = alphaik + alphajk
-                        gamma_inv = 1/gamma
-                        # screenfactor = np.exp(-alphaik*alphajk*gamma_inv*IJsq)
-                        screenfactor = np.exp(-temp_alphaikIjsq*alphajk*gamma_inv)
-                        if screenfactor<1.0e-8:   
-                        # Going lower than E-8 doesn't change the max error. There could still be some effects from error compounding but the max error doesnt budge.
-                        #TODO: This is quite low. But since this is the slowest part.
-                        #But I had to do this because this is a very slow part of the program.
-                        #Will have to check how the accuracy is affected and if the screening factor
-                        #can be reduced further.
-                            continue
-                        tempfac = (PIx2*gamma_inv)*screenfactor
-                        if abs(tempfac)<1e-10:
-                                continue
-                        
-
-                        
-                        djk = bfs_coeffs[j,jk] 
-                        
-                        Njk = bfs_prim_norms[j,jk]
-
-                        # screenfactor_2 = djk*Njk*temp_NiNjNikdik*screenfactor*gamma_inv*np.sqrt(gamma_inv)*15.5031383401
-                        # if abs(screenfactor_2)<1.0e-10: # The threshold used here should be the same as Schwarz screening threshold (for 4c2e and 3c2e ERIs)
-                        #     continue 
-                        
-                        epsilon = 0.25*gamma_inv
-                        P = (temp_alphaikI + alphajk*J)*gamma_inv
-                        PI = P - I
-                        PJ = P - J
-                        
-
-                        for l in range(0, la+lb+1):
-                            facl[l] = c2k(l,la,lb,PI[0],PJ[0])
-                        for m in range(0, ma+mb+1):
-                            facm[m] = c2k(m,ma,mb,PI[1],PJ[1])
-                        for n in range(0, na+nb+1):
-                            facn[n] = c2k(n,na,nb,PI[2],PJ[2])
-
-
-                        Vc = 0.0
-                        #Loop over nuclei
-                        for iatom in range(natoms): #Parallelising over atoms seems to be faster for Cholestrol.xyz with def2-QZVPPD (628 sec)
-                            Rc = coordsMol[iatom]
-                            Zc = Z[iatom]
-                            PC = P - Rc
-                            temp_gamma_sum_PCsq = gamma*np.sum(PC**2)
-                            # temp_gamma_sum_PCsq = gamma*(PC[0]*PC[0] + PC[1]*PC[1] + PC[2]*PC[2]) #Dot product
-
-                            fac1 = -Zc*tempfac
-                            # if abs(fac1)<1e-10:
-                            #     continue
-                            sum_Vl = 0.0
-
-                            for li in range(la+lb+ma+mb+na+nb + 1):
-                                F_[li] = Fboys(li,temp_gamma_sum_PCsq)
-                            for m in range(0,ma+mb+1):
-                                # if abs(facm[m])<1e-10:
-                                #     continue
-                                for s in range(0, int(m/2)+1):
-                                    for j1 in range(0, int((m-2*s)/2)+1):
-                                        vmsj[m,s,j1] = vlriPartial(PC[1],m,s,j1)*epsilon**(s+j1)*facm[m]
-                            for n in range(0,na+nb+1):
-                                # if abs(facn[n])<1e-10:
-                                #     continue
-                                for t in range(0, int(n/2)+1):
-                                    for k in range(0, int((n-2*t)/2)+1):
-                                        vntk[n,t,k] = vlriPartial(PC[2],n,t,k)*epsilon**(t+k)*facn[n] 
-                            
-                            
-                            for l in range(0,la+lb+1):
-                                # if abs(facl[l])<1e-10:
-                                #     continue
-                                # facl = c2k(l,la,lb,PI[0],PJ[0])
-                                # fac_l = fastFactorial(l)
-                                for r in range(0, int(l/2)+1):
-                                    # fac_r = fastFactorial(r)
-                                    for i1 in range(0, int((l-2*r)/2)+1):
-                                        v_lri = vlriPartial(PC[0],l,r,i1)*epsilon**(r+i1)*facl[l]
-                                        if abs(v_lri)< 1e-10:
-                                            continue
-                                        # v_lri = (-1)**l*((-1)**i1*fac_l*PC[0]**(l-2*r-2*i1)/(fac_r*fastFactorial(i1)*fastFactorial(l-2*r-2*i1)))*epsilon**(r+i1)*facl[l]
-                                        sum_Vm = 0.0
-                                        for m in range(0,ma+mb+1):
-                                            # facm = c2k(m,ma,mb,PI[1],PJ[1])
-                                            # fac_m = fastFactorial(m)
-                                            for s in range(0, int(m/2)+1):
-                                                # fac_s = fastFactorial(s)
-                                                for j1 in range(0, int((m-2*s)/2)+1):
-                                                    # v_msj = vlriPartial(PC[1],m,s,j1)*epsilon**(s+j1)*facm[m]
-                                                    v_msj = vmsj[m,s,j1]
-                                                    # v_msj = (-1)**m*((-1)**j1*fac_m*PC[1]**(m-2*s-2*j1)/(fac_s*fastFactorial(j1)*fastFactorial(m-2*s-2*j1)))*epsilon**(s+j1)*facm[m]
-                                                    sum_Vn = 0.0
-                                                    for n in range(0,na+nb+1):
-                                                        # facn = c2k(n,na,nb,PI[2],PJ[2])
-                                                        # fac_n = fastFactorial(n)
-                                                        for t in range(0, int(n/2)+1):
-                                                            # fac_t = fastFactorial(t)
-                                                            for k in range(0, int((n-2*t)/2)+1):
-                                                                # v_ntk = vlriPartial(PC[2],n,t,k)*epsilon**(t+k)*facn[n]
-                                                                v_ntk = vntk[n,t,k]
-                                                                # v_ntk = (-1)**n*((-1)**k*fac_n*PC[2]**(n-2*t-2*k)/(fac_t*fastFactorial(k)*fastFactorial(n-2*t-2*k)))*epsilon**(t+k)*facn[n]
-                                                                # F = Fboys(l+m+n-2*(r+s+t)-(i1+j1+k),temp_gamma_sum_PCsq) 
-                                                                F = F_[l+m+n-2*(r+s+t)-(i1+j1+k)]
-                                                                
-                                                                sum_Vn += v_ntk*F
-                                                    sum_Vm += v_msj*sum_Vn
-                                        sum_Vl += v_lri*sum_Vm
-                                
-                            Vc += sum_Vl*fac1
-                        result += Vc*djk*Njk*temp_NiNjNikdik
-                V[i - start_row, j - start_col] = result
+                V[i - start_row, j - start_col] = nuclear_element(i, j, bfs_coords, bfs_contr_prim_norms, bfs_lmn,
+                                                                  bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts,
+                                                                  Z, coordsMol, natoms)
             
       
     if both_tri_symm:

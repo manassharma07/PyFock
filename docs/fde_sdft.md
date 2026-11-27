@@ -124,8 +124,12 @@ from its own block, the densities are summed, the functionals of the total densi
 once, and each group's potential is contracted with its own functions only. The two matrix
 products per leaf cost `sum_I n_I^2` instead of `(sum_I n_I)^2`. The basis functions are evaluated
 shell by shell over all points of a leaf with a tabulated exponential (exact to rounding), which
-vectorizes; this evaluation is 55-60 % of a cycle. The potential blocks are accumulated per thread
-and reduced in a fixed order.
+vectorizes; this evaluation is 55-60 % of a cycle. The products with the density and potential
+blocks are explicit loops, not BLAS calls (small matrix products called from many threads at once
+stop scaling beyond a few threads). The leaves are cut into 2048 chunks of consecutive leaves of
+equal estimated cost, which the threads take from a shared counter, the most expensive first; every
+chunk keeps its own part of the potential blocks, and the parts are summed chunk by chunk in a
+fixed order, so the result does not depend on the number of threads.
 
 With a meta-GGA for the subsystems the same pass also builds the kinetic-energy density of every
 subsystem on the leaf, `tau_I = 1/2 sum_ij D^I_ij grad phi_i . grad phi_j` (three more products
@@ -200,6 +204,16 @@ far field), with the orbital pairs restricted to what a block-diagonal density n
 * `sDFT`: one plan with the shell pairs within subsystems only (`shell_groups` of
   `df_algo12_helpers.build_plan`): 7 800 instead of 720 000 shell pairs for 100 water molecules.
 
+The fitting coefficients of every iteration come from two triangular substitutions with the
+Cholesky factor of the metric. They read the whole factor (0.56 GB for each of the two for 139
+water molecules) and are limited by the memory bandwidth. With several threads the metric is
+factorized as the upper factor of its column-major view (OpenBLAS is faster for that triangle on
+many threads, and the lower factor is then stored by rows in the memory of the metric), and the
+substitutions run blocked and in parallel (`Integrals.cholesky_helpers`): the rows of the factor a
+block at a time, the dot products in pieces of fixed length that are summed in a fixed order, so
+the coefficients are the same for every number of threads (one thread uses LAPACK's lower factor
+and substitutions, which differ from them in the last digits only).
+
 The Coulomb metric `(P|Q)` comes from `Integrals.mmd_2c2e_symm`, a shell-pair McMurchie-Davidson
 routine written for these modules (one table of Hermite Coulomb integrals per pair of shells
 instead of one Rys quadrature per pair of functions): 0.12 s instead of 2.3 s for the 3 995
@@ -233,11 +247,15 @@ exchange contraction contains no exchange between the subsystems.
 ### 2.4 Everything else
 
 * One-electron integrals of every subsystem with the nuclei of the whole system; effective core
-  potentials of all atoms act on all subsystems (monomolecular expansion).
+  potentials of all atoms act on all subsystems (monomolecular expansion). In `sDFT` the blocks of
+  all subsystems are computed in one parallel pass (`Integrals.block_one_electron`: every element
+  of every block is a work item, taken by the threads in chunks from a shared counter), together
+  with the Schwarz factors of the pairs within the subsystems.
 * Starting density: superposition of free-atom densities, one small calculation per element
   (`Embedding_Helper.atomic_guess`).
 * `sDFT`: the subsystem blocks are diagonalized in batches of equal size (one stacked LAPACK call
-  for all molecules of a water cluster); DIIS acts on all blocks together.
+  for all molecules of a water cluster; with several threads the members of a batch in parallel);
+  DIIS acts on all blocks together.
 * Convergence: the energy changes by less than `conv_crit` *and* the norm of the commutator
   `FDS - SDF` is below `sqrt(10 conv_crit)`.
 * Spherical functions (`sao = True`) are handled as in `DFT`: matrices are built in the Cartesian
@@ -547,6 +565,10 @@ caffeine in `benchmarks_tests/Caffeine_in_*_H2O.xyz`).
 
 ### 7.1 sDFT of water clusters
 
+The laptop and 32-core workstation numbers below were measured before the setup steps of `sDFT`
+were parallelized (one-electron integrals, grid construction and partition, Coulomb setup, basis
+files read once); the thread scaling after that work is at the end of this section.
+
 Laptop (Apple M4, four performance cores, 16 GB), 4 threads:
 
 | molecules | basis functions | sDFT | KS-DFT | KS-DFT / sDFT |
@@ -619,7 +641,75 @@ threads.
 Of the 14.4 s on 32 threads the grid kernel takes 4.3 s (82 s on one thread). The steps that stop
 speeding up beyond 8 threads are the k-d tree with the grid pruning (2.7 s), the `gamma` and `J`
 passes (2.2 s for the 10 cycles, limited by the memory bandwidth) and the one-electron integrals
-(1.7 s, one small parallel call per molecule).
+(1.7 s, one small parallel call per molecule). These steps were reworked afterwards (below).
+
+**Thread scaling on 64 cores.** AMD Threadripper 3990X (64 cores), threads pinned to cores
+(`OMP_PLACES=cores OMP_PROC_BIND=spread`), (H2O)139 with def2-SVP: 3475 basis functions, 11 815
+auxiliary functions, 3.7 million grid points before pruning, 10 cycles. Median of three runs at 1,
+16 and 32 threads, one run otherwise. Efficiency is `T(1) / (n T(n))`; "end to end" includes
+building `Mol` and `Basis`. The energy is the same at all thread counts to 2e-10 Ha
+(-10603.4289363 Ha).
+
+| threads | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| `scf()` | 185.3 s | 93.8 s | 48.7 s | 25.6 s | 14.44 s | 8.99 s | 7.09 s |
+| efficiency | 100.0 % | 98.8 % | 95.0 % | 90.6 % | 80.2 % | 64.4 % | 40.8 % |
+| end to end | 185.4 s | 93.9 s | 48.8 s | 25.6 s | 14.50 s | 9.05 s | 7.15 s |
+| efficiency | 100.0 % | 98.7 % | 94.9 % | 90.4 % | 79.9 % | 64.0 % | 40.5 % |
+| memory | 3.2 GB | 3.3 GB | 3.3 GB | 3.3 GB | 3.4 GB | 3.4 GB | 3.6 GB |
+
+On 16 threads the efficiency is at 80 % (repeated runs differ by about 0.1 s, i.e. one percentage
+point); on 32 threads it is 64 %, for the reasons below.
+
+Before this work the same calculation took 196.3, 105.7, 60.7, 39.8, 26.7 and 19.6 s at 1, 2, 4, 8,
+16 and 32 threads (18.1 s at 64), plus 5.2 s for `Mol` and `Basis` (the basis files were parsed
+once per atom). Steps in s ("before": the code before this work, measured again alongside the
+final runs, one run each):
+
+| step | 1 thr | 16 thr | 32 thr | speed-up 16 | speed-up 32 | before: 1 thr | before: 32 thr |
+|---|---|---|---|---|---|---|---|
+| exchange-correlation and non-additive terms, 10 cycles | 96.02 | 6.37 | 3.48 | 15.1 | 27.6 | 98.03 | 4.30 |
+| grid construction | 32.51 | 2.15 | 1.14 | 15.1 | 28.4 | 32.47 | 1.27 |
+| k-d tree, grid pruning, subsystem layout | 7.33 | 0.76 | 0.62 | 9.6 | 11.7 | 7.18 | 3.04 |
+| one-electron integrals | 16.33 | 1.25 | 0.70 | 13.1 | 23.2 | 17.18 | 1.76 |
+| Coulomb metric | 4.49 | 0.36 | 0.23 | 12.4 | 19.4 | 5.21 | 0.27 |
+| Cholesky factorization of the metric | 9.55 | 1.11 | 0.91 | 8.6 | 10.5 | 9.47 | 1.02 |
+| three-center plan | 8.29 | 0.82 | 0.50 | 10.1 | 16.7 | 8.63 | 1.21 |
+| `gamma`, 10 cycles | 4.40 | 0.50 | 0.41 | 8.8 | 10.6 | 4.55 | 0.58 |
+| fitting solves, 10 cycles | 0.41 | 0.28 | 0.30 | 1.4 | 1.3 | 0.52 | 0.53 |
+| `J`, 10 cycles | 5.47 | 0.53 | 0.38 | 10.4 | 14.3 | 5.88 | 0.45 |
+| diagonalization and DIIS | 0.10 | 0.09 | 0.09 | 1.2 | 1.1 | 0.09 | 0.12 |
+| rest (starting density, other setup) | 0.18 | 0.20 | 0.20 | 0.9 | 0.9 | 5.11 | 5.18 |
+| total `scf()` | 185.30 | 14.44 | 8.99 | 12.8 | 20.6 | 194.32 | 19.72 |
+
+What changed: the one-electron integrals of all subsystems are one parallel pass instead of four
+small parallel calls per molecule; the grid kernel takes chunks of leaves from a shared counter and
+contracts with explicit loops instead of BLAS calls (small matrix products called from many threads
+at once stop scaling with OpenBLAS); the k-d tree, the atomic grids and the grid pruning are built
+in parallel and the Becke partition takes blocks dynamically; the far-field coupling of the `gamma`
+and `J` passes is balanced over the threads and the near-field blocks of the three-center plan are
+taken one at a time, the most expensive first; the fitting solves run in parallel, and the metric
+is allocated so that it gets huge pages (an array allocated inside a Numba kernel does not, which
+made the Cholesky factorization and the solves slower); basis files are parsed once per process;
+the subsystem blocks are diagonalized in parallel. All sums over threads are done in a fixed order.
+
+What limits 32 threads on this machine (measured):
+
+* Clock speed: one busy core runs at 4.3 GHz, 32 busy cores at 3.8 GHz, and a compute-bound kernel
+  that stays in the cache gains only 83 % of linear scaling on 32 threads (92 % on 16). The grid
+  kernel reaches 86 %, the grid construction 89 %.
+* Memory bandwidth: every cycle the two substitutions read the Cholesky factor twice (1.1 GB) and
+  the `gamma` and `J` passes stream the stored near-field integrals (0.68 GB each). One thread draws
+  25 GB/s, the whole machine about 45 GB/s, so these steps gain at most about a factor of two: the
+  solves take 30 ms per cycle on 32 threads and 41 ms on one.
+* The Cholesky factorization of the metric (OpenBLAS) is 10 times faster on 32 threads; OpenBLAS's
+  matrix product itself is only 15.6 times faster on 32 threads than on one (908 against 58 GFLOP/s).
+* Loading the compiled kernels from Numba's cache costs 0.47 s per process, serially (0.14 s of it
+  at the first parallel kernel of the process, whichever that is).
+
+With every compute-bound step at the clock-limited 83 % and the other steps at these limits, 32
+threads would still take 8.2 s (71 %): 80 % of linear scaling is out of reach for this
+calculation on this machine at 32 threads.
 
 ### 7.2 FDE of a molecule in water
 
