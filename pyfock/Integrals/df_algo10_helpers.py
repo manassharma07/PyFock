@@ -64,6 +64,8 @@ which mis-aligned the storage whenever the components of one shell straddled
 the threshold, and never screened s shells at all.)
 """
 
+import itertools
+
 import numpy as np
 import numba
 from numba import njit, prange
@@ -123,11 +125,21 @@ def pack_basis_arrays(basis):
     bfs_coeffs = np.zeros((nbf, maxnprim), dtype=np.float64)
     bfs_prim_norms = np.zeros((nbf, maxnprim), dtype=np.float64)
     bfs_expnts = np.zeros((nbf, maxnprim), dtype=np.float64)
-    for ibf in range(nbf):
-        nprim = basis.bfs_nprim[ibf]
-        bfs_coeffs[ibf, :nprim] = basis.bfs_coeffs[ibf]
-        bfs_prim_norms[ibf, :nprim] = basis.bfs_prim_norms[ibf]
-        bfs_expnts[ibf, :nprim] = basis.bfs_expnts[ibf]
+    if nbf > 0:
+        # all primitives at once: row = function, column = position in the function
+        nprim = np.asarray(basis.bfs_nprim, dtype=np.int64)
+        total = int(nprim.sum())
+        rows = np.repeat(np.arange(nbf), nprim)
+        first = np.zeros(nbf, dtype=np.int64)
+        first[1:] = np.cumsum(nprim)[:-1]
+        cols = np.arange(total) - first[rows]
+        for out, lists in ((bfs_coeffs, basis.bfs_coeffs), (bfs_prim_norms, basis.bfs_prim_norms),
+                           (bfs_expnts, basis.bfs_expnts)):
+            if sum(len(v) for v in lists) == total:
+                out[rows, cols] = np.fromiter(itertools.chain.from_iterable(lists), dtype=np.float64, count=total)
+            else:
+                for ibf in range(nbf):
+                    out[ibf, :nprim[ibf]] = lists[ibf]
     return (
         np.ascontiguousarray(basis.bfs_coords, dtype=np.float64),
         np.ascontiguousarray(basis.bfs_contr_prim_norms, dtype=np.float64),

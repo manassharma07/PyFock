@@ -139,9 +139,9 @@ def test_nonadditive_energies_and_the_two_kernels(dimer, xc, kedf):
     assert abs(enS['T_nadd'] - enA['T_nadd']) < 1e-9
     assert np.allclose(enS['subsystems'][:, 0], [enA['nelec'], enB['nelec']], atol=1e-9)
     assert abs(emb.subsystem_density(sg, sg.pack([DA, DB]), 1) - (rA + rB)).max() < 1e-11
-    # thread count does not change the result beyond rounding
+    # the thread count does not change the result at all (the chunk contributions are summed in a fixed order)
     enS2, vS2 = emb.eval_subsystems(sg, sg.pack([DA, DB]), funcs, ncores=2)
-    assert abs(enS2['Exc'] - enS['Exc']) < 1e-11 and np.abs(vS2 - vS).max() < 1e-11
+    assert enS2['Exc'] == enS['Exc'] and enS2['T_nadd'] == enS['T_nadd'] and np.array_equal(vS2, vS)
     # non-additive potential alone
     _, vN = emb.eval_embedded(pA, DA, funcs, bgB, ncores=1, pot_sub=False)
     f0 = emb.EmbeddingFunctionals(xc, kedf=None)
@@ -163,12 +163,16 @@ def test_subsystem_kernel_with_meta_gga_and_hybrid_functionals(dimer, xc):
     enA, vA = emb.eval_embedded(pA, DA, funcs, emb.make_background(funcs, rB, gB, w, 1), ncores=1)
     enB, vB = emb.eval_embedded(pB, DB, funcs, emb.make_background(funcs, rA, gA, w, 1), ncores=1)
     sh_sub = (np.asarray(bU.bfs_atoms)[pU.shell['sh_bf0']] >= 3).astype(np.int64)
-    sg = emb.SubsystemGrid(pU, sh_sub)
-    D = sg.pack([DA, DB])
-    for small_n in (0, 8, 1000):                       # BLAS for every group, mixed, explicit loops
-        enS, vS = emb.eval_subsystems(sg, D, funcs, ncores=1, small_n=small_n)
+    # The two kernels form the densities on the grid in different orders. The r2SCAN potential
+    # changes by up to 3.5e-10 when the density matrix changes by one ulp (TPSS: 1e-12, values up to
+    # 3.3), so for r2SCAN the kernels agree to that level only.
+    tol = 1e-9 if xc == 'R2SCAN' else 1e-10
+    for chunks, ncores in ((1, 1), (5, 2), (2048, 3)):      # one chunk, a few, one per leaf; several threads
+        sg = emb.SubsystemGrid(pU, sh_sub, chunks=chunks)
+        D = sg.pack([DA, DB])
+        enS, vS = emb.eval_subsystems(sg, D, funcs, ncores=ncores)
         vSA, vSB = sg.unpack(vS)
-        assert np.abs(vSA - vA).max() < 1e-10 and np.abs(vSB - vB).max() < 1e-10
+        assert np.abs(vSA - vA).max() < tol and np.abs(vSB - vB).max() < tol
         assert abs(enS['E_sub'] - (enA['E_sub'] + enB['E_sub'])) < 1e-9
         assert abs(enS['Exc'] - (enA['E_sub'] + enB['E_sub'] + enA['Exc_nadd'])) < 1e-9
         assert abs(enS['T_nadd'] - enA['T_nadd']) < 1e-9
@@ -435,3 +439,96 @@ def test_ao_matrices_against_pyscf(cart):
         mine = EH.convert_ao_matrix(mat, basis, 'pyscf', spherical=not cart)
         assert mine.shape == ref.shape
         assert np.abs(mine - ref).max() < 5e-7
+
+
+# ---------------------------------------------------------------------------------------
+# Parallel building blocks
+# ---------------------------------------------------------------------------------------
+def test_parallel_cholesky_solve():
+    """Blocked parallel substitutions with the factor of the fitting metric (stored by rows, as LAPACK's
+    upper factor of the column-major view leaves it): the result of SciPy, and the same for every number
+    of threads."""
+    import numba
+    import scipy.linalg
+    from pyfock.Integrals.cholesky_helpers import cho_solve_rows
+    rng = np.random.default_rng(4)
+    for n in (1, 7, 300, 701):
+        R = rng.standard_normal((n, n))
+        A = R @ R.T + n * np.eye(n)
+        ref = scipy.linalg.cho_solve(scipy.linalg.cho_factor(A, lower=True), b := rng.standard_normal(n))
+        L = np.ascontiguousarray(A.copy())
+        _, info = scipy.linalg.lapack.dpotrf(L.T, lower=0, overwrite_a=1, clean=0)
+        assert info == 0
+        L[np.triu_indices(n, 1)] = np.nan          # the upper triangle is not read
+        results = []
+        for nt in (1, 2, 3):
+            numba.set_num_threads(min(nt, numba.config.NUMBA_NUM_THREADS))
+            for block, chunk, width in ((128, 256, 128), (5, 7, 3)):
+                x = cho_solve_rows(L, b, block, chunk, width)
+                assert np.abs(x - ref).max() < 1e-12 * np.abs(ref).max()
+                results.append((block, x))
+        for block in (128, 5):
+            xs = [x for blk, x in results if blk == block]
+            assert all(np.array_equal(xs[0], x) for x in xs[1:])
+
+
+def test_longest_processing_time_assignment():
+    """The compiled assignment of work items to threads is the one of the heap-of-tuples formulation."""
+    import heapq
+    from pyfock.Integrals.df_algo11_helpers import _lpt_bins
+
+    def reference(items, costs, nbins):
+        order = np.argsort(-costs, kind='stable')
+        heap = [(0.0, b) for b in range(nbins)]
+        lists = [[] for _ in range(nbins)]
+        for idx in order:
+            load, b = heapq.heappop(heap)
+            lists[b].append(int(items[idx]))
+            heapq.heappush(heap, (load + float(costs[idx]), b))
+        ptr = np.zeros(nbins + 1, dtype=np.int64)
+        ptr[1:] = np.cumsum([len(x) for x in lists])
+        return ptr, np.array([i for x in lists for i in x], dtype=np.int64)
+
+    rng = np.random.default_rng(6)
+    for trial in range(40):
+        n = int(rng.integers(0, 400))
+        nbins = int(rng.integers(1, 40))
+        costs = rng.integers(0, 4, n).astype(float) if trial % 2 else rng.random(n)
+        items = rng.permutation(2 * n)[:n]
+        a, b = reference(items, costs, nbins), _lpt_bins(items, costs, nbins)
+        assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+
+
+def test_block_one_electron_integrals():
+    """Overlap, kinetic-energy, nuclear-attraction and Schwarz blocks of consecutive groups of functions
+    (the subsystems of sDFT) against the full-matrix kernels, and the same for every number of threads."""
+    import numba
+    from pyfock.Integrals.block_one_electron import block_one_electron
+    from pyfock.Integrals.schwarz_helpers import eri_4c2e_diag
+    mol, basis = _system(THREE_WATERS)
+    sub = np.asarray(basis.bfs_atoms) // 3
+    ptr = np.concatenate(([0], np.cumsum(np.bincount(sub)))).astype(np.int64)
+    S = Integrals.overlap_mat_symm(basis)
+    T = Integrals.kin_mat_symm(basis)
+    V = Integrals.nuc_mat_symm(basis, mol)
+    Q = np.sqrt(np.abs(eri_4c2e_diag(basis)))
+    results = []
+    for nt in (1, 2, 3):
+        numba.set_num_threads(min(nt, numba.config.NUMBA_NUM_THREADS))
+        out = block_one_electron(basis, mol, ptr, schwarz_screening=False, ncores=nt)
+        results.append(out)
+        off = 0
+        for I in range(3):
+            a, b = int(ptr[I]), int(ptr[I + 1])
+            n = b - a
+            blocks = [x[off:off + n * n].reshape(n, n) for x in out]
+            off += n * n
+            for ref, blk in zip((S, T, V, Q), blocks):
+                assert np.abs(blk - ref[a:b, a:b]).max() < 1e-13 * max(1.0, np.abs(ref).max())
+    for out in results[1:]:
+        assert all(np.array_equal(x, y) for x, y in zip(out, results[0]))
+    # screened: only the nuclear attraction of pairs with (ij|ij) < 1e-13 is left out
+    Sv, Tv, Vv, Qv = block_one_electron(basis, mol, ptr, schwarz_screening=True, ncores=2)
+    Vref = results[0][2].copy()
+    Vref[Qv * Qv < 1e-13] = 0.0
+    assert np.array_equal(Vv, Vref)

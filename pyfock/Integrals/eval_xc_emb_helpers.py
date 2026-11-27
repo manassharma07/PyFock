@@ -26,6 +26,7 @@ from numba import njit, prange
 
 from pyfock.XC.kinetic import eval_kedf
 from .eval_xc_3_helpers import LMAX, _xc_native_eval
+from .parallel_helpers import fetch_increment
 
 # Reassociation and contraction for the vectorized loops, but exact semantics for infinities and
 # NaNs (the functionals are also evaluated at densities that vanish).
@@ -676,31 +677,276 @@ def max_segments(leaf_sh_ptr, leaf_sh, sh_sub, sh_nbf):
     return mseg, mn
 
 
+@njit(**_NB)
+def _chunk_functions(c, chunk_leaf_ptr, leaf_sh_ptr, leaf_sh, sh_bf0, sh_nbf, mark, buf):
+    """Sorted union of the basis functions (whole-system numbering) of the leaves of chunk ``c``
+    into ``buf``; returns their number. ``mark[i] == c`` flags the functions already taken."""
+    m = 0
+    for il in range(chunk_leaf_ptr[c], chunk_leaf_ptr[c + 1]):
+        for q in range(leaf_sh_ptr[il], leaf_sh_ptr[il + 1]):
+            s = leaf_sh[q]
+            if mark[sh_bf0[s]] != c:
+                for x in range(sh_nbf[s]):
+                    mark[sh_bf0[s] + x] = c
+                    buf[m] = sh_bf0[s] + x
+                    m += 1
+    buf[:m].sort()
+    return m
+
+
+@njit(parallel=True, **_NB)
+def _chunk_entry_counts(chunk_leaf_ptr, leaf_sh_ptr, leaf_sh, sh_bf0, sh_nbf, bf_sub, nbf, max_union, nthreads,
+                        n_ent, n_fun, n_store):
+    """Per chunk of leaves: number of subsystems with functions on it (its entries), of functions
+    and of potential-matrix elements (``sum_entries nf^2``) of those entries."""
+    nchunks = chunk_leaf_ptr.shape[0] - 1
+    for t in prange(nthreads):
+        mark = np.full(nbf, -1, dtype=np.int64)
+        buf = np.empty(max_union, dtype=np.int64)
+        for c in range(t, nchunks, nthreads):
+            m = _chunk_functions(c, chunk_leaf_ptr, leaf_sh_ptr, leaf_sh, sh_bf0, sh_nbf, mark, buf)
+            ne = 0
+            st = 0
+            a = 0
+            while a < m:
+                I = bf_sub[buf[a]]
+                b = a
+                while b < m and bf_sub[buf[b]] == I:
+                    b += 1
+                ne += 1
+                st += (b - a) * (b - a)
+                a = b
+            n_ent[c] = ne
+            n_fun[c] = m
+            n_store[c] = st
+
+
+@njit(parallel=True, **_NB)
+def _chunk_entry_fill(chunk_leaf_ptr, leaf_sh_ptr, leaf_sh, sh_bf0, sh_nbf, bf_sub, nbf, max_union, nthreads,
+                      ent_ptr, fun_ptr, store_ptr, ent_sub, ent_nf, ent_fptr, ent_off, ent_f):
+    """Second pass of :func:`_chunk_entry_counts`: the entries of every chunk (one per subsystem, in
+    ascending order), their functions (ascending, whole-system numbering) and the offsets of their
+    blocks in the potential store."""
+    nchunks = chunk_leaf_ptr.shape[0] - 1
+    for t in prange(nthreads):
+        mark = np.full(nbf, -1, dtype=np.int64)
+        buf = np.empty(max_union, dtype=np.int64)
+        for c in range(t, nchunks, nthreads):
+            m = _chunk_functions(c, chunk_leaf_ptr, leaf_sh_ptr, leaf_sh, sh_bf0, sh_nbf, mark, buf)
+            e = ent_ptr[c]
+            f = fun_ptr[c]
+            st = store_ptr[c]
+            a = 0
+            while a < m:
+                I = bf_sub[buf[a]]
+                b = a
+                while b < m and bf_sub[buf[b]] == I:
+                    b += 1
+                ent_sub[e] = I
+                ent_nf[e] = b - a
+                ent_fptr[e] = f
+                ent_off[e] = st
+                for x in range(a, b):
+                    ent_f[f] = buf[x]
+                    f += 1
+                st += (b - a) * (b - a)
+                e += 1
+                a = b
+
+
+@njit(**_NB)
+def _entries_by_subsystem(ent_sub, nsub):
+    """The entries of every subsystem in ascending order (that is, in the order of the chunks):
+    CSR ``(ptr (nsub + 1), entries)``."""
+    nent = ent_sub.shape[0]
+    ptr = np.zeros(nsub + 1, dtype=np.int64)
+    for e in range(nent):
+        ptr[ent_sub[e] + 1] += 1
+    for I in range(nsub):
+        ptr[I + 1] += ptr[I]
+    fill = ptr[:nsub].copy()
+    out = np.empty(nent, dtype=np.int64)
+    for e in range(nent):
+        I = ent_sub[e]
+        out[fill[I]] = e
+        fill[I] += 1
+    return ptr, out
+
+
+@njit(**_NB)
+def _rows_times(Ds, A, F, n, k):
+    """``F[:n, :k] = Ds[:n, :n] A[:n, :k]``, four rows of ``A`` at a time (one store of a row
+    of ``F`` per four multiply-adds; the loop over the points vectorizes)."""
+    n4 = n - n % 4
+    for i in range(n):
+        Fi = F[i]
+        for kk in range(k):
+            Fi[kk] = 0.0
+        for j in range(0, n4, 4):
+            d0 = Ds[i, j]
+            d1 = Ds[i, j + 1]
+            d2 = Ds[i, j + 2]
+            d3 = Ds[i, j + 3]
+            a0 = A[j]
+            a1 = A[j + 1]
+            a2 = A[j + 2]
+            a3 = A[j + 3]
+            for kk in range(k):
+                Fi[kk] += d0 * a0[kk] + d1 * a1[kk] + d2 * a2[kk] + d3 * a3[kk]
+        for j in range(n4, n):
+            d0 = Ds[i, j]
+            a0 = A[j]
+            for kk in range(k):
+                Fi[kk] += d0 * a0[kk]
+
+
+@njit(**_NB)
+def _add_row_products(F, A, r, n, k):
+    """``r[:k] += sum_i F[i, :k] * A[i, :k]``, four rows at a time."""
+    n4 = n - n % 4
+    for i in range(0, n4, 4):
+        f0 = F[i]
+        f1 = F[i + 1]
+        f2 = F[i + 2]
+        f3 = F[i + 3]
+        b0 = A[i]
+        b1 = A[i + 1]
+        b2 = A[i + 2]
+        b3 = A[i + 3]
+        for kk in range(k):
+            r[kk] += f0[kk] * b0[kk] + f1[kk] * b1[kk] + f2[kk] * b2[kk] + f3[kk] * b3[kk]
+    for i in range(n4, n):
+        f0 = F[i]
+        b0 = A[i]
+        for kk in range(k):
+            r[kk] += f0[kk] * b0[kk]
+
+
+@njit(**_NB)
+def _add_products(A, B, n, k, V, vo, nf, pos):
+    """``V[vo + pos[i] nf + pos[j]] += sum_kk A[i, kk] B[j, kk]`` for ``i, j < n``: dot products
+    over the points, two rows of ``A`` against four of ``B`` at a time (six loads per eight
+    multiply-adds)."""
+    i = 0
+    while i + 1 < n:
+        a = A[i]
+        b = A[i + 1]
+        ra = vo + pos[i] * nf
+        rb = vo + pos[i + 1] * nf
+        j = 0
+        while j + 3 < n:
+            u = B[j]
+            v = B[j + 1]
+            w = B[j + 2]
+            z = B[j + 3]
+            s00 = 0.0
+            s01 = 0.0
+            s02 = 0.0
+            s03 = 0.0
+            s10 = 0.0
+            s11 = 0.0
+            s12 = 0.0
+            s13 = 0.0
+            for kk in range(k):
+                x = a[kk]
+                y = b[kk]
+                p = u[kk]
+                q = v[kk]
+                g = w[kk]
+                h = z[kk]
+                s00 += x * p
+                s01 += x * q
+                s02 += x * g
+                s03 += x * h
+                s10 += y * p
+                s11 += y * q
+                s12 += y * g
+                s13 += y * h
+            V[ra + pos[j]] += s00
+            V[ra + pos[j + 1]] += s01
+            V[ra + pos[j + 2]] += s02
+            V[ra + pos[j + 3]] += s03
+            V[rb + pos[j]] += s10
+            V[rb + pos[j + 1]] += s11
+            V[rb + pos[j + 2]] += s12
+            V[rb + pos[j + 3]] += s13
+            j += 4
+        while j < n:
+            u = B[j]
+            s00 = 0.0
+            s10 = 0.0
+            for kk in range(k):
+                s00 += a[kk] * u[kk]
+                s10 += b[kk] * u[kk]
+            V[ra + pos[j]] += s00
+            V[rb + pos[j]] += s10
+            j += 1
+        i += 2
+    if i < n:
+        a = A[i]
+        ra = vo + pos[i] * nf
+        j = 0
+        while j + 3 < n:
+            u = B[j]
+            v = B[j + 1]
+            w = B[j + 2]
+            z = B[j + 3]
+            s00 = 0.0
+            s01 = 0.0
+            s02 = 0.0
+            s03 = 0.0
+            for kk in range(k):
+                x = a[kk]
+                s00 += x * u[kk]
+                s01 += x * v[kk]
+                s02 += x * w[kk]
+                s03 += x * z[kk]
+            V[ra + pos[j]] += s00
+            V[ra + pos[j + 1]] += s01
+            V[ra + pos[j + 2]] += s02
+            V[ra + pos[j + 3]] += s03
+            j += 4
+        while j < n:
+            u = B[j]
+            s00 = 0.0
+            for kk in range(k):
+                s00 += a[kk] * u[kk]
+            V[ra + pos[j]] += s00
+            j += 1
+
+
 @njit(parallel=True, **_NB)
 def _sub_kernel(nd, fam_s, coords, weights, D_flat, sub_ptr, sub_n, sh_sub, sh_loc,
                 sh_coords, sh_rcut2, sh_nprim, sh_expnts, sh_coef, sh_bf0, sh_nbf, sh_L, bf_lmn, bf_scale,
                 leaf_lo, leaf_hi, leaf_sh_ptr, leaf_sh,
-                bin_ptr, bin_leaves, nthreads,
+                chunk_leaf_ptr, chunk_order, ent_ptr, ent_sub, ent_nf, ent_off, ent_fptr, ent_f, counter, nthreads,
                 fids_s, coefs_s, same_xc, fids_n, coefs_n, nk, forms_k, params_k, coefs_k,
                 rho_bg, grad_bg, has_bg, mode, rho_out, rho_sub, rho_xc,
-                V_thr, acc_thr, acc_sub, max_k, max_nb, max_seg, max_segn, small_n, ws, iws):
+                V_store, acc_chunk, acc_ent, max_k, max_nb, max_seg, max_segn, ws, iws):
     """
-    Subsystem DFT on a common grid. Thread ``t`` processes the leaves
-    ``bin_leaves[bin_ptr[t]:bin_ptr[t+1]]``. On every leaf the shells are grouped by subsystem
-    (``sh_sub``; the shells of a subsystem are consecutive in the basis); each group gets its
-    density from its own block ``D_flat[sub_ptr[I]:sub_ptr[I] + sub_n[I]**2]``, the densities
-    are summed (plus an optional frozen background), the functionals of the total density are
-    evaluated once and every subsystem's potential
+    Subsystem DFT on a common grid. The leaves are grouped into chunks of consecutive leaves
+    (``chunk_leaf_ptr``); the threads take the chunks in the order ``chunk_order`` from the shared
+    counter ``counter`` (dynamic schedule, see :mod:`pyfock.Integrals.parallel_helpers`). On every
+    leaf the shells are grouped by subsystem (``sh_sub``; the shells of a subsystem are consecutive
+    in the basis); each group gets its density from its own block
+    ``D_flat[sub_ptr[I]:sub_ptr[I] + sub_n[I]**2]``, the densities are summed (plus an optional
+    frozen background), the functionals of the total density are evaluated once and every
+    subsystem's potential
 
         v_I = v_xcn[rho_t] + v_T[rho_t] - v_T[rho_I]  (+ v_sub[rho_I] - v_xcn[rho_I])
 
     is contracted with that subsystem's functions only. For a meta-GGA subsystem functional
     (``fam_s = 4``; the non-additive one is an LDA or GGA) the kinetic-energy density of every
     subsystem, ``tau_I = 1/2 sum_ij D^I_ij grad phi_i . grad phi_j``, is evaluated as well and the
-    potential gets the term ``1/2 v_tau grad phi_i . grad phi_j``. ``V_thr[t]`` accumulates the
-    unsymmetrized blocks ``M_I`` (``V_I = M_I + M_I^T``), ``acc_thr[t]`` the energy terms
-    (see ``NACC``; "active" is the sum over the subsystems) and ``acc_sub[t, I]`` the electrons,
-    the xc energy and the kinetic-functional energy of subsystem ``I``.
+    potential gets the term ``1/2 v_tau grad phi_i . grad phi_j``.
+
+    Every chunk writes its own results: the unsymmetrized blocks ``M_I`` (``V_I = M_I + M_I^T``)
+    restricted to the functions of subsystem ``I`` that occur on the chunk (entry ``e`` of the
+    chunk: ``ent_nf[e]`` functions ``ent_f[ent_fptr[e]:...]``, block at ``V_store[ent_off[e]:]``),
+    the energy terms in ``acc_chunk[c]`` (see ``NACC``; "active" is the sum over the subsystems)
+    and the electrons, xc energy and kinetic-functional energy of every subsystem in
+    ``acc_ent[e]``. :func:`_reduce_subsystems` sums them in a fixed order, so the result does
+    not depend on the number of threads or on which thread took which chunk.
 
     ``mode`` 1 stops after the densities and writes the total density to ``rho_out`` (grid
     pruning); ``mode`` 0 is the complete evaluation. The terms of a subsystem's own density are
@@ -708,9 +954,11 @@ def _sub_kernel(nd, fam_s, coords, weights, D_flat, sub_ptr, sub_n, sh_sub, sh_l
     the two xc functionals (when they differ) at the points with ``rho_I > rho_xc``.
 
     The basis functions of a group are stored one row per function (``(nd, n, k)``), so that the
-    contractions over the points of the leaf are contiguous: groups of up to ``small_n`` functions
-    are contracted with explicit loops, larger ones with BLAS.
+    contractions over the points of the leaf are contiguous loops (no BLAS calls inside the
+    parallel region: concurrent small BLAS calls from many threads do not scale).
     """
+    nchunks = chunk_order.shape[0]
+    nsub = sub_n.shape[0]
     for t in prange(nthreads):
         w_ = ws[t]
         o = 0
@@ -721,8 +969,6 @@ def _sub_kernel(nd, fam_s, coords, weights, D_flat, sub_ptr, sub_n, sh_sub, sh_l
         F_buf = w_[o:o + max_k * max_segn]
         o += max_k * max_segn
         Ds_buf = w_[o:o + max_segn * max_segn]
-        o += max_segn * max_segn
-        M_buf = w_[o:o + max_segn * max_segn]
         o += max_segn * max_segn
         seg_rho = w_[o:o + 5 * max_seg * max_k].reshape(max_seg, 5, max_k)
         o += 5 * max_seg * max_k
@@ -748,282 +994,284 @@ def _sub_kernel(nd, fam_s, coords, weights, D_flat, sub_ptr, sub_n, sh_sub, sh_l
         fx = kv[17]
         fy = kv[18]
         fz = kv[19]
-        seg_sub = iws[t, 0:max_seg]
-        seg_q0 = iws[t, max_seg:2 * max_seg]
-        seg_nsh = iws[t, 2 * max_seg:3 * max_seg]
-        seg_n = iws[t, 3 * max_seg:4 * max_seg]
-        seg_ao = iws[t, 4 * max_seg:5 * max_seg]
-        loc = iws[t, 5 * max_seg:5 * max_seg + max_segn]
-        pidx = iws[t, 5 * max_seg + max_segn:5 * max_seg + max_segn + max_k]
+        io = 0
+        seg_sub = iws[t, io:io + max_seg]
+        io += max_seg
+        seg_q0 = iws[t, io:io + max_seg]
+        io += max_seg
+        seg_nsh = iws[t, io:io + max_seg]
+        io += max_seg
+        seg_n = iws[t, io:io + max_seg]
+        io += max_seg
+        seg_ao = iws[t, io:io + max_seg]
+        io += max_seg
+        loc = iws[t, io:io + max_segn]
+        io += max_segn
+        pos = iws[t, io:io + max_segn]
+        io += max_segn
+        pidx = iws[t, io:io + max_k]
+        io += max_k
+        entmap = iws[t, io:io + nsub]
+        io += nsub
+        posmap = iws[t, io:]
         rcut_xc = max(rho_xc, rho_sub)
-        Vt = V_thr[t]
-        at = acc_thr[t]
-        asub = acc_sub[t]
-        for jl in range(bin_ptr[t], bin_ptr[t + 1]):
-            il = bin_leaves[jl]
-            lo = leaf_lo[il]
-            k = leaf_hi[il] - lo
-            q0 = leaf_sh_ptr[il]
-            nshb = leaf_sh_ptr[il + 1] - q0
-            if nshb == 0 or k == 0:
-                continue
-            nseg = _leaf_segments(leaf_sh, q0, nshb, sh_sub, sh_nbf, seg_sub, seg_q0, seg_nsh, seg_n)
-            if has_bg:
-                for kk in range(k):
-                    rt[kk] = rho_bg[lo + kk]
-                    if nd == 4:
-                        tx[kk] = grad_bg[0, lo + kk]
-                        ty[kk] = grad_bg[1, lo + kk]
-                        tz[kk] = grad_bg[2, lo + kk]
-            else:
-                for kk in range(k):
-                    rt[kk] = 0.0
-                    tx[kk] = 0.0
-                    ty[kk] = 0.0
-                    tz[kk] = 0.0
-            # ---- basis functions and density of every subsystem on the leaf
-            aoff = 0
-            for g in range(nseg):
-                I = seg_sub[g]
-                n = seg_n[g]
-                seg_ao[g] = aoff
-                ao = ao_buf[aoff:aoff + nd * n * k].reshape(nd, n, k)
-                aoff += nd * n * k
-                _eval_ao_seg(coords, lo, k, leaf_sh, seg_q0[g], seg_nsh[g], sh_coords, sh_rcut2, sh_nprim,
-                             sh_expnts, sh_coef, sh_bf0, sh_nbf, sh_L, bf_lmn, bf_scale, nd, ao, wk)
-                # local (within the subsystem) indices of the functions of the group
-                m = 0
-                for q in range(seg_q0[g], seg_q0[g] + seg_nsh[g]):
-                    s = leaf_sh[q]
-                    for c in range(sh_nbf[s]):
-                        loc[m] = sh_loc[s] + c
-                        m += 1
-                nI = sub_n[I]
-                d0 = sub_ptr[I]
-                r_ = seg_rho[g]
-                Ds = Ds_buf[:n * n].reshape(n, n)
-                for i in range(n):
-                    row = d0 + loc[i] * nI
-                    for j in range(n):
-                        Ds[i, j] = D_flat[row + loc[j]]
-                F = F_buf[:n * k].reshape(n, k)
-                a0_ = ao[0]
-                if n <= small_n:
+        while True:
+            jc = fetch_increment(counter)
+            if jc >= nchunks:
+                break
+            c = chunk_order[jc]
+            at = acc_chunk[c]
+            if mode == 0:
+                for x in range(at.shape[0]):
+                    at[x] = 0.0
+                for en_ in range(ent_ptr[c], ent_ptr[c + 1]):
+                    entmap[ent_sub[en_]] = en_
+                    nf = ent_nf[en_]
+                    fp = ent_fptr[en_]
+                    for a in range(nf):
+                        posmap[ent_f[fp + a]] = a
+                    vo = ent_off[en_]
+                    for x in range(nf * nf):
+                        V_store[vo + x] = 0.0
+                    acc_ent[en_, 0] = 0.0
+                    acc_ent[en_, 1] = 0.0
+                    acc_ent[en_, 2] = 0.0
+            for il in range(chunk_leaf_ptr[c], chunk_leaf_ptr[c + 1]):
+                lo = leaf_lo[il]
+                k = leaf_hi[il] - lo
+                q0 = leaf_sh_ptr[il]
+                nshb = leaf_sh_ptr[il + 1] - q0
+                if nshb == 0 or k == 0:
+                    continue
+                nseg = _leaf_segments(leaf_sh, q0, nshb, sh_sub, sh_nbf, seg_sub, seg_q0, seg_nsh, seg_n)
+                if has_bg:
+                    for kk in range(k):
+                        rt[kk] = rho_bg[lo + kk]
+                        if nd == 4:
+                            tx[kk] = grad_bg[0, lo + kk]
+                            ty[kk] = grad_bg[1, lo + kk]
+                            tz[kk] = grad_bg[2, lo + kk]
+                else:
+                    for kk in range(k):
+                        rt[kk] = 0.0
+                        tx[kk] = 0.0
+                        ty[kk] = 0.0
+                        tz[kk] = 0.0
+                # ---- basis functions and density of every subsystem on the leaf
+                aoff = 0
+                for g in range(nseg):
+                    I = seg_sub[g]
+                    n = seg_n[g]
+                    seg_ao[g] = aoff
+                    ao = ao_buf[aoff:aoff + nd * n * k].reshape(nd, n, k)
+                    aoff += nd * n * k
+                    _eval_ao_seg(coords, lo, k, leaf_sh, seg_q0[g], seg_nsh[g], sh_coords, sh_rcut2, sh_nprim,
+                                 sh_expnts, sh_coef, sh_bf0, sh_nbf, sh_L, bf_lmn, bf_scale, nd, ao, wk)
+                    # local (within the subsystem) indices of the functions of the group
+                    m = 0
+                    for q in range(seg_q0[g], seg_q0[g] + seg_nsh[g]):
+                        s = leaf_sh[q]
+                        for cc in range(sh_nbf[s]):
+                            loc[m] = sh_loc[s] + cc
+                            m += 1
+                    nI = sub_n[I]
+                    d0 = sub_ptr[I]
+                    r_ = seg_rho[g]
+                    Ds = Ds_buf[:n * n].reshape(n, n)
                     for i in range(n):
-                        Fi = F[i]
-                        for kk in range(k):
-                            Fi[kk] = 0.0
+                        row = d0 + loc[i] * nI
                         for j in range(n):
-                            f = Ds[i, j]
+                            Ds[i, j] = D_flat[row + loc[j]]
+                    F = F_buf[:n * k].reshape(n, k)
+                    _rows_times(Ds, ao[0], F, n, k)
+                    for cc in range(nd):
+                        rc = r_[cc]
+                        for kk in range(k):
+                            rc[kk] = 0.0
+                        _add_row_products(F, ao[cc], rc, n, k)
+                    rr = r_[0]
+                    for kk in range(k):
+                        rt[kk] += rr[kk]
+                    if nd == 4:
+                        r1 = r_[1]
+                        r2_ = r_[2]
+                        r3 = r_[3]
+                        for kk in range(k):
+                            r1[kk] *= 2.0
+                            r2_[kk] *= 2.0
+                            r3[kk] *= 2.0
+                            tx[kk] += r1[kk]
+                            ty[kk] += r2_[kk]
+                            tz[kk] += r3[kk]
+                    rmax_g = 0.0
+                    for kk in range(k):
+                        if rr[kk] > rmax_g:
+                            rmax_g = rr[kk]
+                    if fam_s == 4 and mode == 0 and rmax_g > rcut_xc:
+                        # kinetic-energy density of the subsystem, r_[4] (where its functional is evaluated)
+                        tau = r_[4]
+                        for kk in range(k):
+                            tau[kk] = 0.0
+                        for cc in range(1, 4):
+                            _rows_times(Ds, ao[cc], F, n, k)
+                            _add_row_products(F, ao[cc], tau, n, k)
+                        for kk in range(k):
+                            tau[kk] *= 0.5
+                if mode == 1:
+                    for kk in range(k):
+                        rho_out[lo + kk] = rt[kk]
+                    continue
+                if nd == 4:
+                    for kk in range(k):
+                        st[kk] = tx[kk] * tx[kk] + ty[kk] * ty[kk] + tz[kk] * tz[kk]
+                else:
+                    for kk in range(k):
+                        st[kk] = 0.0
+                # ---- functionals of the total density
+                if same_xc:
+                    ex_t, ek_t = _fields_total(k, lo, weights, rt, st, fids_s, coefs_s, nk, forms_k, params_k,
+                                               coefs_k, e, vrho, vsigma, vtau, vr_t, vs_t)
+                else:
+                    ex_t, ek_t = _fields_total(k, lo, weights, rt, st, fids_n, coefs_n, nk, forms_k, params_k,
+                                               coefs_k, e, vrho, vsigma, vtau, vr_t, vs_t)
+                at[2] += ex_t
+                at[5] += ek_t
+                # ---- every subsystem: its own terms and its potential block
+                for g in range(nseg):
+                    I = seg_sub[g]
+                    n = seg_n[g]
+                    r_ = seg_rho[g]
+                    ra = r_[0]
+                    ie = entmap[I]
+                    rmax = 0.0
+                    nel = 0.0
+                    for kk in range(k):
+                        if ra[kk] > rmax:
+                            rmax = ra[kk]
+                        nel += weights[lo + kk] * ra[kk]
+                    at[0] += nel
+                    acc_ent[ie, 0] += nel
+                    if rmax > rho_sub:
+                        if nd == 4:
+                            for kk in range(k):
+                                sa[kk] = r_[1, kk] * r_[1, kk] + r_[2, kk] * r_[2, kk] + r_[3, kk] * r_[3, kk]
+                        else:
+                            for kk in range(k):
+                                sa[kk] = 0.0
+                        ta = r_[4] if fam_s == 4 else sa
+                        es_a, en_a, ek_a, nxc = _fields_own(k, lo, weights, ra, sa, ta, fam_s, fids_s, coefs_s, same_xc,
+                                                            fids_n, coefs_n, nk, forms_k, params_k, coefs_k, rho_sub,
+                                                            rcut_xc, e, vrho, vsigma, vtau, vr_a, vs_a, vt_a, kv[15],
+                                                            kv[20], kv[21], kv[22], pidx)
+                        own = nxc > 0
+                        at[1] += es_a
+                        at[3] += en_a
+                        at[6] += ek_a
+                        acc_ent[ie, 1] += es_a
+                        acc_ent[ie, 2] += ek_a
+                        for kk in range(k):
+                            w = weights[lo + kk]
+                            f0[kk] = 0.5 * w * (vr_t[kk] + vr_a[kk])
+                        if nd == 4:
+                            for kk in range(k):
+                                w = 2.0 * weights[lo + kk]
+                                fx[kk] = w * (vs_t[kk] * tx[kk] + vs_a[kk] * r_[1, kk])
+                                fy[kk] = w * (vs_t[kk] * ty[kk] + vs_a[kk] * r_[2, kk])
+                                fz[kk] = w * (vs_t[kk] * tz[kk] + vs_a[kk] * r_[3, kk])
+                    else:
+                        # the subsystem's own terms vanish here; the potential of the total density
+                        # still acts on its functions
+                        own = False
+                        for kk in range(k):
+                            f0[kk] = 0.5 * weights[lo + kk] * vr_t[kk]
+                        if nd == 4:
+                            for kk in range(k):
+                                w = 2.0 * weights[lo + kk] * vs_t[kk]
+                                fx[kk] = w * tx[kk]
+                                fy[kk] = w * ty[kk]
+                                fz[kk] = w * tz[kk]
+                    ao = ao_buf[seg_ao[g]:seg_ao[g] + nd * n * k].reshape(nd, n, k)
+                    # positions of the group's functions in the chunk's block of the subsystem
+                    m = 0
+                    for q in range(seg_q0[g], seg_q0[g] + seg_nsh[g]):
+                        s = leaf_sh[q]
+                        for cc in range(sh_nbf[s]):
+                            pos[m] = posmap[sh_bf0[s] + cc]
+                            m += 1
+                    nf = ent_nf[ie]
+                    vo = ent_off[ie]
+                    B = B_buf[:n * k].reshape(n, k)
+                    a0_ = ao[0]
+                    if nd == 1:
+                        for j in range(n):
+                            Bj = B[j]
                             aj = a0_[j]
                             for kk in range(k):
-                                Fi[kk] += f * aj[kk]
-                else:
-                    np.dot(Ds, a0_, F)
-                for c in range(nd):
-                    rc = r_[c]
-                    ac_ = ao[c]
-                    for kk in range(k):
-                        rc[kk] = 0.0
-                    for i in range(n):
-                        Fi = F[i]
-                        ai = ac_[i]
-                        for kk in range(k):
-                            rc[kk] += Fi[kk] * ai[kk]
-                rr = r_[0]
-                for kk in range(k):
-                    rt[kk] += rr[kk]
-                if nd == 4:
-                    r1 = r_[1]
-                    r2_ = r_[2]
-                    r3 = r_[3]
-                    for kk in range(k):
-                        r1[kk] *= 2.0
-                        r2_[kk] *= 2.0
-                        r3[kk] *= 2.0
-                        tx[kk] += r1[kk]
-                        ty[kk] += r2_[kk]
-                        tz[kk] += r3[kk]
-                rmax_g = 0.0
-                for kk in range(k):
-                    if rr[kk] > rmax_g:
-                        rmax_g = rr[kk]
-                if fam_s == 4 and mode == 0 and rmax_g > rcut_xc:
-                    # kinetic-energy density of the subsystem, r_[4] (where its functional is evaluated)
-                    tau = r_[4]
-                    for kk in range(k):
-                        tau[kk] = 0.0
-                    for c in range(1, 4):
-                        ac_ = ao[c]
-                        if n <= small_n:
-                            for i in range(n):
-                                Fi = F[i]
-                                for kk in range(k):
-                                    Fi[kk] = 0.0
-                                for j in range(n):
-                                    f = Ds[i, j]
-                                    aj = ac_[j]
-                                    for kk in range(k):
-                                        Fi[kk] += f * aj[kk]
-                        else:
-                            np.dot(Ds, ac_, F)
-                        for i in range(n):
-                            Fi = F[i]
-                            ai = ac_[i]
-                            for kk in range(k):
-                                tau[kk] += Fi[kk] * ai[kk]
-                    for kk in range(k):
-                        tau[kk] *= 0.5
-            if mode == 1:
-                for kk in range(k):
-                    rho_out[lo + kk] = rt[kk]
-                continue
-            if nd == 4:
-                for kk in range(k):
-                    st[kk] = tx[kk] * tx[kk] + ty[kk] * ty[kk] + tz[kk] * tz[kk]
-            else:
-                for kk in range(k):
-                    st[kk] = 0.0
-            # ---- functionals of the total density
-            if same_xc:
-                ex_t, ek_t = _fields_total(k, lo, weights, rt, st, fids_s, coefs_s, nk, forms_k, params_k,
-                                           coefs_k, e, vrho, vsigma, vtau, vr_t, vs_t)
-            else:
-                ex_t, ek_t = _fields_total(k, lo, weights, rt, st, fids_n, coefs_n, nk, forms_k, params_k,
-                                           coefs_k, e, vrho, vsigma, vtau, vr_t, vs_t)
-            at[2] += ex_t
-            at[5] += ek_t
-            # ---- every subsystem: its own terms and its potential block
-            for g in range(nseg):
-                I = seg_sub[g]
-                n = seg_n[g]
-                r_ = seg_rho[g]
-                ra = r_[0]
-                rmax = 0.0
-                nel = 0.0
-                for kk in range(k):
-                    if ra[kk] > rmax:
-                        rmax = ra[kk]
-                    nel += weights[lo + kk] * ra[kk]
-                at[0] += nel
-                asub[I, 0] += nel
-                if rmax > rho_sub:
-                    if nd == 4:
-                        for kk in range(k):
-                            sa[kk] = r_[1, kk] * r_[1, kk] + r_[2, kk] * r_[2, kk] + r_[3, kk] * r_[3, kk]
+                                Bj[kk] = f0[kk] * aj[kk]
                     else:
-                        for kk in range(k):
-                            sa[kk] = 0.0
-                    ta = r_[4] if fam_s == 4 else sa
-                    es_a, en_a, ek_a, nxc = _fields_own(k, lo, weights, ra, sa, ta, fam_s, fids_s, coefs_s, same_xc,
-                                                        fids_n, coefs_n, nk, forms_k, params_k, coefs_k, rho_sub,
-                                                        rcut_xc, e, vrho, vsigma, vtau, vr_a, vs_a, vt_a, kv[15],
-                                                        kv[20], kv[21], kv[22], pidx)
-                    own = nxc > 0
-                    at[1] += es_a
-                    at[3] += en_a
-                    at[6] += ek_a
-                    asub[I, 1] += es_a
-                    asub[I, 2] += ek_a
-                    for kk in range(k):
-                        w = weights[lo + kk]
-                        f0[kk] = 0.5 * w * (vr_t[kk] + vr_a[kk])
-                    if nd == 4:
-                        for kk in range(k):
-                            w = 2.0 * weights[lo + kk]
-                            fx[kk] = w * (vs_t[kk] * tx[kk] + vs_a[kk] * r_[1, kk])
-                            fy[kk] = w * (vs_t[kk] * ty[kk] + vs_a[kk] * r_[2, kk])
-                            fz[kk] = w * (vs_t[kk] * tz[kk] + vs_a[kk] * r_[3, kk])
-                else:
-                    # the subsystem's own terms vanish here; the potential of the total density
-                    # still acts on its functions
-                    own = False
-                    for kk in range(k):
-                        f0[kk] = 0.5 * weights[lo + kk] * vr_t[kk]
-                    if nd == 4:
-                        for kk in range(k):
-                            w = 2.0 * weights[lo + kk] * vs_t[kk]
-                            fx[kk] = w * tx[kk]
-                            fy[kk] = w * ty[kk]
-                            fz[kk] = w * tz[kk]
-                ao = ao_buf[seg_ao[g]:seg_ao[g] + nd * n * k].reshape(nd, n, k)
-                m = 0
-                for q in range(seg_q0[g], seg_q0[g] + seg_nsh[g]):
-                    s = leaf_sh[q]
-                    for c in range(sh_nbf[s]):
-                        loc[m] = sh_loc[s] + c
-                        m += 1
-                nI = sub_n[I]
-                v0 = sub_ptr[I]
-                B = B_buf[:n * k].reshape(n, k)
-                a0_ = ao[0]
-                if nd == 1:
-                    for j in range(n):
-                        Bj = B[j]
-                        aj = a0_[j]
-                        for kk in range(k):
-                            Bj[kk] = f0[kk] * aj[kk]
-                else:
-                    a1_ = ao[1]
-                    a2_ = ao[2]
-                    a3_ = ao[3]
-                    for j in range(n):
-                        Bj = B[j]
-                        aj = a0_[j]
-                        bx = a1_[j]
-                        by = a2_[j]
-                        bz = a3_[j]
-                        for kk in range(k):
-                            Bj[kk] = f0[kk] * aj[kk] + fx[kk] * bx[kk] + fy[kk] * by[kk] + fz[kk] * bz[kk]
-                if n <= small_n:
-                    for i in range(n):
-                        row = v0 + loc[i] * nI
-                        ai = a0_[i]
+                        a1_ = ao[1]
+                        a2_ = ao[2]
+                        a3_ = ao[3]
                         for j in range(n):
                             Bj = B[j]
-                            s0 = 0.0
+                            aj = a0_[j]
+                            bx = a1_[j]
+                            by = a2_[j]
+                            bz = a3_[j]
                             for kk in range(k):
-                                s0 += ai[kk] * Bj[kk]
-                            Vt[row + loc[j]] += s0
-                else:
-                    M = M_buf[:n * n].reshape(n, n)
-                    np.dot(a0_, B.T, M)
-                    for i in range(n):
-                        row = v0 + loc[i] * nI
-                        for j in range(n):
-                            Vt[row + loc[j]] += M[i, j]
-                if fam_s == 4 and own:
-                    # tau term of the subsystem functional: (grad A) diag(w vtau / 4) (grad A)^T for
-                    # the three gradient components (V = M + M^T gives the factor 1/2)
-                    for kk in range(k):
-                        vt_a[kk] *= 0.25 * weights[lo + kk]
-                    for c in range(1, 4):
-                        ac_ = ao[c]
-                        for j in range(n):
-                            Bj = B[j]
-                            aj = ac_[j]
-                            for kk in range(k):
-                                Bj[kk] = vt_a[kk] * aj[kk]
-                        if n <= small_n:
-                            for i in range(n):
-                                row = v0 + loc[i] * nI
-                                ai = ac_[i]
-                                for j in range(n):
-                                    Bj = B[j]
-                                    s0 = 0.0
-                                    for kk in range(k):
-                                        s0 += ai[kk] * Bj[kk]
-                                    Vt[row + loc[j]] += s0
-                        else:
-                            M = M_buf[:n * n].reshape(n, n)
-                            np.dot(ac_, B.T, M)
-                            for i in range(n):
-                                row = v0 + loc[i] * nI
-                                for j in range(n):
-                                    Vt[row + loc[j]] += M[i, j]
+                                Bj[kk] = f0[kk] * aj[kk] + fx[kk] * bx[kk] + fy[kk] * by[kk] + fz[kk] * bz[kk]
+                    _add_products(a0_, B, n, k, V_store, vo, nf, pos)
+                    if fam_s == 4 and own:
+                        # tau term of the subsystem functional: (grad A) diag(w vtau / 4) (grad A)^T for
+                        # the three gradient components (V = M + M^T gives the factor 1/2)
+                        for kk in range(k):
+                            vt_a[kk] *= 0.25 * weights[lo + kk]
+                        for cc in range(1, 4):
+                            ac_ = ao[cc]
+                            for j in range(n):
+                                Bj = B[j]
+                                aj = ac_[j]
+                                for kk in range(k):
+                                    Bj[kk] = vt_a[kk] * aj[kk]
+                            _add_products(ac_, B, n, k, V_store, vo, nf, pos)
 
 
-def sub_workspace_size(nd, max_k, max_nb, max_seg, max_segn):
+@njit(parallel=True, **_NB)
+def _reduce_subsystems(V_store, acc_ent, ent_nf, ent_off, ent_fptr, ent_f, sub_ent_ptr, sub_ent, sub_ptr, sub_n,
+                       sub_bf0, V_flat, en_sub):
+    """Sum the chunk results of every subsystem in the order of the chunks: ``V_flat`` gets the
+    symmetric blocks ``M_I + M_I^T`` and ``en_sub[I]`` the electrons, xc energy and
+    kinetic-functional energy of subsystem ``I``."""
+    nsub = sub_n.shape[0]
+    for I in prange(nsub):
+        n = sub_n[I]
+        M = np.zeros((n, n))
+        b0 = sub_bf0[I]
+        s0 = 0.0
+        s1 = 0.0
+        s2 = 0.0
+        for q in range(sub_ent_ptr[I], sub_ent_ptr[I + 1]):
+            en_ = sub_ent[q]
+            nf = ent_nf[en_]
+            vo = ent_off[en_]
+            fp = ent_fptr[en_]
+            for a in range(nf):
+                ia = ent_f[fp + a] - b0
+                for b in range(nf):
+                    M[ia, ent_f[fp + b] - b0] += V_store[vo + a * nf + b]
+            s0 += acc_ent[en_, 0]
+            s1 += acc_ent[en_, 1]
+            s2 += acc_ent[en_, 2]
+        base = sub_ptr[I]
+        for i in range(n):
+            for j in range(n):
+                V_flat[base + i * n + j] = M[i, j] + M[j, i]
+        en_sub[I, 0] = s0
+        en_sub[I, 1] = s1
+        en_sub[I, 2] = s2
+
+
+def sub_workspace_size(nd, max_k, max_nb, max_seg, max_segn, nsub, nbf):
     """(doubles, integers) per thread :func:`_sub_kernel` needs."""
-    return (nd * max_k * max_nb + 2 * max_k * max_segn + 2 * max_segn * max_segn + 5 * max_seg * max_k
-            + (23 + AO_WORK_ROWS) * max_k, 5 * max_seg + max_segn + max_k)
+    return (nd * max_k * max_nb + 2 * max_k * max_segn + max_segn * max_segn + 5 * max_seg * max_k
+            + (23 + AO_WORK_ROWS) * max_k, 5 * max_seg + 2 * max_segn + max_k + nsub + nbf)

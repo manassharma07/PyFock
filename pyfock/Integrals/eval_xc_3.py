@@ -36,6 +36,7 @@ algorithm 2 and no copying when it is used.
 The Numba kernels are in :mod:`pyfock.Integrals.eval_xc_3_helpers`.
 """
 import heapq
+import itertools
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from timeit import default_timer as timer
@@ -46,9 +47,9 @@ from threadpoolctl import threadpool_limits
 
 from pyfock import XC
 from .eval_xc_2 import _xc_functionals
-from .eval_xc_3_helpers import (INKERNEL_FUNCTIONALS, LMAX, _kd_order, _screen_leaves_mask, _mask_to_csr,
-                                _expand_shells_to_bf, _build_ao_cache_kernel, _xc3_kernel, _assemble_v,
-                                xc_workspace_size)
+from .eval_xc_3_helpers import (INKERNEL_FUNCTIONALS, LMAX, kd_order_parallel, _screen_leaves_mask,
+                                _mask_to_csr_parallel, _expand_shells_to_bf_parallel, _macro_mask, _gather_points,
+                                _build_ao_cache_kernel, _xc3_kernel, _assemble_v, xc_workspace_size)
 
 __all__ = ['eval_xc_3', 'XCPlan', 'build_xc_plan', 'AOCache', 'INKERNEL_FUNCTIONALS']
 
@@ -77,22 +78,32 @@ def shell_data(basis):
     sh_nprim = bfs_nprim[sh_bf0]
     sh_expnts = np.zeros((nsh, maxprim))
     bf_coef = np.zeros((nbf, maxprim))
-    for i in range(nbf):
-        npr = bfs_nprim[i]
-        Ni = basis.bfs_contr_prim_norms[i]
-        for p in range(npr):
-            bf_coef[i, p] = Ni * basis.bfs_prim_norms[i][p] * basis.bfs_coeffs[i][p]
-    for s in range(nsh):
-        i = sh_bf0[s]
-        sh_expnts[s, :bfs_nprim[i]] = np.asarray(basis.bfs_expnts[i][:bfs_nprim[i]], dtype=np.float64)
+    if nbf > 0:
+        # every primitive of every function: its function (row) and its position in the function (column)
+        nprim_total = int(bfs_nprim.sum())
+        rows = np.repeat(np.arange(nbf), bfs_nprim)
+        first = np.zeros(nbf, dtype=np.int64)
+        first[1:] = np.cumsum(bfs_nprim)[:-1]
+        cols = np.arange(nprim_total) - first[rows]
+        norms = np.fromiter(itertools.chain.from_iterable(n[:k] for n, k in zip(basis.bfs_prim_norms, bfs_nprim)),
+                            dtype=np.float64, count=nprim_total)
+        coeffs = np.fromiter(itertools.chain.from_iterable(c[:k] for c, k in zip(basis.bfs_coeffs, bfs_nprim)),
+                             dtype=np.float64, count=nprim_total)
+        contr = np.asarray(basis.bfs_contr_prim_norms, dtype=np.float64)
+        # contraction norm times primitive norm times coefficient, multiplied in this order
+        bf_coef[rows, cols] = contr[rows] * norms * coeffs
+        expnts = np.fromiter(itertools.chain.from_iterable(basis.bfs_expnts[i][:bfs_nprim[i]] for i in sh_bf0),
+                             dtype=np.float64, count=int(sh_nprim.sum()))
+        sh_rows = np.repeat(np.arange(nsh), sh_nprim)
+        sh_first = np.zeros(nsh, dtype=np.int64)
+        sh_first[1:] = np.cumsum(sh_nprim)[:-1]
+        sh_expnts[sh_rows, np.arange(sh_rows.shape[0]) - sh_first[sh_rows]] = expnts
     bf_lmn = np.ascontiguousarray(np.asarray(basis.bfs_lmn, dtype=np.int64).reshape(nbf, 3))
     sh_L = bf_lmn.sum(axis=1)[sh_bf0]
     if nsh > 0 and sh_L.max() > LMAX:
         raise ValueError('eval_xc_3 supports angular momenta up to l=' + str(LMAX) + '.')
     rcut = np.asarray(basis.bfs_radius_cutoff, dtype=np.float64)
-    sh_rcut = np.zeros(nsh)
-    for s in range(nsh):
-        sh_rcut[s] = rcut[sh_bf0[s]:sh_bf0[s] + sh_nbf[s]].max()
+    sh_rcut = np.maximum.reduceat(rcut, sh_bf0) if nsh > 0 else np.zeros(0)
     sh_atom = np.asarray(basis.bfs_atoms, dtype=np.int64)[sh_bf0] if nbf > 0 else np.zeros(0, np.int64)
     return dict(sh_coords=sh_coords, sh_rcut=sh_rcut, sh_rcut2=sh_rcut * sh_rcut, sh_nprim=sh_nprim,
                 sh_expnts=sh_expnts, sh_bf0=sh_bf0, sh_nbf=sh_nbf, sh_L=np.ascontiguousarray(sh_L),
@@ -143,10 +154,12 @@ class XCPlan:
         self.nsh = sd['nsh']
         nsh = self.nsh
         # ---- spatial ordering into leaves
-        perm, leaf_lo, leaf_hi = _kd_order(coords, self.leaf_size)
+        nthreads = max(1, min(int(ncores), int(numba.config.NUMBA_NUM_THREADS)))
+        perm, leaf_lo, leaf_hi = kd_order_parallel(coords, self.leaf_size, nthreads)
         self.perm = perm
-        self.coords = np.ascontiguousarray(coords[perm])
-        self.weights = np.ascontiguousarray(weights[perm])
+        self.coords = np.empty_like(coords)
+        self.weights = np.empty_like(weights)
+        _gather_points(coords, weights, perm, self.coords, self.weights)
         self.leaf_lo = leaf_lo
         self.leaf_hi = leaf_hi
         nleaf = leaf_lo.shape[0]
@@ -157,8 +170,8 @@ class XCPlan:
             _screen_leaves_mask(self.coords, leaf_lo, leaf_hi, sd['sh_coords'], sd['sh_rcut'], mask)
         else:
             mask[:] = 1
-        self.leaf_sh_ptr, self.leaf_sh = _mask_to_csr(mask)
-        leaf_bf_ptr, _ = _expand_shells_to_bf(self.leaf_sh_ptr, self.leaf_sh, sd['sh_bf0'], sd['sh_nbf'])
+        self.leaf_sh_ptr, self.leaf_sh = _mask_to_csr_parallel(mask)
+        leaf_bf_ptr, _ = _expand_shells_to_bf_parallel(self.leaf_sh_ptr, self.leaf_sh, sd['sh_bf0'], sd['sh_nbf'])
         self.leaf_nbf = np.diff(leaf_bf_ptr)
         # ---- macro blocks: runs of consecutive leaves
         lpm = max(1, self.leaves_per_macro)
@@ -166,12 +179,11 @@ class XCPlan:
         self.nmacro = nmacro
         self.macro_leaf_lo = np.arange(nmacro, dtype=np.int64) * lpm
         self.macro_leaf_hi = np.minimum(self.macro_leaf_lo + lpm, nleaf)
-        mmask = np.zeros((nmacro, nsh), dtype=np.uint8)
-        for ib in range(nmacro):
-            mmask[ib] = mask[self.macro_leaf_lo[ib]:self.macro_leaf_hi[ib]].max(axis=0)
-        self.macro_sh_ptr, self.macro_sh = _mask_to_csr(mmask)
-        self.macro_bf_ptr, self.macro_bf = _expand_shells_to_bf(self.macro_sh_ptr, self.macro_sh,
-                                                                sd['sh_bf0'], sd['sh_nbf'])
+        mmask = np.empty((nmacro, nsh), dtype=np.uint8)
+        _macro_mask(mask, self.macro_leaf_lo, self.macro_leaf_hi, mmask)
+        self.macro_sh_ptr, self.macro_sh = _mask_to_csr_parallel(mmask)
+        self.macro_bf_ptr, self.macro_bf = _expand_shells_to_bf_parallel(self.macro_sh_ptr, self.macro_sh,
+                                                                         sd['sh_bf0'], sd['sh_nbf'])
         self.macro_nbf = np.diff(self.macro_bf_ptr)
         self.store_ptr = np.zeros(nmacro + 1, dtype=np.int64)
         self.store_ptr[1:] = np.cumsum(self.macro_nbf.astype(np.int64) ** 2)

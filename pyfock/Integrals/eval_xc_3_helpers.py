@@ -501,6 +501,502 @@ def _expand_shells_to_bf(ptr, idx, sh_bf0, sh_nbf):
     return bptr, bidx
 
 
+# ---------------------------------------------------------------------------------------
+# Parallel construction of the partition (the same result as the serial functions above)
+# ---------------------------------------------------------------------------------------
+@njit(**_NB)
+def _kd_split_axis(xmin, xmax, ymin, ymax, zmin, zmax):
+    """The coordinate of the longest extent (x before y before z on ties), as in :func:`_kd_order`."""
+    axis = 0
+    ext = xmax - xmin
+    if ymax - ymin > ext:
+        axis = 1
+        ext = ymax - ymin
+    if zmax - zmin > ext:
+        axis = 2
+    return axis
+
+
+@njit(**_NB)
+def _kd_split_one(coords, perm, vals, tmp, lo, hi):
+    """One bisection step of :func:`_kd_order` for the node ``perm[lo:hi]`` (scratch ranges
+    ``vals[lo:hi]``, ``tmp[lo:hi]``); returns the split point ``lo + (hi - lo) // 2``."""
+    cnt = hi - lo
+    xmin = np.inf
+    xmax = -np.inf
+    ymin = np.inf
+    ymax = -np.inf
+    zmin = np.inf
+    zmax = -np.inf
+    for i in range(lo, hi):
+        p = perm[i]
+        x = coords[p, 0]
+        y = coords[p, 1]
+        z = coords[p, 2]
+        if x < xmin:
+            xmin = x
+        if x > xmax:
+            xmax = x
+        if y < ymin:
+            ymin = y
+        if y > ymax:
+            ymax = y
+        if z < zmin:
+            zmin = z
+        if z > zmax:
+            zmax = z
+    axis = _kd_split_axis(xmin, xmax, ymin, ymax, zmin, zmax)
+    for i in range(cnt):
+        vals[lo + i] = coords[perm[lo + i], axis]
+    m = cnt // 2
+    med = np.partition(vals[lo:hi], m)[m]
+    # three-way partition: smaller values left, larger right, equal ones fill the gap
+    il = 0
+    ir = cnt - 1
+    for i in range(cnt):
+        v = vals[lo + i]
+        p = perm[lo + i]
+        if v < med:
+            tmp[lo + il] = p
+            il += 1
+        elif v > med:
+            tmp[lo + ir] = p
+            ir -= 1
+    for i in range(cnt):
+        if vals[lo + i] == med:
+            tmp[lo + il] = perm[lo + i]
+            il += 1
+    for i in range(cnt):
+        perm[lo + i] = tmp[lo + i]
+    return lo + m
+
+
+@njit(**_NB)
+def _kd_subtree(coords, perm, vals, tmp, lo0, hi0, leaf_max, out_lo, out_hi):
+    """The serial bisection of :func:`_kd_order` applied to the points ``perm[lo0:hi0]`` (the
+    scratch ranges ``vals[lo0:hi0]`` and ``tmp[lo0:hi0]`` are used); the leaves of the subtree in
+    depth-first order go to ``out_lo``/``out_hi``. Returns their number."""
+    nleaf = 0
+    stack_lo = np.empty(512, np.int64)
+    stack_hi = np.empty(512, np.int64)
+    stack_lo[0] = lo0
+    stack_hi[0] = hi0
+    sp = 1
+    while sp > 0:
+        sp -= 1
+        lo = stack_lo[sp]
+        hi = stack_hi[sp]
+        if hi - lo <= leaf_max:
+            out_lo[nleaf] = lo
+            out_hi[nleaf] = hi
+            nleaf += 1
+            continue
+        mid = _kd_split_one(coords, perm, vals, tmp, lo, hi)
+        stack_lo[sp] = mid
+        stack_hi[sp] = hi
+        sp += 1
+        stack_lo[sp] = lo
+        stack_hi[sp] = mid
+        sp += 1
+    return nleaf
+
+
+@njit(parallel=True, **_NB)
+def _kd_split_nodes(coords, perm, vals, tmp, node_lo, node_hi, mids):
+    """One bisection step for each of the nodes ``perm[node_lo[f]:node_hi[f]]``, in parallel."""
+    for f in prange(node_lo.shape[0]):
+        mids[f] = _kd_split_one(coords, perm, vals, tmp, node_lo[f], node_hi[f])
+
+
+@njit(parallel=True, **_NB)
+def _kd_split_large(coords, perm, vals, tmp, lo, hi, nthreads):
+    """One bisection step of :func:`_kd_order` for the large node ``perm[lo:hi]``, spread over
+    ``nthreads`` threads: bounding box, coordinate values, the median by a histogram of the values
+    (the values of the bin that holds it are then partitioned serially), and the three-way partition
+    (smaller values in their order, then the equal ones in their order, the larger ones in reverse
+    order, exactly as in the serial loop). Returns the split point ``lo + (hi - lo) // 2``."""
+    cnt = hi - lo
+    chunk = (cnt + nthreads - 1) // nthreads
+    bb = np.empty((nthreads, 6))
+    for t in prange(nthreads):
+        a = lo + t * chunk
+        b = min(hi, a + chunk)
+        xmin = np.inf
+        xmax = -np.inf
+        ymin = np.inf
+        ymax = -np.inf
+        zmin = np.inf
+        zmax = -np.inf
+        for i in range(a, b):
+            p = perm[i]
+            x = coords[p, 0]
+            y = coords[p, 1]
+            z = coords[p, 2]
+            if x < xmin:
+                xmin = x
+            if x > xmax:
+                xmax = x
+            if y < ymin:
+                ymin = y
+            if y > ymax:
+                ymax = y
+            if z < zmin:
+                zmin = z
+            if z > zmax:
+                zmax = z
+        bb[t, 0] = xmin
+        bb[t, 1] = xmax
+        bb[t, 2] = ymin
+        bb[t, 3] = ymax
+        bb[t, 4] = zmin
+        bb[t, 5] = zmax
+    xmin = np.inf
+    xmax = -np.inf
+    ymin = np.inf
+    ymax = -np.inf
+    zmin = np.inf
+    zmax = -np.inf
+    for t in range(nthreads):
+        xmin = min(xmin, bb[t, 0])
+        xmax = max(xmax, bb[t, 1])
+        ymin = min(ymin, bb[t, 2])
+        ymax = max(ymax, bb[t, 3])
+        zmin = min(zmin, bb[t, 4])
+        zmax = max(zmax, bb[t, 5])
+    axis = _kd_split_axis(xmin, xmax, ymin, ymax, zmin, zmax)
+    if axis == 0:
+        vmin = xmin
+        vmax = xmax
+    elif axis == 1:
+        vmin = ymin
+        vmax = ymax
+    else:
+        vmin = zmin
+        vmax = zmax
+    for t in prange(nthreads):
+        a = lo + t * chunk
+        b = min(hi, a + chunk)
+        for i in range(a, b):
+            vals[i] = coords[perm[i], axis]
+    m = cnt // 2
+    # ---- median: the m-th smallest value. The bins are monotone in the value, so every value of a
+    # lower bin is smaller than every value of a higher bin; the bin holding rank m is refined
+    # until it is small, and its values are partitioned serially.
+    nbins = 4096
+    rank = m
+    lo_v = vmin
+    hi_v = vmax
+    med = vmin
+    hist = np.zeros((nthreads, nbins), dtype=np.int64)
+    for it in range(64):
+        if not (hi_v > lo_v):
+            med = lo_v
+            break
+        scale = nbins / (hi_v - lo_v)
+        for t in prange(nthreads):
+            h = hist[t]
+            for x in range(nbins):
+                h[x] = 0
+            a = lo + t * chunk
+            b = min(hi, a + chunk)
+            for i in range(a, b):
+                v = vals[i]
+                if v >= lo_v and v <= hi_v:
+                    x = int((v - lo_v) * scale)
+                    if x >= nbins:
+                        x = nbins - 1
+                    h[x] += 1
+        below = 0
+        sel = nbins - 1
+        nsel = 0
+        for x in range(nbins):
+            c = 0
+            for t in range(nthreads):
+                c += hist[t, x]
+            if below + c > rank:
+                sel = x
+                nsel = c
+                break
+            below += c
+        rank -= below
+        if nsel <= 65536 or it == 63:
+            # gather the values of the selected bin and partition them
+            cnt_t = np.zeros(nthreads + 1, dtype=np.int64)
+            for t in prange(nthreads):
+                a = lo + t * chunk
+                b = min(hi, a + chunk)
+                c = 0
+                for i in range(a, b):
+                    v = vals[i]
+                    if v >= lo_v and v <= hi_v:
+                        x = int((v - lo_v) * scale)
+                        if x >= nbins:
+                            x = nbins - 1
+                        if x == sel:
+                            c += 1
+                cnt_t[t + 1] = c
+            for t in range(nthreads):
+                cnt_t[t + 1] += cnt_t[t]
+            buf = np.empty(cnt_t[nthreads])
+            for t in prange(nthreads):
+                a = lo + t * chunk
+                b = min(hi, a + chunk)
+                q = cnt_t[t]
+                for i in range(a, b):
+                    v = vals[i]
+                    if v >= lo_v and v <= hi_v:
+                        x = int((v - lo_v) * scale)
+                        if x >= nbins:
+                            x = nbins - 1
+                        if x == sel:
+                            buf[q] = v
+                            q += 1
+            med = np.partition(buf, rank)[rank]
+            break
+        # refine within the selected bin: the values v with bin(v) == sel lie in [lo_v + sel / scale, ...];
+        # take the closed range spanned by them
+        nlo = np.inf
+        nhi = -np.inf
+        for t in prange(nthreads):
+            a = lo + t * chunk
+            b = min(hi, a + chunk)
+            tlo = np.inf
+            thi = -np.inf
+            for i in range(a, b):
+                v = vals[i]
+                if v >= lo_v and v <= hi_v:
+                    x = int((v - lo_v) * scale)
+                    if x >= nbins:
+                        x = nbins - 1
+                    if x == sel:
+                        if v < tlo:
+                            tlo = v
+                        if v > thi:
+                            thi = v
+            bb[t, 0] = tlo
+            bb[t, 1] = thi
+        for t in range(nthreads):
+            nlo = min(nlo, bb[t, 0])
+            nhi = max(nhi, bb[t, 1])
+        lo_v = nlo
+        hi_v = nhi
+    # ---- three-way partition with the order of the serial loop
+    cl = np.zeros(nthreads + 1, dtype=np.int64)
+    ce = np.zeros(nthreads + 1, dtype=np.int64)
+    cg = np.zeros(nthreads + 1, dtype=np.int64)
+    for t in prange(nthreads):
+        a = lo + t * chunk
+        b = min(hi, a + chunk)
+        nl = 0
+        ne = 0
+        ng = 0
+        for i in range(a, b):
+            v = vals[i]
+            if v < med:
+                nl += 1
+            elif v > med:
+                ng += 1
+            else:
+                ne += 1
+        cl[t + 1] = nl
+        ce[t + 1] = ne
+        cg[t + 1] = ng
+    for t in range(nthreads):
+        cl[t + 1] += cl[t]
+        ce[t + 1] += ce[t]
+        cg[t + 1] += cg[t]
+    nless = cl[nthreads]
+    for t in prange(nthreads):
+        a = lo + t * chunk
+        b = min(hi, a + chunk)
+        ql = lo + cl[t]
+        qe = lo + nless + ce[t]
+        qg = hi - 1 - cg[t]
+        for i in range(a, b):
+            v = vals[i]
+            if v < med:
+                tmp[ql] = perm[i]
+                ql += 1
+            elif v > med:
+                tmp[qg] = perm[i]
+                qg -= 1
+            else:
+                tmp[qe] = perm[i]
+                qe += 1
+    for t in prange(nthreads):
+        a = lo + t * chunk
+        b = min(hi, a + chunk)
+        for i in range(a, b):
+            perm[i] = tmp[i]
+    return lo + m
+
+
+@njit(parallel=True, **_NB)
+def _kd_subtrees(coords, perm, vals, tmp, front_lo, front_hi, leaf_max, cap_ptr, out_lo, out_hi, counts):
+    """The subtrees rooted at the frontier nodes, in parallel; subtree ``f`` writes its leaves to
+    ``out_lo/out_hi[cap_ptr[f]:]`` and their number to ``counts[f]``."""
+    for f in prange(front_lo.shape[0]):
+        c0 = cap_ptr[f]
+        c1 = cap_ptr[f + 1]
+        counts[f] = _kd_subtree(coords, perm, vals, tmp, front_lo[f], front_hi[f], leaf_max, out_lo[c0:c1],
+                                out_hi[c0:c1])
+
+
+@njit(parallel=True, **_NB)
+def _arange_parallel(n):
+    out = np.empty(n, np.int64)
+    for i in prange(n):
+        out[i] = i
+    return out
+
+
+@njit(parallel=True, **_NB)
+def _compact_leaves(out_lo, out_hi, cap_ptr, counts, leaf_ptr, leaf_lo, leaf_hi):
+    for f in prange(counts.shape[0]):
+        c0 = cap_ptr[f]
+        q = leaf_ptr[f]
+        for x in range(counts[f]):
+            leaf_lo[q + x] = out_lo[c0 + x]
+            leaf_hi[q + x] = out_hi[c0 + x]
+
+
+def kd_order_parallel(coords, leaf_max, nthreads):
+    """The partition of :func:`_kd_order` (the same permutation and leaves) computed on ``nthreads``
+    threads: the top levels of the bisection split each node with all threads, the subtrees below
+    are bisected one per thread."""
+    coords = np.ascontiguousarray(coords, dtype=np.float64)
+    n = int(coords.shape[0])
+    nthreads = max(1, int(nthreads))
+    leaf_max = int(leaf_max)
+    if nthreads == 1 or n <= 4 * leaf_max:
+        return _kd_order(coords, leaf_max)
+    perm = _arange_parallel(n)
+    vals = np.empty(n)
+    tmp = np.empty(n, np.int64)
+    # expand the tree breadth-first, keeping the nodes in their left-to-right order: while there are
+    # fewer large nodes than threads, every node is split with all threads; then whole levels are
+    # split with one node per thread, until there are enough subtrees for an even share per thread
+    front = [(0, n)]
+    target = 8 * nthreads
+    while len(front) < target:
+        big = [f for f, (lo, hi) in enumerate(front) if hi - lo > leaf_max]
+        if not big:
+            break
+        mids = {}
+        if len(big) < nthreads and max(front[f][1] - front[f][0] for f in big) > 65536:
+            for f in big:
+                lo, hi = front[f]
+                mids[f] = int(_kd_split_large(coords, perm, vals, tmp, lo, hi, nthreads))
+        else:
+            node_lo = np.array([front[f][0] for f in big], dtype=np.int64)
+            node_hi = np.array([front[f][1] for f in big], dtype=np.int64)
+            out = np.empty(len(big), dtype=np.int64)
+            _kd_split_nodes(coords, perm, vals, tmp, node_lo, node_hi, out)
+            mids = {f: int(out[x]) for x, f in enumerate(big)}
+        new = []
+        for f, (lo, hi) in enumerate(front):
+            if f in mids:
+                new.append((lo, mids[f]))
+                new.append((mids[f], hi))
+            else:
+                new.append((lo, hi))
+        front = new
+    front_lo = np.array([lo for lo, hi in front], dtype=np.int64)
+    front_hi = np.array([hi for lo, hi in front], dtype=np.int64)
+    caps = (front_hi - front_lo) // max(leaf_max // 2, 1) + 2
+    cap_ptr = np.zeros(len(front) + 1, dtype=np.int64)
+    cap_ptr[1:] = np.cumsum(caps)
+    out_lo = np.empty(int(cap_ptr[-1]), np.int64)
+    out_hi = np.empty(int(cap_ptr[-1]), np.int64)
+    counts = np.zeros(len(front), dtype=np.int64)
+    _kd_subtrees(coords, perm, vals, tmp, front_lo, front_hi, leaf_max, cap_ptr, out_lo, out_hi, counts)
+    leaf_ptr = np.zeros(len(front) + 1, dtype=np.int64)
+    leaf_ptr[1:] = np.cumsum(counts)
+    nleaf = int(leaf_ptr[-1])
+    leaf_lo = np.empty(nleaf, np.int64)
+    leaf_hi = np.empty(nleaf, np.int64)
+    _compact_leaves(out_lo, out_hi, cap_ptr, counts, leaf_ptr, leaf_lo, leaf_hi)
+    return perm, leaf_lo, leaf_hi
+
+
+@njit(parallel=True, **_NB)
+def _mask_to_csr_parallel(mask):
+    """:func:`_mask_to_csr` with the rows spread over the threads."""
+    nrow = mask.shape[0]
+    ncol = mask.shape[1]
+    cnt = np.zeros(nrow + 1, np.int64)
+    for r in prange(nrow):
+        c = 0
+        for s in range(ncol):
+            if mask[r, s] != 0:
+                c += 1
+        cnt[r + 1] = c
+    ptr = np.cumsum(cnt)
+    idx = np.empty(ptr[nrow], np.int64)
+    for r in prange(nrow):
+        q = ptr[r]
+        for s in range(ncol):
+            if mask[r, s] != 0:
+                idx[q] = s
+                q += 1
+    return ptr, idx
+
+
+@njit(parallel=True, **_NB)
+def _expand_shells_to_bf_parallel(ptr, idx, sh_bf0, sh_nbf):
+    """:func:`_expand_shells_to_bf` with the rows spread over the threads."""
+    nrow = ptr.shape[0] - 1
+    cnt = np.zeros(nrow + 1, np.int64)
+    for r in prange(nrow):
+        c = 0
+        for q in range(ptr[r], ptr[r + 1]):
+            c += sh_nbf[idx[q]]
+        cnt[r + 1] = c
+    bptr = np.cumsum(cnt)
+    bidx = np.empty(bptr[nrow], np.int64)
+    for r in prange(nrow):
+        p = bptr[r]
+        for q in range(ptr[r], ptr[r + 1]):
+            s = idx[q]
+            for c in range(sh_nbf[s]):
+                bidx[p] = sh_bf0[s] + c
+                p += 1
+    return bptr, bidx
+
+
+@njit(parallel=True, **_NB)
+def _macro_mask(mask, macro_leaf_lo, macro_leaf_hi, mmask):
+    """``mmask[ib, s] = max(mask[leaves of macro block ib, s])``."""
+    nsh = mask.shape[1]
+    for ib in prange(macro_leaf_lo.shape[0]):
+        row = mmask[ib]
+        for s in range(nsh):
+            row[s] = 0
+        for il in range(macro_leaf_lo[ib], macro_leaf_hi[ib]):
+            src = mask[il]
+            for s in range(nsh):
+                if src[s] > row[s]:
+                    row[s] = src[s]
+
+
+@njit(parallel=True, **_NB)
+def _gather_points(coords, weights, perm, coords_out, weights_out):
+    for i in prange(perm.shape[0]):
+        p = perm[i]
+        coords_out[i, 0] = coords[p, 0]
+        coords_out[i, 1] = coords[p, 1]
+        coords_out[i, 2] = coords[p, 2]
+        weights_out[i] = weights[p]
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def pruning_mask(values, weights, perm, threshold, keep):
+    """``keep[perm[i]] = |values[i] weights[i]| >= threshold`` for values and weights in the order of a
+    plan (``perm``: position of every plan point in the original grid)."""
+    for i in prange(perm.shape[0]):
+        keep[perm[i]] = abs(values[i] * weights[i]) >= threshold
+
+
 @njit(parallel=True, **_NB)
 def _build_ao_cache_kernel(coords, leaf_lo, leaf_hi, leaf_sh_ptr, leaf_sh, leaf_nbf, sh_coords, sh_rcut2,
                            sh_nprim, sh_expnts, sh_bf0, sh_nbf, sh_L, bf_lmn, bf_coef, nd, cache_ptr, cache_data):

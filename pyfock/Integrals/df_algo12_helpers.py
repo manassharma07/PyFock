@@ -106,6 +106,7 @@ from .df_algo10_helpers import (
     STRICT_PAIR_CUTOFF, EXP_ARG_CUTOFF, MAX_RYS_ROOTS,
     pack_basis_arrays, aux_shell_arrays, sao_aux_projectors)
 from .df_algo11_helpers import _lpt_bins, _bf_coef_table
+from .parallel_helpers import fetch_increment
 from . import multipole_helpers as mp
 
 __all__ = ['DFAlgo12Plan', 'DEFAULT_OPTIONS', 'build_plan', 'gamma_from_plan', 'J_from_plan',
@@ -749,25 +750,25 @@ def _build_moments(bin_off, bin_items, pair_I, pair_J, pair_nrows, mom_off, ngro
                             moments[o + lm] += cab * out[tid, r, lm]
 
 
-def _aux_moments(auxbasis, apacked, aux_coef, aux_off, aux_nbf, aux_l, sao, projectors):
-    """Exact moments of every auxiliary function about its own centre, ``(naux, (l_aux_max+1)^2)``."""
-    aux_coords, _, aux_lmn, aux_nprim, _, _, aux_expnts = apacked
-    lmax_aux = int(aux_l.max())
-    nlm = (lmax_aux + 1) ** 2
-    mono_off, mono_abc, mono_coef = _polynomials(lmax_aux)
-    mom = np.zeros((auxbasis.bfs_nao, nlm))
-    for K in range(aux_off.shape[0]):
-        c0 = int(aux_off[K])
-        nC = int(aux_nbf[K])
-        lC = int(aux_l[K])
+@njit(parallel=True, cache=True, error_model="numpy", nogil=True)
+def _aux_moments_kernel(aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l, mono_off, mono_abc,
+                        mono_coef, sao, projectors, mom):
+    """The shells of :func:`_aux_moments`, in parallel (the same arithmetic per shell)."""
+    nlm = mom.shape[1]
+    for K in prange(aux_off.shape[0]):
+        c0 = aux_off[K]
+        nC = aux_nbf[K]
+        lC = aux_l[K]
+        nmax = 2 * lC + 1
         blk = np.zeros((nC, nlm))
+        G = np.zeros(nmax + 1)
         for ic in range(nC):
-            a, b, c = (int(v) for v in aux_lmn[c0 + ic])
-            for kp in range(int(aux_nprim[c0])):
+            a = aux_lmn[c0 + ic, 0]
+            b = aux_lmn[c0 + ic, 1]
+            c = aux_lmn[c0 + ic, 2]
+            for kp in range(aux_nprim[c0]):
                 q = aux_expnts[c0 + ic, kp]
                 coef = aux_coef[c0 + ic, kp]
-                nmax = 2 * lC + 1
-                G = np.zeros(nmax + 1)
                 G[0] = np.sqrt(np.pi / q)
                 for n in range(2, nmax + 1, 2):
                     G[n] = (n - 1) * G[n - 2] / (2.0 * q)
@@ -777,9 +778,56 @@ def _aux_moments(auxbasis, apacked, aux_coef, aux_off, aux_nbf, aux_l, sao, proj
                         s += mono_coef[n] * G[a + mono_abc[n, 0]] * G[b + mono_abc[n, 1]] * G[c + mono_abc[n, 2]]
                     blk[ic, lm] += coef * s
         if sao and lC >= 2:
-            blk = projectors[lC, :nC, :nC] @ blk
-        mom[c0:c0 + nC] = blk
+            for ic in range(nC):
+                for lm in range(nlm):
+                    s = 0.0
+                    for jc in range(nC):
+                        s += projectors[lC, ic, jc] * blk[jc, lm]
+                    mom[c0 + ic, lm] = s
+        else:
+            for ic in range(nC):
+                for lm in range(nlm):
+                    mom[c0 + ic, lm] = blk[ic, lm]
+
+
+def _aux_moments(auxbasis, apacked, aux_coef, aux_off, aux_nbf, aux_l, sao, projectors):
+    """Exact moments of every auxiliary function about its own centre, ``(naux, (l_aux_max+1)^2)``."""
+    aux_coords, _, aux_lmn, aux_nprim, _, _, aux_expnts = apacked
+    lmax_aux = int(aux_l.max())
+    nlm = (lmax_aux + 1) ** 2
+    mono_off, mono_abc, mono_coef = _polynomials(lmax_aux)
+    mom = np.zeros((auxbasis.bfs_nao, nlm))
+    _aux_moments_kernel(np.ascontiguousarray(aux_lmn, dtype=np.int64), np.ascontiguousarray(aux_nprim, dtype=np.int64),
+                        aux_expnts, aux_coef, np.ascontiguousarray(aux_off, dtype=np.int64),
+                        np.ascontiguousarray(aux_nbf, dtype=np.int64), np.ascontiguousarray(aux_l, dtype=np.int64),
+                        np.ascontiguousarray(mono_off, dtype=np.int64), np.ascontiguousarray(mono_abc, dtype=np.int64),
+                        np.ascontiguousarray(mono_coef, dtype=np.float64), bool(sao),
+                        np.ascontiguousarray(projectors, dtype=np.float64), mom)
     return mom
+
+
+@njit(cache=True, error_model="numpy", nogil=True)
+def _aux_charges_kernel(aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l, qmin, Qmax):
+    for K in range(aux_off.shape[0]):
+        c0 = aux_off[K]
+        nC = aux_nbf[K]
+        lC = aux_l[K]
+        qm = np.inf
+        Qm = 0.0
+        for kp in range(aux_nprim[c0]):
+            q = aux_expnts[c0, kp]
+            cmax = 0.0
+            for ic in range(nC):
+                v = abs(aux_coef[c0 + ic, kp])
+                if v > cmax:
+                    cmax = v
+            Q = cmax * (np.pi / q) ** 1.5
+            if lC > 0:
+                Q *= (0.5 * lC / q) ** (0.5 * lC)
+            qm = min(qm, q)
+            Qm = max(Qm, Q)
+        qmin[K] = qm
+        Qmax[K] = Qm
 
 
 def _aux_charges(apacked, aux_coef, aux_off, aux_nbf, aux_l):
@@ -788,22 +836,9 @@ def _aux_charges(apacked, aux_coef, aux_off, aux_nbf, aux_l):
     nsh = aux_off.shape[0]
     qmin = np.zeros(nsh)
     Qmax = np.zeros(nsh)
-    for K in range(nsh):
-        c0 = int(aux_off[K])
-        nC = int(aux_nbf[K])
-        lC = int(aux_l[K])
-        qm = np.inf
-        Qm = 0.0
-        for kp in range(int(aux_nprim[c0])):
-            q = aux_expnts[c0, kp]
-            cmax = np.abs(aux_coef[c0:c0 + nC, kp]).max()
-            Q = cmax * (np.pi / q) ** 1.5
-            if lC > 0:
-                Q *= (0.5 * lC / q) ** (0.5 * lC)
-            qm = min(qm, q)
-            Qm = max(Qm, Q)
-        qmin[K] = qm
-        Qmax[K] = Qm
+    _aux_charges_kernel(np.ascontiguousarray(aux_nprim, dtype=np.int64), aux_expnts, aux_coef,
+                        np.ascontiguousarray(aux_off, dtype=np.int64), np.ascontiguousarray(aux_nbf, dtype=np.int64),
+                        np.ascontiguousarray(aux_l, dtype=np.int64), qmin, Qmax)
     return qmin, Qmax
 
 
@@ -894,11 +929,14 @@ def _build_translated_moments(bin_off, bin_items, entry_pair, entry_branch, entr
 # Near-field build (cached blocks)
 # ----------------------------------------------------------------------------
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
-def _build_cached(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_ncols, values,
+def _build_cached(items, counter, nthreads, pair_I, pair_J, pair_offset, pair_nrows, pair_ncols, values,
                   bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
                   aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
                   Q_pair, Q_aux, threshold, sao, projectors, pp_group, grp_branch, ff, dims):
-    nthreads = bin_off.shape[0] - 1
+    """The near-field blocks of the shell pairs ``items``. The blocks are independent, so the threads
+    take them one at a time from the shared ``counter`` (in the order of ``items``, the most expensive
+    first); the values do not depend on which thread computes a block."""
+    nitems = items.shape[0]
     maxA, maxC, lmaxA, lmaxC, maxpp = dims[0], dims[1], dims[2], dims[3], dims[4]
     roots = np.zeros((nthreads, MAX_RYS_ROOTS))
     weights = np.zeros((nthreads, MAX_RYS_ROOTS))
@@ -915,8 +953,11 @@ def _build_cached(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, p
     ppi = np.zeros((nthreads, 3, maxpp), dtype=np.int64)
     comp = np.zeros((nthreads, 9, max(maxA, maxC)), dtype=np.int64)
     for tid in prange(nthreads):
-      for idx in range(bin_off[tid], bin_off[tid + 1]):
-        p = bin_items[idx]
+      while True:
+        w = fetch_increment(counter)
+        if w >= nitems:
+            break
+        p = items[w]
         I = pair_I[p]
         J = pair_J[p]
         nr = pair_nrows[p]
@@ -946,16 +987,18 @@ def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pai
                 Q_pair, Q_aux, threshold, sao, projectors, pp_group, grp_branch, ff, dims, max_nrows,
                 ngroups, col_off, cols, entry_off, entry_branch, entry_moff, Mtil, n_branches, n_big,
                 max_nrows_all, store_translated, mom_off, moments, grp_center, branch_center, lmax,
-                pair_off_tab, ent_LM, ent_coef, lpair_max, ff_mode):
+                pair_off_tab, ent_LM, ent_coef, lpair_max, ff_mode, ent_acc, branch_ent_ptr, branch_ent):
     """
     Near field: ``gamma_P += sum_{i>=j} w_ij D_ij (ij|P)`` over the stored/recomputed
-    blocks.  Far field: the density-weighted branch-centred row moments accumulate into
-    ``branch_mom[b, LM]``.  Returns ``(gamma_nf, branch_mom)``.
+    blocks.  Far field: the density-weighted branch-centred row moments of every (pair, branch)
+    entry go to ``ent_acc[e, LM]`` and are summed per branch (in the order of the entries,
+    ``branch_ent_ptr/branch_ent``) into ``branch_mom[b, LM]``; with ``low_memory`` (no stored
+    branch-centred moments) they accumulate per thread instead.  Returns ``(gamma_nf, branch_mom)``.
     """
     nthreads = bin_off.shape[0] - 1
     maxA, maxC, lmaxA, lmaxC, maxpp = dims[0], dims[1], dims[2], dims[3], dims[4]
-    partial = np.zeros((nthreads, naux))
-    partial_mom = np.zeros((nthreads, n_branches, n_big))
+    partial = np.empty((nthreads, naux))
+    partial_mom = np.zeros((nthreads, 1 if store_translated else n_branches, n_big))
     local = np.zeros((nthreads, naux))
     rowcoef = np.zeros((nthreads, max_nrows_all))
     # only used when the branch-centred moments are not stored (low_memory)
@@ -979,6 +1022,9 @@ def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pai
     comp = np.zeros((nthreads, 9, max(maxA, maxC)), dtype=np.int64)
     rowbuf = np.zeros((nthreads, max_nrows, naux))
     for tid in prange(nthreads):
+      part = partial[tid]
+      for k in range(naux):
+          part[k] = 0.0
       for idx in range(bin_off[tid], bin_off[tid + 1]):
         p = bin_items[idx]
         I = pair_I[p]
@@ -1037,14 +1083,15 @@ def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pai
         # staging keeps the inner loop a contiguous axpy, which vectorizes; accumulating straight
         # into the scattered gamma vector measured ~25% slower
         if not first:
-            part = partial[tid]
             for c in range(ncol):
                 part[cols[oc + c]] += loc[c]
         # far field: accumulate the density-weighted branch-centred row moments
         if ff_mode != 1:
             if store_translated:
                 for e in range(entry_off[p], entry_off[p + 1]):
-                    acc = partial_mom[tid, entry_branch[e]]
+                    acc = ent_acc[e]
+                    for LM in range(n_big):
+                        acc[LM] = 0.0
                     o = entry_moff[e]
                     for r in range(nr):
                         c = rc[r]
@@ -1078,15 +1125,29 @@ def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pai
                                          grp_center[p, g, 2] - branch_center[b, 2], lmax, Rd[tid])
                     mp.translate_moments(ag[g], lp, Rd[tid], lmax, n_big, pair_off_tab, ent_LM, ent_coef,
                                          partial_mom[tid, b])
-    gamma = np.zeros(naux)
-    for t in range(nthreads):
-        for k in range(naux):
-            gamma[k] += partial[t, k]
+    # the thread partials summed in thread order (in parallel over the auxiliary functions)
+    gamma = np.empty(naux)
+    nblk = (naux + 255) // 256
+    for x in prange(nblk):
+        for k in range(x * 256, min(naux, (x + 1) * 256)):
+            s = 0.0
+            for t in range(nthreads):
+                s += partial[t, k]
+            gamma[k] = s
     branch_mom = np.zeros((n_branches, n_big))
-    for t in range(nthreads):
-        for b in range(n_branches):
-            for k in range(n_big):
-                branch_mom[b, k] += partial_mom[t, b, k]
+    if ff_mode != 1:
+        if store_translated:
+            for b in prange(n_branches):
+                acc = branch_mom[b]
+                for q in range(branch_ent_ptr[b], branch_ent_ptr[b + 1]):
+                    src_ = ent_acc[branch_ent[q]]
+                    for k in range(n_big):
+                        acc[k] += src_[k]
+        else:
+            for b in prange(n_branches):
+                for t in range(nthreads):
+                    for k in range(n_big):
+                        branch_mom[b, k] += partial_mom[t, b, k]
     return gamma, branch_mom
 
 
@@ -1098,12 +1159,13 @@ def _J_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_nc
             Q_pair, Q_aux, threshold, sao, projectors, pp_group, grp_branch, ff, dims, max_nrows,
             ngroups, col_off, cols, entry_off, entry_branch, entry_moff, Mtil, branch_local, n_branches, n_big,
             max_nrows_all, store_translated, mom_off, moments, grp_center, branch_center, lmax,
-            pair_off_tab, ent_LM, ent_coef, lpair_max, ff_mode):
-    """``J_ij = sum_P (ij|P) c_P`` (near field from the blocks, far field from the branch local expansions)."""
+            pair_off_tab, ent_LM, ent_coef, lpair_max, ff_mode, J):
+    """``J_ij = sum_P (ij|P) c_P`` (near field from the blocks, far field from the branch local
+    expansions), written to the elements of ``J (nao, nao)`` that belong to the pairs of the plan
+    (the others are not touched)."""
     nthreads = bin_off.shape[0] - 1
     maxA, maxC, lmaxA, lmaxC, maxpp = dims[0], dims[1], dims[2], dims[3], dims[4]
     naux = coeff.shape[0]
-    J = np.zeros((nao, nao))
     cloc = np.zeros((nthreads, naux))
     rowval = np.zeros((nthreads, max_nrows_all))
     # only used when the branch-centred moments are not stored (low_memory)
@@ -1215,6 +1277,50 @@ def _J_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_nc
 # ----------------------------------------------------------------------------
 # Branch <-> atom coupling
 # ----------------------------------------------------------------------------
+@njit(cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
+def _branch_coupling_table(b, branch_mom, n_small, n_irr, n_big, pair_off_tab, ent_LM, ent_coef, sign_big, Y):
+    """``Y[lm, LM] = sum_jk (-1)^j A^{LM}_{lm,jk} M_b[jk]`` for branch ``b``; False when the branch
+    has no moments."""
+    empty = True
+    for lm in range(n_small):
+        for LM in range(n_irr):
+            Y[lm, LM] = 0.0
+        for jk in range(n_big):
+            v = sign_big[jk] * branch_mom[b, jk]
+            if v == 0.0:
+                continue
+            empty = False
+            pidx = lm * n_big + jk
+            for e in range(pair_off_tab[pidx], pair_off_tab[pidx + 1]):
+                Y[lm, ent_LM[e]] += ent_coef[e] * v
+    return not empty
+
+
+@njit(cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
+def _branch_to_atoms_add(b, Y, branch_center, atom_coords, atom_shell_off, atom_shells, atom_lmax, aux_l, ff, any_ff,
+                         lmax, IR, V, L_t):
+    """Add the local expansions at the far-field atoms of branch ``b`` (from its table ``Y``) to ``L_t``."""
+    for A in range(atom_coords.shape[0]):
+        if not any_ff[b, A]:
+            continue
+        lA = atom_lmax[A]
+        mp.irregular_harmonics(branch_center[b, 0] - atom_coords[A, 0], branch_center[b, 1] - atom_coords[A, 1],
+                               branch_center[b, 2] - atom_coords[A, 2], lmax + lA, IR)
+        nsA = (lA + 1) * (lA + 1)
+        nirrA = (lmax + lA + 1) * (lmax + lA + 1)
+        for lm in range(nsA):
+            s = 0.0
+            for LM in range(nirrA):
+                s += IR[LM] * Y[lm, LM]
+            V[lm] = s
+        for s_ in range(atom_shell_off[A], atom_shell_off[A + 1]):
+            K = atom_shells[s_]
+            if ff[b, K]:
+                nK = (aux_l[K] + 1) * (aux_l[K] + 1)
+                for lm in range(nK):
+                    L_t[K, lm] += V[lm]
+
+
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
 def _branches_to_atoms(branch_mom, branch_center, atom_coords, atom_shell_off, atom_shells, atom_lmax,
                        aux_l, ff, any_ff, lmax, n_big, l_aux_max, pair_off_tab, ent_LM, ent_coef, sign_big, nthreads):
@@ -1229,7 +1335,7 @@ def _branches_to_atoms(branch_mom, branch_center, atom_coords, atom_shell_off, a
     cache while the atoms are visited, and every thread accumulates into its own copy of the
     result.  The other loop order needs ``Y`` of all branches at once (55 MB for 100 water
     molecules) and reads all of it for every atom, which is limited by the memory bandwidth.
-    Returns ``(nsh_aux, (l_aux_max+1)^2)``.
+    Returns ``(nsh_aux, (l_aux_max+1)^2)``. (The SCF passes use :func:`_branches_to_atoms_binned`.)
     """
     natoms = atom_coords.shape[0]
     n_branches = branch_mom.shape[0]
@@ -1243,45 +1349,90 @@ def _branches_to_atoms(branch_mom, branch_center, atom_coords, atom_shell_off, a
         V = np.zeros(n_small)
         L_t = L_thr[tid]
         for b in range(tid, n_branches, nthreads):
-            empty = True
-            for lm in range(n_small):
-                for LM in range(n_irr):
-                    Y[lm, LM] = 0.0
-                for jk in range(n_big):
-                    v = sign_big[jk] * branch_mom[b, jk]
-                    if v == 0.0:
-                        continue
-                    empty = False
-                    pidx = lm * n_big + jk
-                    for e in range(pair_off_tab[pidx], pair_off_tab[pidx + 1]):
-                        Y[lm, ent_LM[e]] += ent_coef[e] * v
-            if empty:
-                continue
-            for A in range(natoms):
-                if not any_ff[b, A]:
-                    continue
-                lA = atom_lmax[A]
-                mp.irregular_harmonics(branch_center[b, 0] - atom_coords[A, 0], branch_center[b, 1] - atom_coords[A, 1],
-                                       branch_center[b, 2] - atom_coords[A, 2], lmax + lA, IR)
-                nsA = (lA + 1) * (lA + 1)
-                nirrA = (lmax + lA + 1) * (lmax + lA + 1)
-                for lm in range(nsA):
-                    s = 0.0
-                    for LM in range(nirrA):
-                        s += IR[LM] * Y[lm, LM]
-                    V[lm] = s
-                for s_ in range(atom_shell_off[A], atom_shell_off[A + 1]):
-                    K = atom_shells[s_]
-                    if ff[b, K]:
-                        nK = (aux_l[K] + 1) * (aux_l[K] + 1)
-                        for lm in range(nK):
-                            L_t[K, lm] += V[lm]
+            if _branch_coupling_table(b, branch_mom, n_small, n_irr, n_big, pair_off_tab, ent_LM, ent_coef, sign_big, Y):
+                _branch_to_atoms_add(b, Y, branch_center, atom_coords, atom_shell_off, atom_shells, atom_lmax, aux_l,
+                                     ff, any_ff, lmax, IR, V, L_t)
     L_K = np.zeros((nsh_aux, n_small))
     for t in range(nthreads):
         for K in range(nsh_aux):
             for lm in range(n_small):
                 L_K[K, lm] += L_thr[t, K, lm]
     return L_K
+
+
+@njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
+def _branches_to_atoms_binned(bin_off, bin_items, branch_mom, branch_center, atom_coords, atom_shell_off, atom_shells,
+                              atom_lmax, aux_l, ff, any_ff, lmax, n_big, l_aux_max, pair_off_tab, ent_LM, ent_coef,
+                              sign_big, L_thr):
+    """:func:`_branches_to_atoms` with the branches assigned to the threads by ``bin_off/bin_items``
+    (balanced by cost) and the per-thread copies ``L_thr (nthreads, nsh_aux, n_small)`` supplied by
+    the caller; the copies are cleared and summed (in thread order) in parallel."""
+    nthreads = bin_off.shape[0] - 1
+    nsh_aux = aux_l.shape[0]
+    n_small = (l_aux_max + 1) * (l_aux_max + 1)
+    n_irr = (lmax + l_aux_max + 1) * (lmax + l_aux_max + 1)
+    for tid in prange(nthreads):
+        Y = np.zeros((n_small, n_irr))
+        IR = np.zeros(n_irr)
+        V = np.zeros(n_small)
+        L_t = L_thr[tid]
+        for K in range(nsh_aux):
+            for lm in range(n_small):
+                L_t[K, lm] = 0.0
+        for idx in range(bin_off[tid], bin_off[tid + 1]):
+            b = bin_items[idx]
+            if _branch_coupling_table(b, branch_mom, n_small, n_irr, n_big, pair_off_tab, ent_LM, ent_coef, sign_big, Y):
+                _branch_to_atoms_add(b, Y, branch_center, atom_coords, atom_shell_off, atom_shells, atom_lmax, aux_l,
+                                     ff, any_ff, lmax, IR, V, L_t)
+    L_K = np.empty((nsh_aux, n_small))
+    for K in prange(nsh_aux):
+        for lm in range(n_small):
+            s = 0.0
+            for t in range(nthreads):
+                s += L_thr[t, K, lm]
+            L_K[K, lm] = s
+    return L_K
+
+
+@njit(cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
+def _atoms_to_branch(b, shell_mom, branch_center, atom_coords, atom_shell_off, atom_shells, atom_lmax, aux_l, ff,
+                     any_ff, lmax, n_big, n_small, pair_off_tab, ent_LM, ent_coef, sign_big, IR, W, S, out):
+    """Local expansion ``out[jk]`` (``j <= lmax``) at the centre of branch ``b`` of the far-field fitted density."""
+    n_irr = W.shape[1]
+    for lm in range(n_small):
+        for LM in range(n_irr):
+            W[lm, LM] = 0.0
+    for A in range(atom_coords.shape[0]):
+        if not any_ff[b, A]:
+            continue
+        lA = atom_lmax[A]
+        nsA = (lA + 1) * (lA + 1)
+        nirrA = (lmax + lA + 1) * (lmax + lA + 1)
+        for lm in range(nsA):
+            S[lm] = 0.0
+        for s_ in range(atom_shell_off[A], atom_shell_off[A + 1]):
+            K = atom_shells[s_]
+            if ff[b, K]:
+                nK = (aux_l[K] + 1) * (aux_l[K] + 1)
+                for lm in range(nK):
+                    S[lm] += shell_mom[K, lm]
+        mp.irregular_harmonics(branch_center[b, 0] - atom_coords[A, 0], branch_center[b, 1] - atom_coords[A, 1],
+                               branch_center[b, 2] - atom_coords[A, 2], lmax + lA, IR)
+        for lm in range(nsA):
+            s = S[lm]
+            if s == 0.0:
+                continue
+            for LM in range(nirrA):
+                W[lm, LM] += s * IR[LM]
+    for jk in range(n_big):
+        out[jk] = 0.0
+    for lm in range(n_small):
+        for jk in range(n_big):
+            pidx = lm * n_big + jk
+            acc = 0.0
+            for e in range(pair_off_tab[pidx], pair_off_tab[pidx + 1]):
+                acc += ent_coef[e] * W[lm, ent_LM[e]]
+            out[jk] += sign_big[jk] * acc
 
 
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
@@ -1293,8 +1444,8 @@ def _atoms_to_branches(shell_mom, branch_center, atom_coords, atom_shell_off, at
     every branch centre: ``W[lm, LM] = sum_A S_A[lm] I_LM(B - A)`` over the far-field atoms
     (``S_A`` = moments of the far-field shells of ``A``), then
     ``L_b[jk] = (-1)^j sum_lm sum_M A^{l+j,M}_{lm,jk} W[lm, (l+j)M]``.
+    (The SCF passes use :func:`_atoms_to_branches_binned`.)
     """
-    natoms = atom_coords.shape[0]
     n_branches = branch_center.shape[0]
     n_small = (l_aux_max + 1) * (l_aux_max + 1)
     n_irr = (lmax + l_aux_max + 1) * (lmax + l_aux_max + 1)
@@ -1303,44 +1454,42 @@ def _atoms_to_branches(shell_mom, branch_center, atom_coords, atom_shell_off, at
         IR = np.zeros(n_irr)
         W = np.zeros((n_small, n_irr))
         S = np.zeros(n_small)
-        for A in range(natoms):
-            if not any_ff[b, A]:
-                continue
-            lA = atom_lmax[A]
-            nsA = (lA + 1) * (lA + 1)
-            nirrA = (lmax + lA + 1) * (lmax + lA + 1)
-            for lm in range(nsA):
-                S[lm] = 0.0
-            for s_ in range(atom_shell_off[A], atom_shell_off[A + 1]):
-                K = atom_shells[s_]
-                if ff[b, K]:
-                    nK = (aux_l[K] + 1) * (aux_l[K] + 1)
-                    for lm in range(nK):
-                        S[lm] += shell_mom[K, lm]
-            mp.irregular_harmonics(branch_center[b, 0] - atom_coords[A, 0], branch_center[b, 1] - atom_coords[A, 1],
-                                   branch_center[b, 2] - atom_coords[A, 2], lmax + lA, IR)
-            for lm in range(nsA):
-                s = S[lm]
-                if s == 0.0:
-                    continue
-                for LM in range(nirrA):
-                    W[lm, LM] += s * IR[LM]
-        for lm in range(n_small):
-            for jk in range(n_big):
-                pidx = lm * n_big + jk
-                acc = 0.0
-                for e in range(pair_off_tab[pidx], pair_off_tab[pidx + 1]):
-                    acc += ent_coef[e] * W[lm, ent_LM[e]]
-                branch_local[b, jk] += sign_big[jk] * acc
+        _atoms_to_branch(b, shell_mom, branch_center, atom_coords, atom_shell_off, atom_shells, atom_lmax, aux_l, ff,
+                         any_ff, lmax, n_big, n_small, pair_off_tab, ent_LM, ent_coef, sign_big, IR, W, S,
+                         branch_local[b])
     return branch_local
 
 
-@njit(cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
+@njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
+def _atoms_to_branches_binned(bin_off, bin_items, shell_mom, branch_center, atom_coords, atom_shell_off, atom_shells,
+                              atom_lmax, aux_l, ff, any_ff, lmax, n_big, l_aux_max, pair_off_tab, ent_LM, ent_coef,
+                              sign_big):
+    """:func:`_atoms_to_branches` with the branches assigned to the threads by ``bin_off/bin_items``
+    (balanced by cost); every branch is computed by one thread, so the result does not depend on
+    the assignment."""
+    nthreads = bin_off.shape[0] - 1
+    n_branches = branch_center.shape[0]
+    n_small = (l_aux_max + 1) * (l_aux_max + 1)
+    n_irr = (lmax + l_aux_max + 1) * (lmax + l_aux_max + 1)
+    branch_local = np.zeros((n_branches, n_big))
+    for tid in prange(nthreads):
+        IR = np.zeros(n_irr)
+        W = np.zeros((n_small, n_irr))
+        S = np.zeros(n_small)
+        for idx in range(bin_off[tid], bin_off[tid + 1]):
+            b = bin_items[idx]
+            _atoms_to_branch(b, shell_mom, branch_center, atom_coords, atom_shell_off, atom_shells, atom_lmax, aux_l,
+                             ff, any_ff, lmax, n_big, n_small, pair_off_tab, ent_LM, ent_coef, sign_big, IR, W, S,
+                             branch_local[b])
+    return branch_local
+
+
+@njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
 def _shell_moments(coeff, aux_mom, aux_off, aux_nbf, aux_l, n_small):
     """``shell_mom[K, lm] = sum_{P in K} c_P M^P_lm``."""
     nsh = aux_off.shape[0]
     out = np.zeros((nsh, n_small))
-    for K in range(nsh):
+    for K in prange(nsh):
         k0 = aux_off[K]
         nK = (aux_l[K] + 1) * (aux_l[K] + 1)
         for c in range(aux_nbf[K]):
@@ -1350,11 +1499,11 @@ def _shell_moments(coeff, aux_mom, aux_off, aux_nbf, aux_l, n_small):
     return out
 
 
-@njit(cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
+@njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
 def _gamma_far_field(L_K, aux_mom, aux_off, aux_nbf, aux_l, naux):
     """``gamma_P (far field) = sum_lm M^P_lm L_K[lm]``."""
     out = np.zeros(naux)
-    for K in range(aux_off.shape[0]):
+    for K in prange(aux_off.shape[0]):
         k0 = aux_off[K]
         nK = (aux_l[K] + 1) * (aux_l[K] + 1)
         for c in range(aux_nbf[K]):
@@ -1363,6 +1512,83 @@ def _gamma_far_field(L_K, aux_mom, aux_off, aux_nbf, aux_l, naux):
                 s += aux_mom[k0 + c, lm] * L_K[K, lm]
             out[k0 + c] = s
     return out
+
+
+# ----------------------------------------------------------------------------
+# Plan construction: branch geometry and far-field classification
+# ----------------------------------------------------------------------------
+@njit(parallel=True, cache=True, error_model="numpy", nogil=True)
+def _branch_geometry(order, bounds, gcen, gpm, gqm, branch_center, branch_radius, branch_pmin, branch_qmax):
+    """Centre (middle of the bounding box), radius, smallest exponent and largest charge of every
+    branch from its groups ``order[bounds[b]:bounds[b+1]]`` (the arithmetic of the array version)."""
+    for b in prange(branch_center.shape[0]):
+        m0 = bounds[b]
+        m1 = bounds[b + 1]
+        lo0 = np.inf
+        lo1 = np.inf
+        lo2 = np.inf
+        hi0 = -np.inf
+        hi1 = -np.inf
+        hi2 = -np.inf
+        pm = np.inf
+        qm = -np.inf
+        for q in range(m0, m1):
+            g = order[q]
+            lo0 = min(lo0, gcen[g, 0])
+            lo1 = min(lo1, gcen[g, 1])
+            lo2 = min(lo2, gcen[g, 2])
+            hi0 = max(hi0, gcen[g, 0])
+            hi1 = max(hi1, gcen[g, 1])
+            hi2 = max(hi2, gcen[g, 2])
+            pm = min(pm, gpm[g])
+            qm = max(qm, gqm[g])
+        c0 = 0.5 * (lo0 + hi0)
+        c1 = 0.5 * (lo1 + hi1)
+        c2 = 0.5 * (lo2 + hi2)
+        r = -np.inf
+        for q in range(m0, m1):
+            g = order[q]
+            d0 = gcen[g, 0] - c0
+            d1 = gcen[g, 1] - c1
+            d2 = gcen[g, 2] - c2
+            r = max(r, np.sqrt(d0 * d0 + d1 * d1 + d2 * d2))
+        branch_center[b, 0] = c0
+        branch_center[b, 1] = c1
+        branch_center[b, 2] = c2
+        branch_radius[b] = r
+        branch_pmin[b] = pm
+        branch_qmax[b] = qm
+
+
+@njit(parallel=True, cache=True, error_model="numpy", nogil=True)
+def _classify_far_field(branch_center, branch_radius, atom_coords, aux_atom, t_u, inv_Q, width_u, inv_q, separation,
+                        atom_shell_off, atom_shells, R_overlap, ff, any_ff):
+    """Branch x auxiliary shell: overlap radius ``R_overlap = r_b + t w`` and the far-field test
+    ``R >= R_overlap and R >= separation r_b`` (``R`` the distance between the branch centre and the
+    shell's atom; ``t``/``w`` tabulated per distinct shell charge and exponent), and per atom
+    whether any of its shells is in the far field."""
+    natoms = atom_coords.shape[0]
+    for b in prange(branch_center.shape[0]):
+        dist = np.empty(natoms)
+        for A in range(natoms):
+            d0 = branch_center[b, 0] - atom_coords[A, 0]
+            d1 = branch_center[b, 1] - atom_coords[A, 1]
+            d2 = branch_center[b, 2] - atom_coords[A, 2]
+            dist[A] = np.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+        rb = branch_radius[b]
+        sep = separation * rb
+        for K in range(aux_atom.shape[0]):
+            ro = rb + t_u[b, inv_Q[K]] * width_u[b, inv_q[K]]
+            R_overlap[b, K] = ro
+            R = dist[aux_atom[K]]
+            ff[b, K] = (R >= ro) and (R >= sep)
+        for A in range(natoms):
+            v = False
+            for s_ in range(atom_shell_off[A], atom_shell_off[A + 1]):
+                if ff[b, atom_shells[s_]]:
+                    v = True
+                    break
+            any_ff[b, A] = v
 
 
 # ----------------------------------------------------------------------------
@@ -1383,10 +1609,10 @@ def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshol
     t0 = timer()
     plan.values = np.zeros(plan.n_elements_cached, dtype=np.float64)
     if plan.work_build.size:
-        bin_off, bin_items = _lpt_bins(plan.work_build, plan.build_cost, plan.nthreads)
-        _build_cached(bin_off, bin_items, plan.pair_I, plan.pair_J, plan.pair_offset,
-                      plan.pair_nrows, plan.pair_ncols, plan.values, *_kernel_args(plan), plan.pp_group,
-                      plan.grp_branch_eff, plan.ff_eff, plan.dims)
+        items = np.ascontiguousarray(plan.work_build[np.argsort(-plan.build_cost, kind='stable')], dtype=np.int64)
+        _build_cached(items, np.zeros(1, dtype=np.int64), int(plan.nthreads), plan.pair_I, plan.pair_J,
+                      plan.pair_offset, plan.pair_nrows, plan.pair_ncols, plan.values, *_kernel_args(plan),
+                      plan.pp_group, plan.grp_branch_eff, plan.ff_eff, plan.dims)
     plan.timings['near_field'] = timer() - t0
     plan.timings['total'] = plan.timings.get('metadata_total', 0.0) + plan.timings['near_field']
     return plan
@@ -1541,19 +1767,12 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     branch_pmin = np.full(n_branches, np.inf)
     branch_qmax = np.zeros(n_branches)
     if n_groups:
-        order = np.argsort(g_branch, kind='stable')
-        bounds = np.searchsorted(g_branch[order], np.arange(n_branches + 1))
-        gpm = grp_pmin[gp, gg]
-        gqm = grp_qmax[gp, gg]
-        for b in range(n_branches):
-            members = order[bounds[b]:bounds[b + 1]]
-            pts = gcen[members]
-            lo = pts.min(axis=0)
-            hi = pts.max(axis=0)
-            branch_center[b] = 0.5 * (lo + hi)
-            branch_radius[b] = np.sqrt(((pts - branch_center[b]) ** 2).sum(axis=1)).max()
-            branch_pmin[b] = gpm[members].min()
-            branch_qmax[b] = gqm[members].max()
+        order = np.ascontiguousarray(np.argsort(g_branch, kind='stable'), dtype=np.int64)
+        bounds = np.ascontiguousarray(np.searchsorted(g_branch[order], np.arange(n_branches + 1)), dtype=np.int64)
+        gpm = np.ascontiguousarray(grp_pmin[gp, gg], dtype=np.float64)
+        gqm = np.ascontiguousarray(grp_qmax[gp, gg], dtype=np.float64)
+        _branch_geometry(order, bounds, np.ascontiguousarray(gcen, dtype=np.float64), gpm, gqm, branch_center,
+                         branch_radius, branch_pmin, branch_qmax)
     grp_branch = np.zeros((npairs, maxpp), dtype=np.int64)
     grp_branch[gp, gg] = g_branch
     plan.n_boxes = int(np.unique(box_lin).shape[0])
@@ -1594,19 +1813,24 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
                                 sao, plan.projectors)
 
     # --- far-field classification: branch x auxiliary shell ----------------------------
-    dist = np.linalg.norm(branch_center[:, None, :] - atom_coords[None, :, :], axis=2)   # (nb, natoms)
-    R = dist[:, aux_atom]                                                                 # (nb, nsh_aux)
+    # the overlap extent depends on the shell only through its largest charge and smallest exponent,
+    # which take few distinct values: tabulate per branch and distinct value
+    uQ, inv_Q = np.unique(aux_Qmax, return_inverse=True)
+    uq, inv_q = np.unique(aux_qmin, return_inverse=True)
     with np.errstate(divide='ignore', invalid='ignore'):
-        x = plan.precision / np.maximum(branch_qmax[:, None] * aux_Qmax[None, :], 1e-300)
-        t = np.where(x < 1.0, erfcinv(np.clip(x, 1e-300, 1.0)), 0.0)
-        t = np.minimum(t, tcap)
-        width = np.sqrt(1.0 / branch_pmin[:, None] + 1.0 / aux_qmin[None, :])
-    plan.R_overlap = branch_radius[:, None] + t * width
-    ff = (R >= plan.R_overlap) & (R >= plan.separation * branch_radius[:, None])
-    plan.ff = np.ascontiguousarray(ff)
-    plan.any_ff = np.ascontiguousarray(np.zeros((n_branches, natoms), dtype=np.bool_))
-    for A in range(natoms):
-        plan.any_ff[:, A] = ff[:, atom_shells[atom_shell_off[A]:atom_shell_off[A + 1]]].any(axis=1)
+        x = plan.precision / np.maximum(branch_qmax[:, None] * uQ[None, :], 1e-300)
+        t_u = np.where(x < 1.0, erfcinv(np.clip(x, 1e-300, 1.0)), 0.0)
+        t_u = np.ascontiguousarray(np.minimum(t_u, tcap))
+        width_u = np.ascontiguousarray(np.sqrt(1.0 / branch_pmin[:, None] + 1.0 / uq[None, :]))
+    nsh_aux = aux_atom.shape[0]
+    plan.R_overlap = np.empty((n_branches, nsh_aux))
+    plan.ff = np.empty((n_branches, nsh_aux), dtype=np.bool_)
+    plan.any_ff = np.empty((n_branches, natoms), dtype=np.bool_)
+    _classify_far_field(branch_center, branch_radius, np.ascontiguousarray(atom_coords, dtype=np.float64),
+                        np.ascontiguousarray(aux_atom, dtype=np.int64), t_u,
+                        np.ascontiguousarray(inv_Q.reshape(-1), dtype=np.int64), width_u,
+                        np.ascontiguousarray(inv_q.reshape(-1), dtype=np.int64), float(plan.separation),
+                        atom_shell_off, atom_shells, plan.R_overlap, plan.ff, plan.any_ff)
     timings['classification'] = timer() - t0
 
     # --- profitability: which groups actually use the multipole path -------------------
@@ -1755,11 +1979,35 @@ def _kernel_args(plan):
             plan.Q_pair, plan.Q_aux, plan.threshold, plan.sao, plan.projectors)
 
 
+def _far_field_work(plan):
+    """What the far-field coupling of the SCF passes needs besides the plan, built once per plan
+    (and per thread count): the branches assigned to the threads (balanced by the number of
+    far-field atoms of a branch), the entries of every branch, and the accumulators."""
+    nthreads = int(numba.get_num_threads())
+    work = plan.__dict__.setdefault('_ff_work', {})
+    if 'entries' not in work:
+        nb = int(plan.n_branches)
+        eb = np.asarray(plan.entry_branch, dtype=np.int64)
+        ptr = np.zeros(nb + 1, dtype=np.int64)
+        if nb:
+            ptr[1:] = np.cumsum(np.bincount(eb, minlength=nb))
+        order = np.ascontiguousarray(np.argsort(eb, kind='stable'), dtype=np.int64)
+        nent = 1 if plan.low_memory else max(1, int(plan.n_entries))
+        work['entries'] = (ptr, order, np.empty((nent, plan.n_big)))
+        work['cost'] = 4.0 + np.asarray(plan.any_ff, dtype=np.float64).sum(axis=1)
+    if nthreads not in work:
+        bins = _lpt_bins(np.arange(plan.n_branches, dtype=np.int64), work['cost'], nthreads)
+        n_small = (plan.l_aux_max + 1) ** 2
+        work[nthreads] = (bins, np.empty((nthreads, plan.aux_l.shape[0], n_small)))
+    return work['entries'], work[nthreads]
+
+
 def gamma_from_plan(plan, dmat, timings=None, ff_mode=0):
     """``gamma_P = sum_ij D_ij (ij|P)`` (near field from the blocks, far field through the multipole expansions)."""
     dmat = np.ascontiguousarray(dmat, dtype=np.float64)
     bin_off, bin_items = _iteration_bins(plan)
     pair_off_tab, ent_LM, ent_coef = plan.table
+    (ent_ptr, ent_order, ent_acc), ((ff_off, ff_items), L_thr) = _far_field_work(plan)
     t0 = timer()
     gamma, branch_mom = _gamma_pass(
         bin_off, bin_items, plan.pair_I, plan.pair_J, plan.pair_offset, plan.pair_nrows, plan.pair_ncols,
@@ -1767,11 +2015,13 @@ def gamma_from_plan(plan, dmat, timings=None, ff_mode=0):
         *_kernel_args(plan), plan.pp_group, plan.grp_branch_eff, plan.ff_eff, plan.dims, plan.max_nrows,
         plan.ngroups, plan.col_off, plan.cols, plan.entry_off, plan.entry_branch, plan.entry_moff, plan.Mtil,
         plan.n_branches, plan.n_big, plan.max_nrows_all, not plan.low_memory, plan.mom_off, plan.moments,
-        plan.grp_center, plan.branch_center, plan.lmax, pair_off_tab, ent_LM, ent_coef, plan.lpair_max, ff_mode)
+        plan.grp_center, plan.branch_center, plan.lmax, pair_off_tab, ent_LM, ent_coef, plan.lpair_max, ff_mode,
+        ent_acc, ent_ptr, ent_order)
     t1 = timer()
-    L_K = _branches_to_atoms(branch_mom, plan.branch_center, plan.atom_coords, plan.atom_shell_off, plan.atom_shells,
-                             plan.atom_lmax, plan.aux_l, plan.ff, plan.any_ff, plan.lmax, plan.n_big, plan.l_aux_max,
-                             pair_off_tab, ent_LM, ent_coef, plan.sign_big, int(numba.get_num_threads()))
+    L_K = _branches_to_atoms_binned(ff_off, ff_items, branch_mom, plan.branch_center, plan.atom_coords,
+                                    plan.atom_shell_off, plan.atom_shells, plan.atom_lmax, plan.aux_l, plan.ff,
+                                    plan.any_ff, plan.lmax, plan.n_big, plan.l_aux_max, pair_off_tab, ent_LM, ent_coef,
+                                    plan.sign_big, L_thr)
     gamma += _gamma_far_field(L_K, plan.aux_mom, plan.aux_off, plan.aux_nbf, plan.aux_l, plan.naux)
     if timings is not None:
         timings['gamma_pairs'] = timings.get('gamma_pairs', 0.0) + (t1 - t0)
@@ -1779,27 +2029,38 @@ def gamma_from_plan(plan, dmat, timings=None, ff_mode=0):
     return gamma
 
 
-def J_from_plan(plan, coeff, timings=None, ff_mode=0):
-    """Full symmetric Coulomb matrix ``J_ij = sum_P (ij|P) c_P`` (near field + far field)."""
+def J_from_plan(plan, coeff, timings=None, ff_mode=0, out=None):
+    """Full symmetric Coulomb matrix ``J_ij = sum_P (ij|P) c_P`` (near field + far field).
+
+    ``out``: an ``(nao, nao)`` array to write into instead of a new zero matrix. Only the elements
+    of the pairs of the plan are written, so an array that was filled by an earlier call with the
+    same plan (or that is zero) gives the same result as a new zero matrix."""
     coeff = np.ascontiguousarray(coeff, dtype=np.float64)
     bin_off, bin_items = _iteration_bins(plan)
     pair_off_tab, ent_LM, ent_coef = plan.table
+    _, ((ff_off, ff_items), _) = _far_field_work(plan)
     n_small = (plan.l_aux_max + 1) ** 2
+    if out is None:
+        J = np.zeros((plan.nao, plan.nao))
+    else:
+        J = out
+        if J.shape != (plan.nao, plan.nao) or J.dtype != np.float64 or not J.flags.c_contiguous:
+            raise ValueError('out must be a C-contiguous float64 array of shape (nao, nao).')
     t0 = timer()
     shell_mom = _shell_moments(coeff, plan.aux_mom, plan.aux_off, plan.aux_nbf, plan.aux_l, n_small)
-    branch_local = _atoms_to_branches(shell_mom, plan.branch_center, plan.atom_coords, plan.atom_shell_off,
-                                      plan.atom_shells, plan.atom_lmax, plan.aux_l, plan.ff, plan.any_ff,
-                                      plan.lmax, plan.n_big, plan.l_aux_max, pair_off_tab, ent_LM, ent_coef,
-                                      plan.sign_big)
+    branch_local = _atoms_to_branches_binned(ff_off, ff_items, shell_mom, plan.branch_center, plan.atom_coords,
+                                             plan.atom_shell_off, plan.atom_shells, plan.atom_lmax, plan.aux_l, plan.ff,
+                                             plan.any_ff, plan.lmax, plan.n_big, plan.l_aux_max, pair_off_tab, ent_LM,
+                                             ent_coef, plan.sign_big)
     t1 = timer()
-    J = _J_pass(
+    _J_pass(
         bin_off, bin_items, plan.pair_I, plan.pair_J, plan.pair_offset, plan.pair_nrows, plan.pair_ncols,
         plan.values, coeff, plan.sqrt_ints4c2e_diag, plan.strict_schwarz, plan.nao,
         *_kernel_args(plan), plan.pp_group, plan.grp_branch_eff, plan.ff_eff, plan.dims, plan.max_nrows,
         plan.ngroups, plan.col_off, plan.cols, plan.entry_off, plan.entry_branch, plan.entry_moff, plan.Mtil,
         branch_local, plan.n_branches, plan.n_big, plan.max_nrows_all, not plan.low_memory, plan.mom_off,
         plan.moments, plan.grp_center, plan.branch_center, plan.lmax, pair_off_tab, ent_LM, ent_coef,
-        plan.lpair_max, ff_mode)
+        plan.lpair_max, ff_mode, J)
     if timings is not None:
         timings['J_coupling'] = timings.get('J_coupling', 0.0) + (t1 - t0)
         timings['J_pairs'] = timings.get('J_pairs', 0.0) + (timer() - t1)

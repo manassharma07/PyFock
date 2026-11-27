@@ -53,9 +53,9 @@ def _hermite_coefficients(alpha, lmax, sign, E):
 
 
 @njit(parallel=True, cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False)
-def _metric_kernel(sh_cen, sh_l, sh_off, sh_nbf, sh_nprim, sh_exp, bf_coef, bf_lmn, boys, lmax, nbf):
+def _metric_kernel(sh_cen, sh_l, sh_off, sh_nbf, sh_nprim, sh_exp, bf_coef, bf_lmn, boys, lmax, out):
+    # every element of out is written (both triangles of every shell pair)
     nsh = sh_cen.shape[0]
-    out = np.zeros((nbf, nbf))
     half = nsh // 2
     L1 = 2 * lmax + 1
     for A in prange(nsh):
@@ -176,5 +176,14 @@ def mmd_2c2e_symm(basis):
     sh_exp = np.ascontiguousarray(expnts[sh_off])
     lmax = int(sh_l.max())
     boys = _boys_table(2 * lmax)
-    return _metric_kernel(sh_cen, sh_l, sh_off, sh_nbf, sh_nprim, sh_exp, bf_coef,
-                          np.ascontiguousarray(bfs_lmn, dtype=np.int64), boys, lmax, int(basis.bfs_nao))
+    # The kernel writes every element, so the matrix is not initialized. It is allocated here and
+    # not in the kernel: NumPy marks big arrays for transparent huge pages, an array allocated in a
+    # Numba kernel gets small pages, and the Cholesky factorization of the metric and the
+    # substitutions with its factor in every SCF iteration run faster on huge pages (fewer TLB
+    # misses; 11815 functions on 16 threads: solve 32 -> 28 ms); the zeroing in the kernel was also
+    # a serial pass over the matrix.
+    nbf = int(basis.bfs_nao)
+    out = np.empty((nbf, nbf))
+    _metric_kernel(sh_cen, sh_l, sh_off, sh_nbf, sh_nprim, sh_exp, bf_coef,
+                   np.ascontiguousarray(bfs_lmn, dtype=np.int64), boys, lmax, out)
+    return out

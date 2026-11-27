@@ -19,6 +19,7 @@ import numpy as np
 import numba
 from numba import njit, prange
 from . import Data
+from .Integrals.parallel_helpers import fetch_increment
 import numgrid
 from joblib import Parallel, delayed
 #import multiprocessing
@@ -600,12 +601,93 @@ def _becke_weight_screened(x, y, z, A, atm_coords, inv_dist, a_cb, a_bc, nprobe,
     return PA / Z
 
 
+@njit(parallel=True, cache=True, nogil=True)
+def _place_atom_grids(tmpl_coords, tmpl_vol, tmpl_off, atom_tmpl, atom_off, atm_coords, coords, vol, atom_idx):
+    """Every atom's copy of its element's single-atom grid, shifted to the nucleus, at ``atom_off[ia]``."""
+    for ia in prange(atom_tmpl.shape[0]):
+        e = atom_tmpl[ia]
+        t0 = tmpl_off[e]
+        o = atom_off[ia]
+        x = atm_coords[ia, 0]
+        y = atm_coords[ia, 1]
+        z = atm_coords[ia, 2]
+        for p in range(tmpl_off[e + 1] - t0):
+            coords[o + p, 0] = tmpl_coords[t0 + p, 0] + x
+            coords[o + p, 1] = tmpl_coords[t0 + p, 1] + y
+            coords[o + p, 2] = tmpl_coords[t0 + p, 2] + z
+            vol[o + p] = tmpl_vol[t0 + p]
+            atom_idx[o + p] = ia
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _multiply_into(a, b, out):
+    n = a.shape[0]
+    nblk = (n + 65535) // 65536
+    for x in prange(nblk):
+        for i in range(x * 65536, min(n, (x + 1) * 65536)):
+            out[i] = a[i] * b[i]
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _kept_offsets(keep, nblk):
+    """``dest[b]``: number of kept points before block ``b`` of 65536 points (``dest[nblk]``: all kept)."""
+    n = keep.shape[0]
+    cnt = np.zeros(nblk + 1, dtype=np.int64)
+    for x in prange(nblk):
+        c = 0
+        for i in range(x * 65536, min(n, (x + 1) * 65536)):
+            if keep[i]:
+                c += 1
+        cnt[x + 1] = c
+    return np.cumsum(cnt)
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _compact_rows(a, keep, dest, nkeep):
+    out = np.empty((nkeep, a.shape[1]))
+    n = keep.shape[0]
+    for x in prange(dest.shape[0] - 1):
+        q = dest[x]
+        for i in range(x * 65536, min(n, (x + 1) * 65536)):
+            if keep[i]:
+                for c in range(a.shape[1]):
+                    out[q, c] = a[i, c]
+                q += 1
+    return out
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _compact_values(a, keep, dest, nkeep):
+    out = np.empty(nkeep)
+    n = keep.shape[0]
+    for x in prange(dest.shape[0] - 1):
+        q = dest[x]
+        for i in range(x * 65536, min(n, (x + 1) * 65536)):
+            if keep[i]:
+                out[q] = a[i]
+                q += 1
+    return out
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _compact_indices(a, keep, dest, nkeep):
+    out = np.empty(nkeep, dtype=np.int64)
+    n = keep.shape[0]
+    for x in prange(dest.shape[0] - 1):
+        q = dest[x]
+        for i in range(x * 65536, min(n, (x + 1) * 65536)):
+            if keep[i]:
+                out[q] = a[i]
+                q += 1
+    return out
+
+
 @njit(parallel=True, cache=True, nogil=True, fastmath=True, error_model="numpy")
 def _becke_partition_kernel_screened(coords, atom_idx, atm_coords, inv_dist, a_cb, a_bc, nprobe, tol, blocksize,
-                                     nthreads, out):
-    # Screened Becke factors of all points (see _becke_weight_screened). The blocks of points are dealt out to the
-    # threads round-robin: the points come atom by atom, so contiguous chunks would hand a thread whole atomic
-    # grids of unequal cost. Every point is evaluated independently, so the result does not depend on nthreads.
+                                     nthreads, counter, out):
+    # Screened Becke factors of all points (see _becke_weight_screened). The threads take the blocks of points
+    # from a shared counter (the cost of a point varies with the atoms around it). Every point is evaluated
+    # independently, so the result does not depend on nthreads or on which thread took which block.
     npts = coords.shape[0]
     natm = atm_coords.shape[0]
     nblocks = (npts + blocksize - 1) // blocksize
@@ -614,7 +696,10 @@ def _becke_partition_kernel_screened(coords, atom_idx, atm_coords, inv_dist, a_c
         q = np.empty(natm)
         probe = np.empty(nprobe, dtype=np.int64)
         pdist = np.empty(nprobe)
-        for ib in range(t, nblocks, nthreads):
+        while True:
+            ib = fetch_increment(counter)
+            if ib >= nblocks:
+                break
             p0 = ib * blocksize
             p1 = min(p0 + blocksize, npts)
             for p in range(p0, p1):
@@ -812,7 +897,7 @@ def becke_partition_weights(coords, atom_idx, atm_coords, a_table=None, blocksiz
     nprobe = int(max(1, min(int(nprobe), natm)))
     nthreads = int(max(1, numba.get_num_threads()))
     _becke_partition_kernel_screened(coords, atom_idx, atm_coords, inv_dist, a_cb, a_bc, nprobe, float(tol),
-                                     int(blocksize), nthreads, out)
+                                     int(blocksize), nthreads, np.zeros(1, dtype=np.int64), out)
     return out
 
 
@@ -1062,28 +1147,41 @@ class Grids:
         overrides = self._parse_points_per_element(points_per_element)
         self._record_element_points(charges, level, overrides)
 
-        coords = []
-        vol = []
-        atom_idx = []
-        for ia in range(atm_coords.shape[0]):
+        # the single-atom grid of every element once, then every atom's copy (shifted to the nucleus) in
+        # parallel; the points come atom by atom
+        natm = atm_coords.shape[0]
+        templates = {}
+        atom_tmpl = np.zeros(natm, dtype=np.int64)
+        for ia in range(natm):
             z = int(charges[ia])
-            n_rad, n_ang = overrides.get(z, (None, None))
-            c, v = single_atom_grid(z, level=level, pruning=pruning, n_rad=n_rad, n_ang=n_ang)
-            coords.append(c + atm_coords[ia])
-            vol.append(v)
-            atom_idx.append(np.full(v.shape[0], ia, dtype=np.int64))
-        coords = np.vstack(coords)
-        vol = np.hstack(vol)
-        atom_idx = np.hstack(atom_idx)
+            if z not in templates:
+                n_rad, n_ang = overrides.get(z, (None, None))
+                templates[z] = (len(templates),) + single_atom_grid(z, level=level, pruning=pruning, n_rad=n_rad,
+                                                                    n_ang=n_ang)
+            atom_tmpl[ia] = templates[z][0]
+        tmpl = sorted(templates.values(), key=lambda entry: entry[0])
+        tmpl_size = np.array([entry[2].shape[0] for entry in tmpl], dtype=np.int64)
+        tmpl_off = np.zeros(len(tmpl) + 1, dtype=np.int64)
+        tmpl_off[1:] = np.cumsum(tmpl_size)
+        tmpl_coords = np.ascontiguousarray(np.vstack([np.asarray(entry[1], dtype=np.float64) for entry in tmpl]))
+        tmpl_vol = np.ascontiguousarray(np.hstack([np.asarray(entry[2], dtype=np.float64) for entry in tmpl]))
+        atom_off = np.zeros(natm + 1, dtype=np.int64)
+        atom_off[1:] = np.cumsum(tmpl_size[atom_tmpl])
+        npts = int(atom_off[-1])
+        coords = np.empty((npts, 3))
+        vol = np.empty(npts)
+        atom_idx = np.empty(npts, dtype=np.int64)
 
         a_table = size_adjustment_table(charges, size_adjustment)
         nthreads_before = numba.get_num_threads()
         try:
             numba.set_num_threads(max(1, min(self.ncores, numba.config.NUMBA_NUM_THREADS)))
+            _place_atom_grids(tmpl_coords, tmpl_vol, tmpl_off, atom_tmpl, atom_off, atm_coords, coords, vol, atom_idx)
             factors = becke_partition_weights(coords, atom_idx, atm_coords, a_table, screening=self.partition_screening)
+            _multiply_into(vol, factors, factors)
         finally:
             numba.set_num_threads(nthreads_before)
-        return coords, vol * factors, atom_idx, vol
+        return coords, factors, atom_idx, vol
 
     # ------------------------------------------------------------------
     def _build_treutler_gpu(self, atm_coords, charges, level, pruning, size_adjustment, points_per_element, sort):
@@ -1194,13 +1292,21 @@ class Grids:
     def prune_by_mask(self, keep):
         """Keep only the points where the boolean array ``keep`` is True (coords, weights, atom_idx and
         atomic_weights)."""
-        keep = np.asarray(keep, dtype=bool)
-        self.coords = np.ascontiguousarray(self.coords[keep])
-        self.weights = np.ascontiguousarray(self.weights[keep])
-        if getattr(self, 'atom_idx', None) is not None and self.atom_idx.shape[0] == keep.shape[0]:
-            self.atom_idx = np.ascontiguousarray(self.atom_idx[keep])
-        if getattr(self, 'atomic_weights', None) is not None and self.atomic_weights.shape[0] == keep.shape[0]:
-            self.atomic_weights = np.ascontiguousarray(self.atomic_weights[keep])
+        keep = np.ascontiguousarray(keep, dtype=np.bool_)
+        n = keep.shape[0]
+        if self.coords.shape[0] != n:
+            raise ValueError('keep must have one entry per grid point.')
+        # positions of the kept points, block by block (in order)
+        nblk = max(1, (n + 65535) // 65536)
+        dest = _kept_offsets(keep, nblk)
+        nkeep = int(dest[-1])
+        self.coords = _compact_rows(np.ascontiguousarray(self.coords, dtype=np.float64), keep, dest, nkeep)
+        self.weights = _compact_values(np.ascontiguousarray(self.weights, dtype=np.float64), keep, dest, nkeep)
+        if getattr(self, 'atom_idx', None) is not None and self.atom_idx.shape[0] == n:
+            self.atom_idx = _compact_indices(np.ascontiguousarray(self.atom_idx, dtype=np.int64), keep, dest, nkeep)
+        if getattr(self, 'atomic_weights', None) is not None and self.atomic_weights.shape[0] == n:
+            self.atomic_weights = _compact_values(np.ascontiguousarray(self.atomic_weights, dtype=np.float64), keep,
+                                                  dest, nkeep)
         return self
 
     @property
