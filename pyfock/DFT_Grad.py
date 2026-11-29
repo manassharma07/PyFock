@@ -14,7 +14,7 @@ from pyfock import Data
 from pyfock import Dispersion
 from pyfock.Basis import Basis
 from pyfock.Mol import Mol
-from pyfock.DFT_Helper_Coulomb import _pseudo_cartesian_metric_diagonal
+from pyfock.DFT_Helper_Coulomb import _pseudo_cartesian_metric_diagonal, metric_cholesky_cupy, metric_solve_cupy
 from pyfock.Integrals.df_algo10_helpers import STRICT_PAIR_CUTOFF
 
 try:
@@ -650,8 +650,13 @@ class DFT_Grad:
                 c_sph = scipy.linalg.solve(ints2c2e_sph, gamma_sph, assume_a='pos')
                 df_coeff = c2sph_aux.T @ c_sph
             elif use_gpu:
-                # cuSOLVER's Cholesky solve, so the naux x naux metric never leaves the device.
-                df_coeff = cp.asnumpy(cp.linalg.solve(ints2c2e, cp.asarray(gamma if gamma_fit is None else gamma_fit)))
+                # cuSOLVER's Cholesky factorization (half the work of an LU) and two triangular
+                # solves, so the naux x naux metric never leaves the device.
+                rhs = cp.asarray(gamma if gamma_fit is None else gamma_fit, dtype=cp.float64)
+                factor = metric_cholesky_cupy(ints2c2e)
+                df_coeff = cp.asnumpy(cp.linalg.solve(ints2c2e, rhs) if factor is None
+                                      else metric_solve_cupy(factor, rhs))
+                factor = None
             else:
                 df_coeff = scipy.linalg.solve(ints2c2e, gamma if gamma_fit is None else gamma_fit,
                                               assume_a='pos')

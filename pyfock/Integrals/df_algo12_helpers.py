@@ -400,13 +400,18 @@ def _near_field_column_map(work, Q_pair, Q_aux, threshold, aux_off, aux_nbf, ngr
 # ----------------------------------------------------------------------------
 # Geometry of the distributions: primitive-pair centres, exponents, charges, extents
 # ----------------------------------------------------------------------------
-@njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True)
 def _pair_geometry(pair_I, pair_J, shell_off, shell_nbf, shell_l, bfs_nprim, bfs_expnts, bfs_coords, bf_coef,
-                   inv_precision, tcap, maxpp):
+                   inv_precision, tcap, maxpp, alive):
     """
     Per shell pair: number of groups (primitive-pair centres) and of surviving primitive
     pairs (kernel order); per group: centre, smallest exponent, largest "charge" and
     Gaussian extent ``erfc^-1(precision/Q)/sqrt(p)``; per primitive pair: its group.
+    Pairs that are not ``alive`` are skipped (zero groups): nothing reads their geometry.
+
+    The per-group arrays have one row per shell pair, most of them dead; they are allocated
+    zeroed here (``np.zeros``: pages the operating system zeroes on first touch) and only the
+    rows of the alive pairs are written, instead of being cleared in full inside the compiled
+    loop (gigabytes at a hundred waters).
     """
     npairs = pair_I.shape[0]
     ngroups = np.zeros(npairs, dtype=np.int64)
@@ -416,7 +421,20 @@ def _pair_geometry(pair_I, pair_J, shell_off, shell_nbf, shell_l, bfs_nprim, bfs
     grp_qmax = np.zeros((npairs, maxpp))
     grp_extent = np.zeros((npairs, maxpp))
     pp_group = np.zeros((npairs, maxpp), dtype=np.int64)
-    for p in prange(npairs):
+    work = np.ascontiguousarray(np.flatnonzero(alive), dtype=np.int64)
+    _pair_geometry_rows(work, pair_I, pair_J, shell_off, shell_nbf, shell_l, bfs_nprim, bfs_expnts, bfs_coords,
+                        bf_coef, inv_precision, tcap, ngroups, npp_arr, grp_center, grp_pmin, grp_qmax,
+                        grp_extent, pp_group)
+    return ngroups, npp_arr, grp_center, grp_pmin, grp_qmax, grp_extent, pp_group
+
+
+@njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True)
+def _pair_geometry_rows(work, pair_I, pair_J, shell_off, shell_nbf, shell_l, bfs_nprim, bfs_expnts, bfs_coords,
+                        bf_coef, inv_precision, tcap, ngroups, npp_arr, grp_center, grp_pmin, grp_qmax,
+                        grp_extent, pp_group):
+    """The rows of :func:`_pair_geometry` for the pairs of ``work``."""
+    for w in prange(work.shape[0]):
+        p = work[w]
         I = pair_I[p]
         J = pair_J[p]
         a0 = shell_off[I]
@@ -496,7 +514,6 @@ def _pair_geometry(pair_I, pair_J, shell_off, shell_nbf, shell_l, bfs_nprim, bfs
                 npp += 1
         ngroups[p] = ng
         npp_arr[p] = npp
-    return ngroups, npp_arr, grp_center, grp_pmin, grp_qmax, grp_extent, pp_group
 
 
 @njit(cache=True, fastmath=True, error_model="numpy", nogil=True)
@@ -885,6 +902,99 @@ def _group_far_field(work, Q_pair, Q_aux, aux_off, aux_nbf, threshold, ngroups, 
                     cnt += aux_nbf[K]
             out[p, g] = cnt >= need
     return out
+
+
+@njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True)
+def _schwarz_prefix_lengths(work, Q_pair, Q_sorted, threshold):
+    """
+    ``m[p]``: how many of the auxiliary shells, sorted by decreasing bound ``Q_sorted``, pass
+    ``Q_pair[p] * Q_aux[K] > threshold``.  Rounding is monotone, so for a fixed ``Q_pair[p] >= 0``
+    the passing shells are exactly a prefix of that order; the bisection evaluates the same
+    product and comparison as the screening loops, so the count is exact.
+    """
+    m = np.zeros(Q_pair.shape[0], dtype=np.int64)
+    n = Q_sorted.shape[0]
+    for w in prange(work.shape[0]):
+        p = work[w]
+        Q = Q_pair[p]
+        lo = 0
+        hi = n
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if Q * Q_sorted[mid] > threshold:
+                lo = mid + 1
+            else:
+                hi = mid
+        m[p] = lo
+    return m
+
+
+@njit(parallel=True, cache=True, error_model="numpy", nogil=True)
+def _branch_far_totals(ff, aux_nbf):
+    """Far-field auxiliary functions of every branch over all shells."""
+    totals = np.zeros(ff.shape[0], dtype=np.int64)
+    for b in prange(ff.shape[0]):
+        t = 0
+        for K in range(ff.shape[1]):
+            if ff[b, K]:
+                t += aux_nbf[K]
+        totals[b] = t
+    return totals
+
+
+@njit(parallel=True, cache=True, error_model="numpy", nogil=True)
+def _group_far_field_counts(work, m, order, nbf_sorted, ff, totals, ngroups, grp_branch, need, out):
+    """
+    ``out[p, g] = (far-field functions of the first m[p] shells of ``order`` for the branch of the
+    group) >= need``, summed from whichever end of the order is shorter.
+    """
+    n = order.shape[0]
+    for w in prange(work.shape[0]):
+        p = work[w]
+        mp = m[p]
+        for g in range(ngroups[p]):
+            b = grp_branch[p, g]
+            cnt = totals[b]
+            if mp <= n - mp:
+                cnt = 0
+                for k in range(mp):
+                    if ff[b, order[k]]:
+                        cnt += nbf_sorted[k]
+            else:
+                for k in range(mp, n):
+                    if ff[b, order[k]]:
+                        cnt -= nbf_sorted[k]
+            out[p, g] = cnt >= need
+
+
+def _group_far_field_sorted(work, Q_pair, Q_aux, aux_nbf, threshold, ngroups, grp_branch, ff,
+                            n_big, break_even, maxpp):
+    """
+    :func:`_group_far_field` without its loop over every auxiliary shell per group: with the
+    shells sorted by decreasing Schwarz bound, the shells a pair keeps are a prefix of that
+    order (:func:`_schwarz_prefix_lengths`), so the far-field function count of a group is the
+    branch's total minus the shells beyond the prefix (or the sum over the prefix, whichever is
+    shorter; most pairs keep every shell).  The counts are integers, so the result is identical;
+    the cost drops from pairs x groups x shells to branches x shells plus a bisection per pair.
+    Only the rows of ``work`` are written (the output is allocated zeroed).
+    """
+    order = np.ascontiguousarray(np.argsort(-Q_aux, kind='stable'), dtype=np.int64)
+    nbf = np.ascontiguousarray(aux_nbf, dtype=np.int64)
+    m = _schwarz_prefix_lengths(work, Q_pair, np.ascontiguousarray(Q_aux[order]), float(threshold))
+    out = np.zeros((Q_pair.shape[0], maxpp), dtype=np.bool_)
+    _group_far_field_counts(work, m, order, np.ascontiguousarray(nbf[order]), ff, _branch_far_totals(ff, nbf),
+                            ngroups, grp_branch, float(break_even * n_big), out)
+    return out
+
+
+@njit(parallel=True, cache=True, error_model="numpy", nogil=True)
+def _effective_branches(work, ngroups, grp_branch, grp_ff, n_branches, out):
+    """``out[p, g] = grp_branch[p, g]`` for the profitable groups, ``n_branches`` (the all-near row)
+    for the others, for the pairs of ``work`` (other rows are never read)."""
+    for w in prange(work.shape[0]):
+        p = work[w]
+        for g in range(out.shape[1]):
+            out[p, g] = grp_branch[p, g] if grp_ff[p, g] else n_branches
 
 
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
@@ -1619,7 +1729,8 @@ def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshol
 
 
 def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold, strict_schwarz,
-                   sao=False, max_memory_gb=None, ncores=None, options=None, shell_groups=None):
+                   sao=False, max_memory_gb=None, ncores=None, options=None, shell_groups=None,
+                   columns_fn=None, translate_fn=None):
     """
     Everything except the near-field integral values: screening, the branch geometry and the
     near/far classification, the profitability rule, the near-field column map, the far-field
@@ -1644,6 +1755,16 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
         are part of the plan: ``gamma`` and ``J`` are then those of a density matrix that is
         block-diagonal in the groups (subsystem DFT in the monomolecular basis expansion,
         :mod:`pyfock.sDFT`), and every per-pair array of the plan has one entry per such pair.
+    columns_fn : callable or None
+        Replaces the near-field column step (``_pair_columns`` and ``_near_field_column_map``):
+        ``columns_fn(plan, sig, npp_arr, pp_group)`` returns ``(pair_ncols, ncols_all, cost,
+        cost_all, max_roots, col_off, cols)`` with the same values (the CUDA driver evaluates them
+        on the device and returns ``cols`` as a device array).
+    translate_fn : callable or None
+        Replaces the translation of the group moments to the branch centres
+        (``_build_translated_moments``): ``translate_fn(plan, gp, gg, g_branch, size)`` returns
+        ``Mtil`` (the CUDA driver: a device array, equal to the host's up to rounding); ``gp``,
+        ``gg`` and ``g_branch`` are the pair, index and branch of every group.
 
     Returns
     -------
@@ -1736,12 +1857,13 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     # --- geometry of the distributions and branches ---------------------------------
     (ngroups, npp_arr, grp_center, grp_pmin, grp_qmax, grp_extent, pp_group) = _pair_geometry(
         plan.pair_I, plan.pair_J, plan.shell_off, plan.shell_nbf, plan.shell_l, plan.bfs_nprim, plan.bfs_expnts,
-        plan.bfs_coords, plan.bf_coef, 1.0 / plan.precision, tcap, maxpp)
+        plan.bfs_coords, plan.bf_coef, 1.0 / plan.precision, tcap, maxpp, alive)
     ngroups = np.where(alive, ngroups, 0).astype(np.int64)
     npp_arr = np.where(alive, npp_arr, 0).astype(np.int64)
     # flatten the groups of the alive pairs
     gp = np.repeat(sig, ngroups[sig])                                  # pair of every group
-    gg = np.concatenate([np.arange(n) for n in ngroups[sig]]) if sig.size else np.zeros(0, dtype=np.int64)
+    gcount = ngroups[sig]                                              # group index within its pair
+    gg = np.arange(gp.shape[0], dtype=np.int64) - np.repeat(np.cumsum(gcount) - gcount, gcount)
     gcen = grp_center[gp, gg]                                          # (n_groups, 3)
     gext = grp_extent[gp, gg]
     n_groups = int(gp.shape[0])
@@ -1840,12 +1962,14 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     plan.table = _tables(max(plan.lpair_max, lmaxC), plan.lmax)
     plan.mono = _polynomials(plan.lpair_max)
     plan.sign_big = np.array([(-1.0) ** j for j in range(plan.lmax + 1) for _ in range(2 * j + 1)], dtype=np.float64)
-    grp_ff = _group_far_field(sig, plan.Q_pair, plan.Q_aux, plan.aux_off, plan.aux_nbf, plan.threshold,
-                              ngroups, grp_branch, plan.ff, plan.n_big, plan.break_even, maxpp)
+    grp_ff = _group_far_field_sorted(sig, plan.Q_pair, plan.Q_aux, plan.aux_nbf, plan.threshold,
+                                     ngroups, grp_branch, plan.ff, plan.n_big, plan.break_even, maxpp)
     # Groups that do not use multipoles are pointed at an all-near-field row of the mask, so
     # every kernel keeps a single branch-indexed test and needs no extra argument.
     plan.ff_eff = np.ascontiguousarray(np.vstack([plan.ff, np.zeros((1, plan.ff.shape[1]), dtype=np.bool_)]))
-    plan.grp_branch_eff = np.ascontiguousarray(np.where(grp_ff, grp_branch, n_branches).astype(np.int64))
+    # (rows of the significant pairs only: nothing reads the others)
+    plan.grp_branch_eff = np.zeros((npairs, maxpp), dtype=np.int64)
+    _effective_branches(sig, ngroups, grp_branch, grp_ff, n_branches, plan.grp_branch_eff)
     plan.grp_ff = grp_ff
     # one entry = one (shell pair, branch) block of branch-centred row moments
     if n_groups:
@@ -1867,10 +1991,15 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
 
     # --- near-field columns and cost model -------------------------------------------
     t0 = timer()
-    (plan.pair_ncols, ncols_all, cost, cost_all, max_roots) = _pair_columns(
-        sig, plan.pair_I, plan.pair_J, plan.shell_off, plan.shell_nbf, plan.shell_l, plan.bfs_nprim,
-        plan.bfs_expnts, plan.bfs_coords, plan.Q_pair, plan.Q_aux, plan.aux_off, plan.aux_nbf, plan.aux_l,
-        plan.aux_nprim, plan.threshold, npp_arr, pp_group, plan.grp_branch_eff, plan.ff_eff)
+    if columns_fn is not None:
+        # the CUDA driver makes the same decisions on the device and keeps the column map there
+        (plan.pair_ncols, ncols_all, cost, cost_all, max_roots, plan.col_off, plan.cols) = columns_fn(
+            plan, sig, npp_arr, pp_group)
+    else:
+        (plan.pair_ncols, ncols_all, cost, cost_all, max_roots) = _pair_columns(
+            sig, plan.pair_I, plan.pair_J, plan.shell_off, plan.shell_nbf, plan.shell_l, plan.bfs_nprim,
+            plan.bfs_expnts, plan.bfs_coords, plan.Q_pair, plan.Q_aux, plan.aux_off, plan.aux_nbf, plan.aux_l,
+            plan.aux_nprim, plan.threshold, npp_arr, pp_group, plan.grp_branch_eff, plan.ff_eff)
     if sig.size and int(max_roots[sig].max()) > MAX_RYS_ROOTS:
         raise ValueError('DF_algo=12 supports at most %d Rys roots (total angular momentum <= %d).'
                          % (MAX_RYS_ROOTS, 2 * MAX_RYS_ROOTS - 1))
@@ -1880,12 +2009,13 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     plan.n_elements_nf = int(elems_nf.sum())
     plan.cost_nf = float(cost[sig].sum())
     plan.cost_all = float(cost_all[sig].sum())
-    plan.col_off = np.zeros(npairs + 1, dtype=np.int64)
-    plan.col_off[1:] = np.cumsum(plan.pair_ncols)
-    plan.cols = np.zeros(int(plan.col_off[-1]), dtype=np.int32)
-    if sig.size:
-        _near_field_column_map(sig, plan.Q_pair, plan.Q_aux, plan.threshold, plan.aux_off, plan.aux_nbf,
-                               ngroups, plan.grp_branch_eff, plan.ff_eff, plan.col_off, plan.cols)
+    if columns_fn is None:
+        plan.col_off = np.zeros(npairs + 1, dtype=np.int64)
+        plan.col_off[1:] = np.cumsum(plan.pair_ncols)
+        plan.cols = np.zeros(int(plan.col_off[-1]), dtype=np.int32)
+        if sig.size:
+            _near_field_column_map(sig, plan.Q_pair, plan.Q_aux, plan.threshold, plan.aux_off, plan.aux_nbf,
+                                   ngroups, plan.grp_branch_eff, plan.ff_eff, plan.col_off, plan.cols)
     timings['columns'] = timer() - t0
 
     # --- far-field moments --------------------------------------------------------------
@@ -1909,15 +2039,19 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
 
     # --- branch-centred row moments (translated once, used in every iteration) ----------
     t0 = timer()
-    plan.Mtil = np.zeros(0 if plan.low_memory else int(entry_sizes.sum()), dtype=np.float64)
-    if entry_pair.size and not plan.low_memory:
-        bin_off, bin_items = _lpt_bins(np.arange(entry_pair.size, dtype=np.int64),
-                                       entry_sizes.astype(np.float64), nthreads)
-        _build_translated_moments(bin_off, bin_items, entry_pair, plan.entry_branch, plan.entry_moff,
-                                  plan.pair_I, plan.pair_J, plan.pair_nrows, plan.mom_off, ngroups,
-                                  grp_branch, grp_ff, grp_center, plan.branch_center, plan.shell_l,
-                                  plan.moments, plan.Mtil, plan.lmax, plan.n_big,
-                                  plan.table[0], plan.table[1], plan.table[2])
+    if translate_fn is not None and not plan.low_memory:
+        # the CUDA driver translates on the device and keeps Mtil there
+        plan.Mtil = translate_fn(plan, gp, gg, g_branch, int(entry_sizes.sum()))
+    else:
+        plan.Mtil = np.zeros(0 if plan.low_memory else int(entry_sizes.sum()), dtype=np.float64)
+        if entry_pair.size and not plan.low_memory:
+            bin_off, bin_items = _lpt_bins(np.arange(entry_pair.size, dtype=np.int64),
+                                           entry_sizes.astype(np.float64), nthreads)
+            _build_translated_moments(bin_off, bin_items, entry_pair, plan.entry_branch, plan.entry_moff,
+                                      plan.pair_I, plan.pair_J, plan.pair_nrows, plan.mom_off, ngroups,
+                                      grp_branch, grp_ff, grp_center, plan.branch_center, plan.shell_l,
+                                      plan.moments, plan.Mtil, plan.lmax, plan.n_big,
+                                      plan.table[0], plan.table[1], plan.table[2])
     timings['translated_moments'] = timer() - t0
 
     # --- caching within the budget (near-field blocks) ----------------------------------
@@ -1929,12 +2063,15 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     ratio = cost[sig] / np.maximum(elems_nf, 1)
     order_ratio = sig[np.argsort(-ratio, kind='stable')]
     cached = np.zeros(npairs, dtype=np.bool_)
-    used = 0
-    for p in order_ratio:
-        n = int(plan.pair_nrows[p] * plan.pair_ncols[p])
-        if used + n <= budget:
-            cached[p] = True
-            used += n
+    if budget >= int(elems_nf.sum()):
+        cached[sig] = True      # everything fits: the greedy selection below would keep every pair
+    else:
+        used = 0
+        for p in order_ratio:
+            n = int(plan.pair_nrows[p] * plan.pair_ncols[p])
+            if used + n <= budget:
+                cached[p] = True
+                used += n
     plan.pair_offset = np.full(npairs, -1, dtype=np.int64)
     cached_idx = np.nonzero(cached)[0]
     sizes = plan.pair_nrows[cached_idx] * plan.pair_ncols[cached_idx]

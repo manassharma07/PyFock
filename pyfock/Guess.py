@@ -262,7 +262,8 @@ def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True):
     basis : Basis
         Basis of the calculation (Cartesian representation).
     S : ndarray, optional
-        Overlap matrix of ``basis`` in the CAO representation; computed when not given.
+        Overlap matrix of ``basis`` in the CAO representation; computed when not given. A CuPy
+        array moves the solve and the matrix products to the GPU (the result is still a NumPy array).
     configuration : sequence, optional
         Atomic configurations, see :func:`shell_occupations`.
     renormalize : bool, optional
@@ -304,6 +305,9 @@ def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True):
             species.append(mol.atomicSpecies[i])
 
     nbf = basis.bfs_nao
+    if _is_cupy(S):
+        # GPU calculation: the overlap matrix is on the device already, and so is the dense algebra
+        return _sano_dmat_cupy(mol, basis, S, occ_by_atom, species, nuclear_charges, renormalize, t_start)
     if S is None:
         S = Integrals.overlap_mat_symm(basis)
     S = np.asarray(S, dtype=np.float64)
@@ -338,6 +342,98 @@ def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True):
     info = {
         'nelectrons': int(mol.nelectrons),
         'nelectrons_guess': float(np.einsum('ij,ji->', dmat, S)),
+        'nelectrons_projected': nelec_projected,
+        'species': species,
+        'nuclear_charges': nuclear_charges,
+        'minimal_basis': SANO_MINIMAL_BASIS.upper(),
+        'renormalized': bool(renormalize),
+        'time': time.perf_counter() - t_start,
+    }
+    return dmat, info
+
+
+def _is_cupy(array):
+    try:
+        import cupy as cp
+    except ImportError:
+        return False
+    return isinstance(array, cp.ndarray)
+
+
+def _cartesian_to_spherical_matrix(basis):
+    """``T`` (ncart x nsph) with ``_cartesian_to_spherical_columns(P, basis) == P @ T``."""
+    shells_l = np.asarray(basis.shells, dtype=np.int64) - 1
+    nsph = int(np.sum(2 * shells_l + 1))
+    T = np.zeros((basis.bfs_nao, nsph))
+    isph = 0
+    for k in range(basis.nshells):
+        l = int(shells_l[k])
+        o = int(basis.shell_bfs_offset[k])
+        n = int(basis.bfs_nbfshell[k])
+        T[o:o + n, isph:isph + 2 * l + 1] = np.eye(n) if l <= 1 else Basis.cart2sph(l).T
+        isph += 2 * l + 1
+    return T
+
+
+def _sano_dmat_cupy(mol, basis, S, occ_by_atom, species, nuclear_charges, renormalize, t_start):
+    """
+    :func:`sano_dmat` with the overlap matrix ``S`` on the device: the solve with ``S`` (Cholesky,
+    eigenvalue cutoff for a (nearly) singular ``S`` as on the host) and the products run on the GPU,
+    which on the host cost seconds for a few thousand basis functions.  The cross overlap with the
+    minimal basis stays a host integral.  Returns the density matrix as a NumPy array, like the host
+    function, and equal to it up to rounding.
+    """
+    import cupy as cp
+    import cupyx
+    from cupyx.scipy.linalg import solve_triangular
+    nbf = basis.bfs_nao
+    S = cp.asarray(S, dtype=cp.float64)
+    mb = load_minimal_basis(mol)
+    occ = _spherical_occupations(mb, _shell_occupation_vector(mb, occ_by_atom, _shell_atoms(mb)))
+    occupied = occ > 0
+    degen = 2 * (np.asarray(mb.shells, dtype=np.int64) - 1) + 1
+    shell_of_function = np.repeat(np.arange(mb.nshells), degen)[occupied]
+
+    dmat = np.zeros((nbf, nbf))
+    nelec_projected = 0.0
+    nelec_guess = 0.0
+    if np.any(occupied):
+        B = cp.asarray(Integrals.cross_overlap_mat_symm(basis, mb))
+        try:
+            with cupyx.errstate(linalg='raise'):
+                L = cp.linalg.cholesky(S)
+            if not bool(cp.isfinite(L.diagonal()).all()):
+                raise np.linalg.LinAlgError('non-finite Cholesky factor')
+            U = L.T                      # column-major upper factor: the layout cuBLAS trsm reads
+            L = None
+            P = solve_triangular(U, solve_triangular(U, B, trans='T', lower=False), trans='N', lower=False)
+            U = None
+        except np.linalg.LinAlgError:
+            # (Nearly) linearly dependent basis: pseudo-inverse with an eigenvalue cutoff.
+            w, V = cp.linalg.eigh(S)
+            keep = w > 1e-10 * w.max()
+            P = (V[:, keep] / w[keep]) @ (V[:, keep].T @ B)
+            w = V = None
+        Q = (P @ cp.asarray(_cartesian_to_spherical_matrix(mb)))[:, cp.asarray(np.flatnonzero(occupied))]
+        P = B = None
+        occ_q = occ[occupied]
+        norms2 = cp.asnumpy((Q * (S @ Q)).sum(axis=0))
+        nelec_projected = float(np.dot(occ_q, norms2))
+        if renormalize:
+            shell_norm2 = np.zeros(mb.nshells)
+            shell_count = np.zeros(mb.nshells)
+            np.add.at(shell_norm2, shell_of_function, norms2)
+            np.add.at(shell_count, shell_of_function, 1.0)
+            Q = Q * cp.asarray(np.sqrt(shell_count[shell_of_function] / shell_norm2[shell_of_function]))
+        D = (Q * cp.asarray(occ_q)) @ Q.T
+        D = 0.5 * (D + D.T)
+        nelec_guess = float((D * S.T).sum())
+        dmat = cp.asnumpy(D)
+        D = Q = None
+
+    info = {
+        'nelectrons': int(mol.nelectrons),
+        'nelectrons_guess': nelec_guess,
         'nelectrons_projected': nelec_projected,
         'species': species,
         'nuclear_charges': nuclear_charges,

@@ -320,6 +320,23 @@ def test_algo12_low_memory_matches_stored_moments():
                                atol=1e-11, rtol=0)
 
 
+@pytest.mark.parametrize("threshold", [1e-9, 1e-5, 1e-3])
+def test_profitability_by_prefix_sums_equals_the_shell_loop(threshold):
+    """The sorted-prefix profitability rule decides every group exactly as the loop over all shells,
+    also with thresholds at which Schwarz screening removes auxiliary shells of many pairs."""
+    basis, aux, sqrt4, sqrt2, metric, dmat = _system("water_chain", False)
+    plan = algo12.build_plan(basis, aux, sqrt4, sqrt2, threshold, True, options={"break_even": 0.05})
+    grp_branch = plan.grp_branch
+    ref = algo12._group_far_field(plan.sig, plan.Q_pair, plan.Q_aux, plan.aux_off, plan.aux_nbf, plan.threshold,
+                                  plan.ngroups, grp_branch, plan.ff, plan.n_big, plan.break_even, plan.maxpp)
+    fast = algo12._group_far_field_sorted(plan.sig, plan.Q_pair, plan.Q_aux, plan.aux_nbf, plan.threshold,
+                                          plan.ngroups, grp_branch, plan.ff, plan.n_big, plan.break_even, plan.maxpp)
+    np.testing.assert_array_equal(fast, ref)
+    np.testing.assert_array_equal(fast, plan.grp_ff)
+    if threshold == 1e-9:
+        assert fast.any()      # the chain has profitable far-field groups at this break-even
+
+
 def test_algo12_options_are_validated():
     basis, aux, sqrt4, sqrt2, metric, dmat = _system("h2o", False)
     with pytest.raises(ValueError):
