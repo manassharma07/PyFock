@@ -3,9 +3,9 @@
 This is the GPU counterpart of :mod:`~pyfock.Integrals.df_algo12_helpers`, built the same way
 the algorithm-11 CUDA driver (:mod:`~pyfock.Integrals.df_algo11_helpers_cupy`) is built: the CPU
 metadata builder is the single source of screening, branch geometry, near/far classification,
-the profitability rule, the near-field column map, the far-field moments and their branch-centred
-translations, and of the cache selection.  Nothing about *what* is computed changes on the GPU;
-only *where*.
+the profitability rule, the far-field moments and their branch-centred translations, and of the
+cache selection; the near-field column decision follows the same rule on the device (see *Work
+lists* below).  Nothing about *what* is computed changes on the GPU; only *where*.
 
 Near field
     the generated Rys kernels of algorithm 11 with their far-field mask switched on: a primitive
@@ -23,8 +23,17 @@ Far field
 ``max_memory_gb`` limits the cached near-field *device* values only (None = all, 0 = direct);
 uncached pairs are re-evaluated in bounded batches in both contraction passes, exactly as in
 algorithm 11.  ``low_memory=True`` (re-translating the group moments every iteration) is a CPU-only
-option and is rejected here.  No global stream/device selection or memory-pool flushing is
-performed; public operations synchronize their stream before returning.
+option and is rejected here.  No global stream/device selection is performed, and the only
+memory-pool operation is that the plan build returns the free blocks of its own stream's arena (its
+temporary sort buffers) to the device; public operations synchronize their stream before returning.
+
+Work lists
+    The near-field column decision, counts, cost estimates and column map are made on the device
+    (:mod:`~pyfock.Integrals.df_algo12_plan_cuda`, through the ``columns_fn`` hook of the CPU
+    metadata builder), and so are the item triples, their grouping by kernel class and the row
+    lists: the column map never exists on the host.  The results are the CPU builder's exactly
+    (integer counts, integer-valued fp64 cost sums, the item order of a stable sort), and
+    ``debug=True`` compares every one of them with the host functions.
 """
 from timeit import default_timer as timer
 
@@ -39,10 +48,12 @@ except ImportError:
 from .df_algo10_helpers import EXP_ARG_CUTOFF
 from .df_algo11_cuda_core import project_items, gamma_items
 from .df_algo11_helpers_cupy import _Batch, _group_items, _host
-from .df_algo12_helpers import DFAlgo12Plan, _plan_metadata
+from .df_algo12_helpers import DFAlgo12Plan, _plan_metadata, _pair_columns, _near_field_column_map
 from .df_algo12_cuda_core import (row_coefficients, branch_moments, row_far_field,
                                   branches_to_atoms, atoms_to_branches, shell_moments,
                                   gamma_far_field, j_pairs_ff, count_columns_ff)
+from .df_algo12_plan_cuda import (pair_columns, column_map, batch_items, item_keys, batch_rows,
+                                  translate_entries)
 from .rys_helpers_cuda import DATA_X, DATA_W
 
 __all__ = ['DFAlgo12GPUPlan', 'build_plan_cupy', 'gamma_from_plan_cupy', 'J_from_plan_cupy']
@@ -194,11 +205,21 @@ def _fixed_width_table(pair_off, ent_LM, ent_coef):
     return n_pairs, LM, coef
 
 
-def _make_batch(plan, work):
-    """Materialize the host screening decision once; all columns are whole shells."""
+def _add_time(timings, key, t0):
+    """Accumulate ``timer() - t0`` under ``key``; returns the new start time."""
+    t1 = timer()
+    if timings is not None:
+        timings[key] = timings.get(key, 0.0) + (t1 - t0)
+    return t1
+
+
+def _host_batch_lists(plan, work):
+    """The item triples, class ranges and row list of ``work`` from the host loops (the reference
+    the device lists are checked against with ``debug=True``)."""
+    cols = _host(plan.device['cols'])
     items = _item_table_ff(work, plan.Q_pair, plan.Q_aux, plan.aux_off, plan.aux_nbf,
                            plan.pair_ncols, plan.threshold, plan.pp_off, plan.pp_branch,
-                           plan.ff_gpu, plan.col_off, plan.cols)
+                           plan.ff_gpu, plan.col_off, cols)
     groups = []
     low_count = 0
     if items.size:
@@ -212,9 +233,244 @@ def _make_batch(plan, work):
     row_pairs = np.repeat(work, row_counts)
     row_numbers = (np.arange(row_counts.sum())
                    - np.repeat(np.cumsum(row_counts) - row_counts, row_counts))
-    row_items = np.column_stack((row_pairs, row_numbers)).astype(np.int32)
-    return _Batch(cp.asarray(work, dtype=cp.int64), cp.asarray(items), groups,
-                  cp.asarray(row_items), low_count)
+    rows = np.column_stack((row_pairs, row_numbers)).astype(np.int32)
+    return items, groups, int(low_count), rows
+
+
+def _device_rows(plan, work_d):
+    """``(pair, row)`` of every row of the pairs of ``work_d`` (device int64), in that order."""
+    nwork = work_d.shape[0]
+    row_start = cp.zeros(nwork + 1, dtype=cp.int64)
+    if nwork:
+        row_start[1:] = cp.cumsum(plan.device['pair_nrows'][work_d])
+    n_rows = int(row_start[-1])
+    rows = cp.empty((n_rows, 2), dtype=cp.int32)
+    if n_rows:
+        batch_rows[(nwork + 127) // 128, 128, plan.nb_stream](
+            cuda.as_cuda_array(work_d, sync=False), plan.nb['pair_nrows'],
+            cuda.as_cuda_array(row_start, sync=False), cuda.as_cuda_array(rows, sync=False))
+    return rows
+
+
+def _make_batch(plan, work, timings=None):
+    """
+    The work lists of one near-field batch (the pairs ``work``), built on the device.
+
+    The item triples come from the device column map (a column that is the first function of its
+    shell starts an item, in shell order), and are sorted by the class of the generated Rys kernels
+    and, within a class, by decreasing primitive count - with the item index appended to the sort
+    key, so the order is exactly that of the stable host sort (``_group_items``).  All columns are
+    whole shells.  Runs on the plan stream; returns the same :class:`_Batch` as the host loops did.
+    """
+    t0 = timer()
+    work = np.ascontiguousarray(work, dtype=np.int64)
+    nwork = work.shape[0]
+    work_d = cp.asarray(work)
+    item_off = cp.zeros(nwork + 1, dtype=cp.int64)
+    if nwork:
+        item_off[1:] = cp.cumsum(plan.device['pair_nshells'][work_d])
+    n_items = int(item_off[-1])
+    items = cp.empty((n_items, 3), dtype=cp.int32)
+    if n_items:
+        batch_items[(nwork * 32 + 127) // 128, 128, plan.nb_stream](
+            cuda.as_cuda_array(work_d, sync=False), plan.nb['col_off'], plan.nb['cols'],
+            plan.nb['aux_bf_shell'], plan.nb['aux_off'], cuda.as_cuda_array(item_off, sync=False),
+            cuda.as_cuda_array(items, sync=False))
+    if timings is not None:
+        plan.stream.synchronize()
+    t0 = _add_time(timings, 'item_table', t0)
+    groups = []
+    low_count = 0
+    if n_items:
+        max_cost = int(plan.bfs_nprim.max()) ** 2 * int(plan.aux_nprim.max())
+        cost_stride = max_cost + 1
+        keys = cp.empty(n_items, dtype=cp.int64)
+        item_keys[(n_items + 127) // 128, 128, plan.nb_stream](
+            cuda.as_cuda_array(items, sync=False), plan.nb['pair_I'], plan.nb['pair_J'],
+            plan.nb['shell_l'], plan.nb['aux_l'], plan.nb['pair_nprim'], plan.nb['aux_nprim_shell'],
+            max_cost, cost_stride, cuda.as_cuda_array(keys, sync=False))
+        keys = cp.sort(keys)
+        items = items[keys % n_items]
+        bucket = keys // n_items // cost_stride
+        keys = None
+        low_count = int(cp.count_nonzero(bucket < 343))
+        starts = cp.concatenate((cp.zeros(1, dtype=cp.int64),
+                                 cp.flatnonzero(bucket[1:] != bucket[:-1]) + 1))
+        codes = _host(bucket[starts] % 343)
+        starts = _host(starts)
+        ends = np.append(starts[1:], n_items)
+        groups = [((int(code) // 49, int(code) // 7 % 7, int(code) % 7), int(start), int(end))
+                  for code, start, end in zip(codes, starts, ends)]
+        bucket = None
+    t0 = _add_time(timings, 'group_items', t0)
+    batch = _Batch(work_d, items, groups, _device_rows(plan, work_d), low_count)
+    if timings is not None:
+        plan.stream.synchronize()
+    _add_time(timings, 'batch_rows', t0)
+    if plan.debug:
+        ref_items, ref_groups, ref_low, ref_rows = _host_batch_lists(plan, work)
+        if (not np.array_equal(_host(batch.items), ref_items) or batch.groups != ref_groups
+                or batch.low_count != ref_low or not np.array_equal(_host(batch.rows), ref_rows)):
+            raise AssertionError('DF12 device work lists differ from the host loops')
+    return batch
+
+
+_INVERSE_TABLES = {}
+
+
+def _inverse_table(table, lmax, n_big):
+    """
+    The real addition table ``(pair_off, ent_LM, ent_coef)`` (pairs ``lm * n_big + jk``) inverted:
+    per output ``LM < n_big`` the ``(lm, jk, A)`` that feed it, sorted by ``lm``, restricted as the
+    host translation is (``j <= lmax - l``).  Returns ``(inv_off, inv_lm, inv_jk, inv_coef)``.
+    """
+    pair_off, ent_LM, ent_coef = table
+    key = (int(lmax), int(n_big), int(pair_off.size), int(ent_LM.size))
+    if key not in _INVERSE_TABLES:
+        pair = np.repeat(np.arange(pair_off.size - 1, dtype=np.int64), np.diff(pair_off))
+        lm = pair // n_big
+        jk = pair % n_big
+        l = np.floor(np.sqrt(lm + 0.5)).astype(np.int64)
+        j = np.floor(np.sqrt(jk + 0.5)).astype(np.int64)
+        keep = (ent_LM < n_big) & (j <= lmax - l)
+        LM, lm, jk, coef = ent_LM[keep], lm[keep], jk[keep], ent_coef[keep]
+        order = np.lexsort((jk, lm, LM))
+        inv_off = np.zeros(n_big + 1, dtype=np.int64)
+        inv_off[1:] = np.cumsum(np.bincount(LM, minlength=n_big))
+        _INVERSE_TABLES[key] = (inv_off, lm[order].astype(np.int32), jk[order].astype(np.int32),
+                                np.ascontiguousarray(coef[order], dtype=np.float64))
+    return _INVERSE_TABLES[key]
+
+
+def _device_translated_moments(plan, gp, gg, g_branch, size, stream, debug):
+    """
+    ``translate_fn`` of :func:`~pyfock.Integrals.df_algo12_helpers._plan_metadata` for the CUDA
+    driver: the branch-centred row moments ``Mtil`` built on the device
+    (``df_algo12_plan_cuda.translate_entries``) from the group moments, which are twenty times
+    smaller to upload.  Returns ``Mtil`` as a device array; ``debug`` compares it with the host
+    translation (equal up to the summation order).
+    """
+    n_entries = plan.entry_pair.shape[0]
+    view = lambda a: cuda.as_cuda_array(a, sync=False)  # noqa: E731
+    with stream:
+        Mtil = cp.zeros(size, dtype=cp.float64)
+        if n_entries:
+            # the groups of every entry (pair, branch), CSR over the entries in entry order
+            keep = plan.grp_ff[gp, gg]
+            gpk, ggk = gp[keep], gg[keep]
+            nb1 = plan.n_branches + 1
+            entry = np.searchsorted(plan.entry_pair * nb1 + plan.entry_branch, gpk * nb1 + g_branch[keep])
+            order = np.argsort(entry, kind='stable')
+            grp_off = np.zeros(n_entries + 1, dtype=np.int64)
+            grp_off[1:] = np.cumsum(np.bincount(entry, minlength=n_entries))
+            inv_off, inv_lm, inv_jk, inv_coef = _inverse_table(plan.table, plan.lmax, plan.n_big)
+            dev = plan.device_early
+            for name in ('entry_pair', 'entry_branch', 'entry_moff', 'branch_center', 'pair_nrows'):
+                if name not in dev:
+                    dev[name] = cp.asarray(np.ascontiguousarray(getattr(plan, name)))
+            args = [cp.asarray(np.ascontiguousarray(a)) for a in (
+                grp_off, ggk[order].astype(np.int32), plan.grp_center[gpk[order], ggk[order]], plan.mom_off,
+                plan.moments, inv_off, inv_lm, inv_jk, inv_coef)]
+            nb_stream = cuda.external_stream(stream.ptr)
+            translate_entries[n_entries, 128, nb_stream, plan.n_big * 8](
+                view(dev['entry_pair']), view(dev['entry_branch']), view(dev['entry_moff']),
+                view(args[0]), view(args[1]), view(args[2]), view(dev['branch_center']),
+                view(dev['pair_I']), view(dev['pair_J']), view(dev['shell_l']), view(dev['pair_nrows']),
+                view(args[3]), view(args[4]), plan.lmax, plan.n_big,
+                view(args[5]), view(args[6]), view(args[7]), view(args[8]), view(Mtil))
+        stream.synchronize()
+    if debug and n_entries:
+        from .df_algo12_helpers import _build_translated_moments, _lpt_bins
+        entry_sizes = plan.pair_nrows[plan.entry_pair] * plan.n_big
+        ref = np.zeros(size, dtype=np.float64)
+        bin_off, bin_items = _lpt_bins(np.arange(n_entries, dtype=np.int64), entry_sizes.astype(np.float64),
+                                       plan.nthreads)
+        _build_translated_moments(bin_off, bin_items, plan.entry_pair, plan.entry_branch, plan.entry_moff,
+                                  plan.pair_I, plan.pair_J, plan.pair_nrows, plan.mom_off, plan.ngroups,
+                                  plan.grp_branch, plan.grp_ff, plan.grp_center, plan.branch_center, plan.shell_l,
+                                  plan.moments, ref, plan.lmax, plan.n_big, plan.table[0], plan.table[1], plan.table[2])
+        got = _host(Mtil)
+        if not np.allclose(got, ref, rtol=1e-12, atol=1e-13 * max(1.0, float(np.abs(ref).max()))):
+            raise AssertionError('DF12 device-translated moments differ from the host translation '
+                                 '(max abs diff %.3e)' % float(np.abs(got - ref).max()))
+    return Mtil
+
+
+def _device_columns(plan, sig, npp_arr, pp_group, stream, debug):
+    """
+    ``columns_fn`` of :func:`~pyfock.Integrals.df_algo12_helpers._plan_metadata` for the CUDA
+    driver: the near-field column decision, counts, cost estimates and column map of the CPU
+    builder, made on the device (``df_algo12_plan_cuda.pair_columns`` / ``column_map``) from the
+    dense primitive-pair branch list and the far-field mask that the Rys kernels read.  Those two
+    are built here, and the arrays uploaded for the decision are kept for the rest of the build.
+    Returns host counts and costs (bit-identical to the CPU's: integer sums) and the device map.
+    """
+    npairs = plan.pair_I.shape[0]
+    # Primitive-pair branches, flattened over the significant pairs: the mask the Rys kernels
+    # read.  ``ff_gpu`` is ``ff_eff`` (whose last row is near field everywhere, for the groups the
+    # profitability rule leaves in the near field) plus one row that is far field everywhere, for
+    # the primitive pairs the host pre-screen dropped.
+    nprim_pairs = np.zeros(npairs, dtype=np.int64)
+    a0 = plan.shell_off[plan.pair_I[sig]]
+    b0 = plan.shell_off[plan.pair_J[sig]]
+    nprim_pairs[sig] = plan.bfs_nprim[a0] * plan.bfs_nprim[b0]
+    plan.pp_off = np.zeros(npairs + 1, dtype=np.int64)
+    plan.pp_off[1:] = np.cumsum(nprim_pairs)
+    plan.ff_gpu = np.ascontiguousarray(
+        np.vstack([plan.ff_eff, np.ones((1, plan.ff_eff.shape[1]), dtype=np.bool_)]))
+    plan.pp_branch = _pp_branch_dense(sig, plan.pair_I, plan.pair_J, plan.shell_off,
+                                      plan.bfs_nprim, plan.bfs_expnts, plan.bfs_coords,
+                                      pp_group, plan.grp_branch_eff, plan.pp_off,
+                                      plan.ff_eff.shape[0])
+    plan.aux_nprim_shell = np.ascontiguousarray(plan.aux_nprim[plan.aux_off], dtype=np.int64)
+    plan.pair_nprim = np.ascontiguousarray(plan.bfs_nprim[plan.shell_off[plan.pair_I]]
+                                           * plan.bfs_nprim[plan.shell_off[plan.pair_J]], dtype=np.int64)
+    nb_stream = cuda.external_stream(stream.ptr)
+    view = lambda a: cuda.as_cuda_array(a, sync=False)  # noqa: E731
+    names = ('pair_I', 'pair_J', 'shell_nbf', 'shell_l', 'Q_pair', 'Q_aux', 'aux_off', 'aux_nbf',
+             'aux_l', 'pp_off', 'pp_branch', 'ff_gpu', 'aux_nprim_shell', 'pair_nprim')
+    with stream:
+        dev = {name: cp.asarray(getattr(plan, name)) for name in names}
+        nb = {name: view(array) for name, array in dev.items()}
+        sig_d = cp.asarray(np.ascontiguousarray(sig, dtype=np.int64))
+        npp_d = cp.asarray(np.ascontiguousarray(npp_arr, dtype=np.int64))
+        ncols = cp.zeros(npairs, dtype=cp.int64)
+        ncols_all = cp.zeros(npairs, dtype=cp.int64)
+        cost = cp.zeros(npairs, dtype=cp.float64)
+        cost_all = cp.zeros(npairs, dtype=cp.float64)
+        max_roots = cp.zeros(npairs, dtype=cp.int64)
+        nshells = cp.zeros(npairs, dtype=cp.int64)
+        blocks = (sig.shape[0] * 32 + 127) // 128
+        if sig.shape[0]:
+            pair_columns[blocks, 128, nb_stream](
+                view(sig_d), nb['pair_I'], nb['pair_J'], nb['shell_nbf'], nb['shell_l'], nb['Q_pair'],
+                nb['Q_aux'], nb['aux_nbf'], nb['aux_l'], nb['aux_nprim_shell'], plan.threshold,
+                view(npp_d), nb['pp_off'], nb['pp_branch'], nb['ff_gpu'], view(ncols), view(ncols_all),
+                view(cost), view(cost_all), view(max_roots), view(nshells))
+        result = [_host(a) for a in (ncols, ncols_all, cost, cost_all, max_roots)]
+        col_off = np.zeros(npairs + 1, dtype=np.int64)
+        col_off[1:] = np.cumsum(result[0])
+        col_off_d = cp.asarray(col_off)
+        cols = cp.zeros(int(col_off[-1]), dtype=cp.int32)
+        if sig.shape[0] and cols.size:
+            column_map[blocks, 128, nb_stream](
+                view(sig_d), nb['Q_pair'], nb['Q_aux'], nb['aux_off'], nb['aux_nbf'], plan.threshold,
+                nb['pp_off'], nb['pp_branch'], nb['ff_gpu'], view(col_off_d), view(cols))
+        stream.synchronize()
+    plan.device_early = dict(dev, col_off=col_off_d, cols=cols, pair_nshells=nshells)
+    if debug:
+        ref = _pair_columns(sig, plan.pair_I, plan.pair_J, plan.shell_off, plan.shell_nbf, plan.shell_l,
+                            plan.bfs_nprim, plan.bfs_expnts, plan.bfs_coords, plan.Q_pair, plan.Q_aux,
+                            plan.aux_off, plan.aux_nbf, plan.aux_l, plan.aux_nprim, plan.threshold, npp_arr,
+                            pp_group, plan.grp_branch_eff, plan.ff_eff)
+        ref_cols = np.zeros(int(col_off[-1]), dtype=np.int32)
+        if sig.shape[0]:
+            _near_field_column_map(sig, plan.Q_pair, plan.Q_aux, plan.threshold, plan.aux_off, plan.aux_nbf,
+                                   plan.ngroups, plan.grp_branch_eff, plan.ff_eff, col_off, ref_cols)
+        if (not all(np.array_equal(got, want) for got, want in zip(result, ref))
+                or not np.array_equal(_host(cols), ref_cols)):
+            raise AssertionError('DF12 device column counts, costs or column map differ from the CPU builder')
+    return (*result, col_off, cols)
 
 
 def _check_batch(plan, batch):
@@ -290,48 +546,39 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
                                   'low_memory=True is a CPU-only option')
     # Honor producers on the caller's current stream before using another stream.
     cp.cuda.get_current_stream().synchronize()
+    stream = cp.cuda.get_current_stream() if cp_stream is None else cp_stream
+
+    def columns_fn(host_plan, sig, npp_arr, pp_group):
+        return _device_columns(host_plan, sig, npp_arr, pp_group, stream, debug)
+
+    def translate_fn(host_plan, gp, gg, g_branch, size):
+        return _device_translated_moments(host_plan, gp, gg, g_branch, size, stream, debug)
+
     host = _plan_metadata(basis, auxbasis, _host(sqrt_ints4c2e_diag), _host(sqrt_diag_ints2c2e),
-                          threshold, strict_schwarz, sao, max_memory_gb, options=options)
+                          threshold, strict_schwarz, sao, max_memory_gb, options=options,
+                          columns_fn=columns_fn, translate_fn=translate_fn)
     if max(host.shell_l.max(), host.aux_l.max()) > 6:
         raise ValueError('DF_algo=12 CUDA supports orbital and auxiliary shells through l=6')
     if max(host.n_pairs_total, host.naux, host.aux_off.size) > np.iinfo(np.int32).max:
         raise ValueError('DF_algo=12 CUDA item indices exceed int32 capacity')
     plan = DFAlgo12GPUPlan()
     plan.__dict__.update(host.__dict__)
+    early = plan.__dict__.pop('device_early')    # uploaded (or built) by _device_columns
     plan.device_id = cp.cuda.Device().id
-    plan.stream = cp.cuda.get_current_stream() if cp_stream is None else cp_stream
+    plan.stream = stream
     plan.nb_stream = cuda.external_stream(plan.stream.ptr)
     plan.debug = debug
     plan.peak_pool_used_bytes = plan.peak_pool_reserved_bytes = 0
     timings = dict(plan.timings)
+    t_prep = timer()
 
-    # Primitive-pair branches, flattened over the significant pairs: the mask the Rys kernels
-    # read.  ``ff_gpu`` is ``ff_eff`` (whose last row is near field everywhere, for the groups the
-    # profitability rule leaves in the near field) plus one row that is far field everywhere, for
-    # the primitive pairs the host pre-screen dropped.
-    npairs = plan.pair_I.shape[0]
-    nprim_pairs = np.zeros(npairs, dtype=np.int64)
-    a0 = plan.shell_off[plan.pair_I[plan.sig]]
-    b0 = plan.shell_off[plan.pair_J[plan.sig]]
-    nprim_pairs[plan.sig] = plan.bfs_nprim[a0] * plan.bfs_nprim[b0]
-    plan.pp_off = np.zeros(npairs + 1, dtype=np.int64)
-    plan.pp_off[1:] = np.cumsum(nprim_pairs)
-    plan.ff_gpu = np.ascontiguousarray(
-        np.vstack([plan.ff_eff, np.ones((1, plan.ff_eff.shape[1]), dtype=np.bool_)]))
-    plan.pp_branch = _pp_branch_dense(plan.sig, plan.pair_I, plan.pair_J, plan.shell_off,
-                                      plan.bfs_nprim, plan.bfs_expnts, plan.bfs_coords,
-                                      plan.pp_group, plan.grp_branch_eff, plan.pp_off,
-                                      plan.ff_eff.shape[0])
     # Global row index of every function pair of every significant shell pair.
+    npairs = plan.pair_I.shape[0]
     plan.row_off = np.zeros(npairs, dtype=np.int64)
     row_counts = np.zeros(npairs, dtype=np.int64)
     row_counts[plan.sig] = plan.pair_nrows[plan.sig]
     plan.row_off[:] = np.cumsum(row_counts) - row_counts
     plan.n_rows_total = int(row_counts.sum())
-    rows_all = np.column_stack((np.repeat(plan.sig, plan.pair_nrows[plan.sig]),
-                                np.arange(plan.n_rows_total)
-                                - np.repeat(plan.row_off[plan.sig], plan.pair_nrows[plan.sig])
-                                )).astype(np.int32)
     plan.aux_bf_shell = np.repeat(np.arange(plan.aux_off.size, dtype=np.int32), plan.aux_nbf)
     # Entries grouped by branch, so the gamma pass accumulates one moment vector per branch
     # instead of one fp64 atomic per (entry, LM).
@@ -339,6 +586,7 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
     plan.branch_entry_off = np.zeros(max(plan.n_branches, 1) + 1, dtype=np.int64)
     plan.branch_entry_off[1:] = np.cumsum(np.bincount(plan.entry_branch.astype(np.int64),
                                                       minlength=max(plan.n_branches, 1)))
+    t_prep = _add_time(timings, 'gpu_prep', t_prep)
 
     with plan.stream:
         names = ('bfs_coords', 'bfs_lmn', 'bfs_nprim', 'bfs_expnts', 'bf_coef',
@@ -355,10 +603,12 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
                  'atom_coords', 'atom_shell_off', 'atom_shells', 'atom_lmax', 'aux_mom',
                  'aux_bf_shell', 'ff', 'any_ff', 'sign_big',
                  'branch_entries', 'branch_entry_off')
-        plan.device = {name: cp.asarray(getattr(plan, name)) for name in names}
+        plan.device = {name: early[name] if name in early else cp.asarray(getattr(plan, name))
+                       for name in names}
+        for name in ('pair_nshells', 'aux_nprim_shell', 'pair_nprim'):
+            plan.device[name] = early[name]
         plan.device['entry_pair'] = plan.device['entry_pair'].astype(cp.int64)
         plan.device['entry_branch'] = plan.device['entry_branch'].astype(cp.int64)
-        plan.device['rows_all'] = cp.asarray(rows_all)
         # The real addition table has at most two non-zero LM per (lm, jk); store it slot-major
         # and zero-padded so the coupling kernels read it with two unconditional coalesced loads
         # instead of a dependent offset load and a data-dependent trip count.
@@ -381,6 +631,11 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
         plan.moment_bytes = plan.moments.nbytes
         plan.Mtil = np.zeros(0)
         plan.moments = np.zeros(0)
+        # the row list of the gamma pass's density weights, every significant pair
+        plan.device['rows_all'] = _device_rows(plan, cp.asarray(np.ascontiguousarray(plan.sig, dtype=np.int64)))
+        plan.nb['rows_all'] = cuda.as_cuda_array(plan.device['rows_all'], sync=False)
+        plan.stream.synchronize()
+        t_prep = _add_time(timings, 'upload', t_prep)
 
         plan.n_small = (plan.l_aux_max + 1) ** 2
         plan.n_irr = (plan.lmax + plan.l_aux_max + 1) ** 2
@@ -404,7 +659,7 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
 
         t0 = timer()
         plan.values = cp.zeros(plan.n_elements_cached, dtype=cp.float64)
-        plan.cached = _make_batch(plan, plan.work_build)
+        plan.cached = _make_batch(plan, plan.work_build, timings)
         direct = plan.work_iter[plan.pair_offset[plan.work_iter] < 0]
         plan.batches = []
         plan.temporary_elements = 0
@@ -419,21 +674,30 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
             begin, used = 0, 0
             for index, (p, size) in enumerate(zip(direct, sizes)):
                 if used + size > capacity:
-                    plan.batches.append(_make_batch(plan, direct[begin:index]))
+                    plan.batches.append(_make_batch(plan, direct[begin:index], timings))
                     plan.temporary_elements = max(plan.temporary_elements, int(used))
                     begin, used = index, 0
                 temporary_offsets[p] = used
                 used += int(size)
-            plan.batches.append(_make_batch(plan, direct[begin:]))
+            plan.batches.append(_make_batch(plan, direct[begin:], timings))
             plan.temporary_elements = max(plan.temporary_elements, used)
         plan.temporary_offsets = cp.asarray(temporary_offsets)
         plan.nb_temporary_offsets = cuda.as_cuda_array(plan.temporary_offsets, sync=False)
+        plan.stream.synchronize()
+        t1 = timer()
         _build_batch(plan, plan.cached, plan.device['pair_offset'], plan.values)
         plan.stream.synchronize()
+        _add_time(timings, 'kernels', t1)
         timings['near_field'] = timer() - t0
         timings['total'] = timings.get('metadata_total', 0.0) + timings['near_field']
         plan.timings = timings
         plan.memory_stats()
+        # The device work lists were sorted with temporary buffers (keys, unsorted items: ~40 bytes
+        # per item, 1.6 GB at 76 waters).  CuPy keeps freed blocks in the arena of the stream that
+        # allocated them, where allocations on other streams cannot reuse them; on a WDDM device a
+        # full card then pages instead of failing, and the GPU work that follows the build ran
+        # several times slower.  Return the free blocks of the plan stream's arena to the device.
+        cp.get_default_memory_pool().free_all_blocks(stream=plan.stream)
     return plan
 
 

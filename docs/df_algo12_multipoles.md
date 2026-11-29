@@ -352,3 +352,59 @@ contraction takes 29.3 s instead of 19.1 s. The fitting coefficients cost one so
 already fitted this density; refitted with the plan, where the previous gradient made a full
 three-center pass, they take 9.8 s. The forces differ from the previous gradient's by at most
 2.8e-5 Ha/Bohr, which is the strict-cut-off term discussed above.
+
+## 8. The CUDA driver: what runs where
+
+`Integrals.df_algo12_helpers_cupy.build_plan_cupy` builds the same plan as the CPU (`_plan_metadata`), but
+the parts of it that scale with the number of near-field `(pair, auxiliary shell)` combinations run on the
+device, through two hooks of `_plan_metadata` that the CPU path leaves unset:
+
+* `columns_fn` (`df_algo12_helpers_cupy._device_columns`): the near-field column decision (Schwarz bound and
+  "at least one primitive pair of the shell pair is not far field for the shell", read from the dense
+  primitive-pair branch list and the far-field mask the Rys kernels use), the column counts, the Rys cost
+  estimates, the largest root count and the column map, one warp per significant pair
+  (`df_algo12_plan_cuda.pair_columns`, `column_map`). The cost estimates are sums of integers, exact in fp64,
+  so the warp reduction's order cannot change them, and the column map never exists on the host.
+* `translate_fn` (`_device_translated_moments`): the branch-centred row moments `Mtil` from the group moments
+  (`translate_entries`, one block per entry; the real addition table is read inverted, per output `LM` the
+  `(lm, jk, A)` that feed it, so every output element belongs to one thread). Only the group moments are
+  uploaded; `Mtil` is about twenty times larger. The values equal the host translation up to the summation
+  order.
+
+The work lists of the Rys kernels then come from the device column map as well: the item triples
+(`batch_items`: a column that is the first function of its shell starts an item), their sort by kernel class
+and decreasing primitive count (`item_keys` and `cp.sort`, with the item index appended to the key, which
+gives exactly the order of the stable host sort) and the `(pair, row)` lists of the `J` pass (`batch_rows`).
+With `debug=True` every one of these (counts, costs, column map, items, class ranges, row lists, translated
+moments) is compared with the host functions. The sort's temporary buffers (about 40 bytes per item) are
+returned to the device at the end of the build: CuPy keeps freed blocks in the arena of the stream that
+allocated them, and on a 12 GB WDDM card the work after the build otherwise paged instead of failing.
+
+On the CPU side the metadata no longer touches the dead shell pairs (the per-group geometry and the
+effective-branch arrays are allocated zeroed and only the significant rows are written), and the
+profitability rule counts each group's far-field functions from the per-branch totals and the Schwarz prefix
+of the shells sorted by bound, instead of looping over every auxiliary shell (`_group_far_field_sorted`,
+identical result).
+
+The fitting coefficients of every SCF iteration on the GPU come from a Cholesky factor of the metric built
+once per SCF (cuSOLVER `potrf`; `DFT_Helper_Coulomb.metric_cholesky_cupy`) and two triangular solves
+(`metric_solve_cupy`), instead of an LU factorization of the whole metric in every iteration.
+
+76 waters, def2-SVP / def2-universal-jfit, RTX 5070 with 4 i9 threads (`benchmarks_tests/df_gpu_water`):
+
+| step (s) | before | after |
+|---|---|---|
+| metadata (host; columns and translation on the device after) | 0.62 | 0.21 |
+| uploads | 0.11 | 0.01 |
+| item triples | 0.76 | 0.04 |
+| grouping by kernel class | 0.81 | 0.06 |
+| row lists | 0.07 | 0.001 |
+| Rys kernels (near-field blocks) | 1.03 | 1.01 |
+| **plan build** | **3.50** | **1.36** |
+| fitting coefficients over the SCF (17 iterations) | 7.28 | 0.13 + 0.25 (factorization) |
+
+On an A100 node with 4 Xeon E5-2650 v4 cores the plan build of 139 waters (nao 3475, naux 11815) went from
+17.8 s to 2.2 s: host metadata 5.9 -> 0.85 s (columns 3.3 -> 0.11 s on the device, translation 1.07 -> 0.05 s on
+the device, profitability 0.59 -> 0.07 s, geometry 0.65 -> 0.39 s) and near-field step 10.1 -> 1.3 s (the Rys
+kernels are 1.2 s of it). The fitting coefficients over that SCF (15 iterations) went from 2.34 s to 0.07 s plus
+0.07 s for the factorization.

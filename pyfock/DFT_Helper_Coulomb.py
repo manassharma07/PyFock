@@ -752,10 +752,25 @@ def density_fitting_prelims_for_DFT_development(mol, basis, auxbasis, dftObj, T,
     print('Three-centered two electron evaluation done!', flush=True)
 
 
+    if cholesky and getattr(ints3c2e, 'exchange', None) is not None:
+        # RI-HF rows of DF_algo=11 are orthonormalized in the fit metric: the fitting
+        # coefficients are gamma itself and no solve with the metric is needed.
+        cholesky = False
     if cholesky:
         startDF_cholesky = timer()
         if use_gpu:
-            cho_decomp_ints2c2e = scipy.linalg.cho_factor(cp.asnumpy(ints2c2e))
+            # Factor once on the device (cuSOLVER potrf); every iteration then needs only two
+            # triangular solves instead of an LU factorization of the whole metric.
+            cho_decomp_ints2c2e = metric_cholesky_cupy(ints2c2e)
+            cp.cuda.get_current_stream().synchronize()
+            if cho_decomp_ints2c2e is None:
+                print('Warning: the Cholesky factorization of the two-centered two-electron integrals failed on the GPU '
+                      '(the metric is not numerically positive definite); the fitting coefficients are obtained with an '
+                      'LU factorization in every iteration instead.', flush=True)
+            elif DF_algo in (10, 11, 12) and not rihf:
+                # The SCF needs only the factor from here on (no RI exchange); keeping the naux x naux
+                # metric as well would double the device memory of the fit.
+                ints2c2e = None
         else:
             cho_decomp_ints2c2e = scipy.linalg.cho_factor(ints2c2e)
         durationDF_cholesky = timer() - startDF_cholesky
@@ -887,12 +902,10 @@ def Jmat_from_density_fitting(dmat, DF_algo, cholesky, cho_decomp_ints2c2e, df_c
         durationDF_gamma += timer() - startDF_gamma
         startDF_coeff = timer()
         with threadpool_limits(limits=ncores, user_api='blas'):
-            if not cholesky:
-                if not use_gpu:
-                    df_coeff = scipy.linalg.solve(ints2c2e, gamma_alpha, overwrite_a=False, overwrite_b=False)
-                else:
-                    df_coeff = cp.linalg.solve(ints2c2e, gamma_alpha)
-                    cp.cuda.get_current_stream().synchronize()
+            if use_gpu:
+                df_coeff = _fit_coefficients_cupy(gamma_alpha, ints2c2e, cholesky, cho_decomp_ints2c2e)
+            elif not cholesky:
+                df_coeff = scipy.linalg.solve(ints2c2e, gamma_alpha, overwrite_a=False, overwrite_b=False)
             else:
                 df_coeff = scipy.linalg.cho_solve(cho_decomp_ints2c2e, gamma_alpha, overwrite_b=False, check_finite=True)
         durationDF_coeff += timer() - startDF_coeff
@@ -950,8 +963,7 @@ def Jmat_from_density_fitting(dmat, DF_algo, cholesky, cho_decomp_ints2c2e, df_c
             startDF_coeff = timer()
             with threadpool_limits(limits=ncores, user_api='blas'):
                 if use_gpu:
-                    df_coeff = cp.linalg.solve(ints2c2e, gamma_alpha)
-                    cp.cuda.get_current_stream().synchronize()
+                    df_coeff = _fit_coefficients_cupy(gamma_alpha, ints2c2e, cholesky, cho_decomp_ints2c2e)
                 elif not cholesky:
                     df_coeff = scipy.linalg.solve(ints2c2e, gamma_alpha, overwrite_a=False, overwrite_b=False)
                 else:
@@ -975,8 +987,7 @@ def Jmat_from_density_fitting(dmat, DF_algo, cholesky, cho_decomp_ints2c2e, df_c
         startDF_coeff = timer()
         with threadpool_limits(limits=ncores, user_api='blas'):
             if use_gpu:
-                df_coeff = cp.linalg.solve(ints2c2e, gamma_alpha)
-                cp.cuda.get_current_stream().synchronize()
+                df_coeff = _fit_coefficients_cupy(gamma_alpha, ints2c2e, cholesky, cho_decomp_ints2c2e)
             elif not cholesky:
                 df_coeff = scipy.linalg.solve(ints2c2e, gamma_alpha, overwrite_a=False, overwrite_b=False)
             else:
@@ -1001,6 +1012,43 @@ def Jmat_from_density_fitting(dmat, DF_algo, cholesky, cho_decomp_ints2c2e, df_c
         cp.cuda.Device(0).use()
         cp._default_memory_pool.free_all_blocks()
     return J, durationDF, durationDF_coeff, durationDF_gamma, durationDF_Jtri, Ecoul_temp
+
+
+def metric_cholesky_cupy(metric):
+    """
+    Cholesky factor of the fit metric on the device, for :func:`metric_solve_cupy`.
+
+    Returns ``U`` with ``metric = U^T U``, or None when the metric is not numerically positive
+    definite (the caller then solves with an LU factorization). cuSOLVER's ``potrf`` (via
+    ``cupy.linalg.cholesky``) returns the lower factor ``L`` in row-major order; its transpose
+    ``U = L^T`` is the same memory in column-major order, which is the layout cuBLAS ``trsm``
+    reads, so the solves in every SCF iteration never copy the factor.
+    """
+    try:
+        with cupyx.errstate(linalg='raise'):
+            L = cp.linalg.cholesky(metric)
+    except np.linalg.LinAlgError:
+        return None
+    if not bool(cp.isfinite(L.diagonal()).all()):
+        return None
+    return L.T
+
+
+def metric_solve_cupy(U, b):
+    """Solve ``metric x = b`` (CuPy) with ``metric = U^T U`` from :func:`metric_cholesky_cupy`."""
+    from cupyx.scipy.linalg import solve_triangular
+    y = solve_triangular(U, b, trans='T', lower=False)
+    return solve_triangular(U, y, trans='N', lower=False, overwrite_b=True)
+
+
+def _fit_coefficients_cupy(gamma_alpha, ints2c2e, cholesky, cho_decomp_ints2c2e):
+    """Fitting coefficients ``c = metric^-1 gamma`` on the device, synchronized (for the timers)."""
+    if cholesky and cho_decomp_ints2c2e is not None:
+        df_coeff = metric_solve_cupy(cho_decomp_ints2c2e, cp.asarray(gamma_alpha, dtype=cp.float64))
+    else:
+        df_coeff = cp.linalg.solve(ints2c2e, gamma_alpha)
+    cp.cuda.get_current_stream().synchronize()
+    return df_coeff
 
 
 def _pseudo_cartesian_metric_diagonal(auxbasis, metric_sph, sph2cart_pseudo):

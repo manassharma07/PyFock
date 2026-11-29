@@ -32,6 +32,9 @@ def nuc_mat_symm_cupy(basis, mol, slice=None, cp_stream=None, sqrt_ints4c2e_diag
 
     #We convert the required properties to numpy arrays as this is what Numba likes.
     upload_stream = cp.cuda.get_current_stream()  # the stream the uploads below are issued on
+    boys_table = cp.asarray(TABLE)  # Taylor table of the Boys function (global memory, see _taylor_table)
+    boys_coef = cp.asarray(_taylor_coefficients())
+    vlri_table = cp.asarray(_vlri_coefficients())
     bfs_coords = cp.array([basis.bfs_coords])
     bfs_contr_prim_norms = cp.array([basis.bfs_contr_prim_norms])
     bfs_lmn = cp.array([basis.bfs_lmn])
@@ -46,14 +49,19 @@ def nuc_mat_symm_cupy(basis, mol, slice=None, cp_stream=None, sqrt_ints4c2e_diag
     #that the second dimension is that of the largest list. So that
     #it can accomadate all the lists.
     maxnprim = max(basis.bfs_nprim)
-    bfs_coeffs = cp.zeros([basis.bfs_nao, maxnprim])
-    bfs_expnts = cp.zeros([basis.bfs_nao, maxnprim])
-    bfs_prim_norms = cp.zeros([basis.bfs_nao, maxnprim])
+    # Filled on the host and uploaded once: assigning device array elements one by one costs one
+    # host-to-device transfer per element.
+    bfs_coeffs = np.zeros([basis.bfs_nao, maxnprim])
+    bfs_expnts = np.zeros([basis.bfs_nao, maxnprim])
+    bfs_prim_norms = np.zeros([basis.bfs_nao, maxnprim])
     for i in range(basis.bfs_nao):
         for j in range(basis.bfs_nprim[i]):
             bfs_coeffs[i,j] = basis.bfs_coeffs[i][j]
             bfs_expnts[i,j] = basis.bfs_expnts[i][j]
             bfs_prim_norms[i,j] = basis.bfs_prim_norms[i][j]
+    bfs_coeffs = cp.asarray(bfs_coeffs)
+    bfs_expnts = cp.asarray(bfs_expnts)
+    bfs_prim_norms = cp.asarray(bfs_prim_norms)
         
 
 
@@ -118,7 +126,7 @@ def nuc_mat_symm_cupy(basis, mol, slice=None, cp_stream=None, sqrt_ints4c2e_diag
     thread_x = 32
     thread_y = 32
     blocks_per_grid = ((num_rows + (thread_x - 1))//thread_x, (num_cols + (thread_y - 1))//thread_y) 
-    nuc_mat_symm_internal_cuda[blocks_per_grid, (thread_x, thread_y), nb_stream](bfs_coords[0], bfs_contr_prim_norms[0], bfs_lmn[0], bfs_nprim[0], bfs_coeffs, bfs_prim_norms, bfs_expnts, a, b, c, d, Z[0], coordsBohrs[0], natoms, lower_tri, upper_tri, both_tri_symm, both_tri_nonsymm, sqrt_ints4c2e_diag, isSchwarz, V)
+    nuc_mat_symm_internal_cuda[blocks_per_grid, (thread_x, thread_y), nb_stream](bfs_coords[0], bfs_contr_prim_norms[0], bfs_lmn[0], bfs_nprim[0], bfs_coeffs, bfs_prim_norms, bfs_expnts, a, b, c, d, Z[0], coordsBohrs[0], natoms, lower_tri, upper_tri, both_tri_symm, both_tri_nonsymm, sqrt_ints4c2e_diag, isSchwarz, boys_table, boys_coef, vlri_table, V)
     if both_tri_symm:
         thread_x = 32
         thread_y = 32
@@ -295,8 +303,80 @@ def Fboys(m, T, hyp0minus_):
     # return hyp1f1_(m, -T) / (2*m+1)
     return hyp1f1_new(m, -T, hyp0minus_) / (2*m+1)
 
+
+@cuda.jit(fastmath=True, cache=True, device=True)
+def _taylor_table(a, z, table):
+    """:func:`taylor_cuda` with the table in global memory: the threads of a warp read different
+    entries, which constant memory serializes and the global-memory caches do not."""
+    z0 = int(round(z))
+    zi = z0 + 50
+    ai = a
+    return (a + 0.5)*(z - z0)**15*table[ai + 15, zi]/(1307674368000.0*a + 20268952704000.0) + (a + 0.5)*(z - z0)**14*table[ai + 14, zi]/(87178291200.0*a + 1264085222400.0) + (a + 0.5)*(z - z0)**13*table[ai + 13, zi]/(6227020800.0*a + 84064780800.0) + (a + 0.5)*(z - z0)**12*table[ai + 12, zi]/(479001600.0*a + 5987520000.0) + (a + 0.5)*(z - z0)**11*table[ai + 11, zi]/(39916800.0*a + 459043200.0) + (a + 0.5)*(z - z0)**10*table[ai + 10, zi]/(3628800.0*a + 38102400.0) + (a + 0.5)*(z - z0)**9*table[ai + 9, zi]/(362880.0*a + 3447360.0) + (a + 0.5)*(z - z0)**8*table[ai + 8, zi]/(40320.0*a + 342720.0) + (a + 0.5)*(z - z0)**7*table[ai + 7, zi]/(5040.0*a + 37800.0) + (a + 0.5)*(z - z0)**6*table[ai + 6, zi]/(720.0*a + 4680.0) + (a + 0.5)*(z - z0)**5*table[ai + 5, zi]/(120.0*a + 660.0) + (a + 0.5)*(z - z0)**4*table[ai + 4, zi]/(24.0*a + 108.0) + (a + 0.5)*(z - z0)**3*table[ai + 3, zi]/(6.0*a + 21.0) + (a + 0.5)*(z - z0)**2*table[ai + 2, zi]/(2.0*a + 5.0) + (a + 0.5)*(z - z0)*table[ai + 1, zi]/(a + 1.5) + table[ai, zi]
+
+
+def _taylor_coefficients():
+    """``coef[a, k] = (a + 1/2) / (k! (a + k + 1/2))``: the factors of the Taylor series of
+    :func:`taylor_cuda` (``coef[a, 0] = 1``), for its Horner form in :func:`_boys_orders`."""
+    coef = np.ones((TABLE.shape[0], 16))
+    for a in range(TABLE.shape[0]):
+        for k in range(1, 16):
+            coef[a, k] = (a + 0.5) / (math.factorial(k) * (a + k + 0.5))
+    return coef
+
+
+@cuda.jit(fastmath=True, cache=True, device=True)
+def _boys_orders(T, hyp0minus_, nmax, table, coef, F):
+    """
+    ``F[m]``, the Boys functions of ``Fboys(m, T, hyp0minus_)``, for ``m = 0..nmax``, without
+    evaluating each order on its own.  In the Taylor range (``T <= 25``) the series of the highest
+    order is summed in Horner form and the lower orders follow from the downward recursion
+    ``F_{m-1} = (2 T F_m + e^-T) / (2m - 1)`` (stable, exact up to rounding); above it the upward
+    recursion of :func:`hyp1f1_new` (the same as the CPU's ``integral_helpers.hyp1f1_``) runs once
+    for all orders instead of once per order.
+    """
+    z = -T
+    if z < -25.0:
+        result = hyp0minus_
+        F[0] = result
+        ez = math.exp(z)
+        for k in range(1, nmax + 1):
+            result = ((2*k+1) * result - ez) / (-2*z)
+            F[k] = result / (2*k+1)
+    else:
+        z0 = int(round(z))
+        zi = z0 + 50
+        dz = z - z0
+        s = table[nmax + 15, zi] * coef[nmax, 15]
+        for k in range(14, 0, -1):
+            s = s * dz + table[nmax + k, zi] * coef[nmax, k]
+        s = s * dz + table[nmax, zi]
+        F[nmax] = s / (2*nmax+1)
+        if nmax > 0:
+            ez = math.exp(z)
+            for m in range(nmax, 0, -1):
+                F[m-1] = (2.0 * T * F[m] + ez) / (2*m - 1)
+
+def _vlri_coefficients():
+    """``vtab[l, r, i] = (-1)^(l+i) l! / (r! i! (l-2r-2i)!)``, the integer factor of :func:`vlriPartial`
+    (zero where ``l - 2r - 2i < 0``), so the kernel does not rebuild it from factorials for every term."""
+    vtab = np.zeros((15, 8, 8))
+    for l in range(15):
+        for r in range(8):
+            for i in range(8):
+                k = l - 2 * r - 2 * i
+                if k >= 0:
+                    vtab[l, r, i] = (-1) ** (l + i) * math.factorial(l) / (math.factorial(r) * math.factorial(i) * math.factorial(k))
+    return vtab
+
+
+@cuda.jit(fastmath=True, cache=True, device=True)
+def _vlri(Ci, l, r, i, vtab):
+    """:func:`vlriPartial` from the coefficient table of :func:`_vlri_coefficients`."""
+    return vtab[l, r, i] * Ci**(l - 2*r - 2*i)
+
+
 @cuda.jit(fastmath=True, cache=True, max_registers=50)#(device=True)
-def nuc_mat_symm_internal_cuda(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts, start_row, end_row, start_col, end_col, Z, coordsMol, natoms, lower_tri, upper_tri, both_tri_symm, both_tri_nonsymm, sqrt_ints4c2e_diag, isSchwarz, out):
+def nuc_mat_symm_internal_cuda(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts, start_row, end_row, start_col, end_col, Z, coordsMol, natoms, lower_tri, upper_tri, both_tri_symm, both_tri_nonsymm, sqrt_ints4c2e_diag, isSchwarz, boys_table, boys_coef, vtab, out):
     # This function calculates the nuclear potential matrix and uses the symmetry property to only calculate half-ish the elements
     # and get the remaining half by symmetry.
     # The reason we need this extra function is because we want the callable function to be simple and not require so many 
@@ -434,23 +514,23 @@ def nuc_mat_symm_internal_cuda(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_np
                             #print(fac1)
                             sum_Vl = 0.0
 
-                            for li in range(la+lb+ma+mb+na+nb + 3):
-                                F_[li] = Fboys(li,temp_gamma_sum_PCsq, hyp0minus_) 
+                            # orders 0..la+lb+ma+mb+na+nb: the largest index the sums below read
+                            _boys_orders(temp_gamma_sum_PCsq, hyp0minus_, la+lb+ma+mb+na+nb, boys_table, boys_coef, F_)
                             
                             for m in range(0,ma+mb+1):
                                 for s in range(0, int(m/2)+1):
                                     for j1 in range(0, int((m-2*s)/2)+1):
-                                        vmsj[m,s,j1] = vlriPartial(PC[1],m,s,j1)*epsilonl[s+j1]*facm[m]
+                                        vmsj[m,s,j1] = _vlri(PC[1],m,s,j1,vtab)*epsilonl[s+j1]*facm[m]
                             for n in range(0,na+nb+1):
                                 for t in range(0, int(n/2)+1):
                                     for k in range(0, int((n-2*t)/2)+1):
-                                        vntk[n,t,k] = vlriPartial(PC[2],n,t,k)*epsilonl[t+k]*facn[n]
+                                        vntk[n,t,k] = _vlri(PC[2],n,t,k,vtab)*epsilonl[t+k]*facn[n]
                             
                             for l in range(0,la+lb+1):
                                 for r in range(0, int(l/2)+1):
                                     for i1 in range(0, int((l-2*r)/2)+1):
                                         # v_lri = vlriPartial(PC[0],l,r,i1)*epsilon**(r+i1)*facl[l]
-                                        v_lri = vlriPartial(PC[0],l,r,i1)*epsilonl[r+i1]*facl[l]
+                                        v_lri = _vlri(PC[0],l,r,i1,vtab)*epsilonl[r+i1]*facl[l]
                                         sum_Vm = 0.0
                                         for m in range(0,ma+mb+1):
                                             for s in range(0, int(m/2)+1):
