@@ -4,11 +4,14 @@ GPU-only full-calculation cases belong here. They use the same `molecule.xyz`,
 `input.py`, executable `test`, and `output.ref.txt` layout as the CPU suites. Their
 local `test` definition sets `device` to `"gpu"`.
 
-Every case runs `XC_algo = 3`, the GPU default and the only algorithm the GPU
-branch should be tested with; algorithm 2 is obsolete on the GPU. The references
-are CPU outputs of the same calculation, and the CPU has only its own XC driver,
-so a reference is unaffected by that choice: the case asserts that the GPU-native
-XC algorithm reproduces the CPU to the stated tolerance.
+The cases run `XC_algo = 3`, the previous GPU default (fixed batches,
+`Integrals.eval_xc_3_cupy`), except `h2o_pbe_cao_svp_xc4_df_algo_11`, which runs
+the current default `XC_algo = 4` (the compact leaves of the CPU algorithm 3,
+batched GEMMs; `Integrals.eval_xc_4_cupy`) on the same calculation; algorithm 2 is
+obsolete on the GPU. The references are CPU outputs of the same calculation, and
+the CPU has only its own XC driver, so a reference is unaffected by that choice:
+the case asserts that the GPU-native XC algorithm reproduces the CPU to the stated
+tolerance.
 
 The CH4/def2-QZVP cases test algorithm 11 in CAO and SAO, plus
 algorithm 11 with no cached integrals. The total-energy tolerance is 1e-8

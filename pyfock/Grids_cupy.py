@@ -12,12 +12,16 @@ The three steps of a grid build run on the device:
    (the single-atom grids of :func:`pyfock.Grids.single_atom_grid`, which are cached on the host) cross
    the bus. The molecular point set is built on the device by a gather from that pool, so nothing of
    size N is transferred or allocated on the host.
-2. **Becke partitioning** (:func:`becke_partition_weights_cupy`): a CUDA kernel that mirrors the all-pairs
-   Numba CPU kernel (``becke_partition_weights(..., screening=False)``) pair for pair, one thread per grid
-   point; the screened CPU default agrees with both to its tolerance. Every thread keeps the distances to all atoms
-   and their unnormalised cell functions in local memory, so the kernel is compiled for the few numbers
-   of atoms in ``_MAX_ATOMS_VARIANTS`` and the smallest variant that fits the molecule is launched.
-   This step dominates the cost of a build (N_points x N_atoms^2).
+2. **Becke partitioning** (:func:`becke_partition_weights_cupy`): one thread per grid point. By default the
+   CUDA port of the screened CPU kernel (``becke_partition_weights(..., screening=True)``): the cell functions
+   of the point's own atom and of its nearest atoms are evaluated in full, every other atom is first bounded
+   by its factors with the eight nearest atoms and dropped when the bound cannot change the normalisation
+   beyond ``PARTITION_SCREENING_TOL``, so the cost per point is N_atoms times the number of atoms around it.
+   The distances of a point to all atoms are kept in per-thread local memory for up to ``MAX_GPU_ATOMS``
+   atoms (variants compiled for 32, 128, 512 and 2048 atoms, the smallest that fits is launched) and
+   recomputed beyond that, so there is no limit on the size of the molecule. ``screening=False`` launches the
+   all-pairs kernel that mirrors ``becke_partition_weights(..., screening=False)`` pair for pair
+   (N_points x N_atoms^2, at most ``MAX_GPU_ATOMS`` atoms).
 3. **Box grouping** (:func:`box_grouping_order_cupy`): the same 1.2 Bohr boxes as the host path, ordered
    by a stable device sort.
 
@@ -148,16 +152,189 @@ _MAX_ATOMS_VARIANTS = ((32, _becke_kernel_32), (128, _becke_kernel_128),
 THREADS_PER_BLOCK = 128
 """Threads per block of the partition kernels (the kernel is insensitive to this between 32 and 256)."""
 
+SCREENING_MIN_ATOMS = 64
+"""Smallest molecule for which the screened partitioning is used on the GPU: below it the all-pairs kernel is
+cheaper (the screening evaluates the cell functions of the point's atom and of eight probes and bounds every
+other atom, which for a few dozen atoms is more work than all pairs). The two agree to the screening tolerance."""
+
 MAX_GPU_ATOMS = _MAX_ATOMS_VARIANTS[-1][0]
-"""Largest number of atoms the CUDA partition kernels are compiled for."""
+"""Largest number of atoms of the partition kernels that keep the distances to all atoms in per-thread local
+memory. Larger molecules use the screened kernel that recomputes the distances (there is no limit)."""
 
 
 def _select_becke_kernel(natm):
     for max_atoms, kernel in _MAX_ATOMS_VARIANTS:
         if natm <= max_atoms:
             return kernel
-    raise GridsGPUError('The GPU grid kernels are compiled for at most ' + str(MAX_GPU_ATOMS)
-                        + ' atoms, this molecule has ' + str(natm) + '.')
+    raise GridsGPUError('The all-pairs GPU partition kernels are compiled for at most ' + str(MAX_GPU_ATOMS)
+                        + ' atoms, this molecule has ' + str(natm) + ' (the screened partitioning has no limit).')
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Screened Becke partitioning (the CPU default of pyfock.Grids.becke_partition_weights, screening=True)
+# ---------------------------------------------------------------------------------------------------------------
+@cuda.jit(device=True, inline=True)
+def _cell_stored(c, d, inv_dist, a_cb, natm):
+    # Becke cell function P_c = prod_b s(nu_cb) from the stored distances d[b] of the point to the atoms. The
+    # diagonal inv_dist[c, c] = 0, a_cb[c, c] = -1 makes the b == c factor exactly 1, as on the CPU.
+    dc = d[c]
+    p = 1.0
+    for b in range(natm):
+        g = (dc - d[b]) * inv_dist[c, b]
+        g += a_cb[c, b] * (1.0 - g * g)
+        g = (3.0 - g * g) * g * 0.5
+        g = (3.0 - g * g) * g * 0.5
+        g = (3.0 - g * g) * g * 0.5
+        p *= 0.5 * (1.0 - g)
+    return p
+
+
+@cuda.jit(device=True, inline=True)
+def _dist(x, y, z, atm_coords, k):
+    dx = x - atm_coords[k, 0]
+    dy = y - atm_coords[k, 1]
+    dz = z - atm_coords[k, 2]
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+@cuda.jit(device=True, inline=True)
+def _cell_onfly(c, dc, x, y, z, atm_coords, inv_dist, a_cb, natm):
+    # _cell_stored with the distances recomputed (no per-thread array of natm elements)
+    p = 1.0
+    for b in range(natm):
+        g = (dc - _dist(x, y, z, atm_coords, b)) * inv_dist[c, b]
+        g += a_cb[c, b] * (1.0 - g * g)
+        g = (3.0 - g * g) * g * 0.5
+        g = (3.0 - g * g) * g * 0.5
+        g = (3.0 - g * g) * g * 0.5
+        p *= 0.5 * (1.0 - g)
+    return p
+
+
+@cuda.jit(device=True, inline=True)
+def _probe_factor(dc, db, inv_cb, a):
+    g = (dc - db) * inv_cb
+    g += a * (1.0 - g * g)
+    g = (3.0 - g * g) * g * 0.5
+    g = (3.0 - g * g) * g * 0.5
+    g = (3.0 - g * g) * g * 0.5
+    return 0.5 * (1.0 - g)
+
+
+@cuda.jit(device=True, inline=True)
+def _becke_screened_point(p, coords, atom_idx, atm_coords, inv_dist, a_cb, nprobe, tol, stored, d, probe, pdist, out):
+    # The screened Becke factor P_A(r) / Z(r) of one point, as pyfock.Grids._becke_weight_screened:
+    # 1. the nearest atom N bounds Z >= P_A + P_N; a point with P_A <= tol Z lies deep in another cell and that
+    #    bound is returned;
+    # 2. otherwise the cell functions of the nprobe nearest atoms are added in full, and every other atom c gets
+    #    the upper bound q_c = prod_{probes b} s(nu_cb) >= P_c; atoms with q_c < tol / natm Z are dropped, the
+    #    rest are added in full.
+    # With ``stored`` the distances to all atoms are kept in ``d`` (natm elements), otherwise recomputed.
+    natm = atm_coords.shape[0]
+    x = coords[p, 0]
+    y = coords[p, 1]
+    z = coords[p, 2]
+    A = atom_idx[p]
+    for k in range(nprobe):
+        pdist[k] = 1.0e300
+        probe[k] = -1
+    for k in range(natm):
+        dk = _dist(x, y, z, atm_coords, k)
+        if stored:
+            d[k] = dk
+        if dk < pdist[nprobe - 1]:
+            j = nprobe - 1
+            while j > 0 and pdist[j - 1] > dk:
+                pdist[j] = pdist[j - 1]
+                probe[j] = probe[j - 1]
+                j -= 1
+            pdist[j] = dk
+            probe[j] = k
+    dA = _dist(x, y, z, atm_coords, A)
+    if stored:
+        PA = _cell_stored(A, d, inv_dist, a_cb, natm)
+    else:
+        PA = _cell_onfly(A, dA, x, y, z, atm_coords, inv_dist, a_cb, natm)
+    N = probe[0]
+    Z = PA
+    if N != A:
+        if stored:
+            Z += _cell_stored(N, d, inv_dist, a_cb, natm)
+        else:
+            Z += _cell_onfly(N, pdist[0], x, y, z, atm_coords, inv_dist, a_cb, natm)
+        if PA <= tol * Z:
+            out[p] = PA / Z
+            return
+    for ip in range(1, nprobe):
+        c = probe[ip]
+        if c != A:
+            if stored:
+                Z += _cell_stored(c, d, inv_dist, a_cb, natm)
+            else:
+                Z += _cell_onfly(c, pdist[ip], x, y, z, atm_coords, inv_dist, a_cb, natm)
+    threshold = tol / natm * Z
+    for c in range(natm):
+        if c == A:
+            continue
+        is_probe = False
+        for ip in range(nprobe):
+            if probe[ip] == c:
+                is_probe = True
+        if is_probe:
+            continue
+        if stored:
+            dc = d[c]
+        else:
+            dc = _dist(x, y, z, atm_coords, c)
+        q = 1.0
+        for ip in range(nprobe):
+            b = probe[ip]
+            q *= _probe_factor(dc, pdist[ip], inv_dist[c, b], a_cb[c, b])
+        if q >= threshold:
+            if stored:
+                Z += _cell_stored(c, d, inv_dist, a_cb, natm)
+            else:
+                Z += _cell_onfly(c, dc, x, y, z, atm_coords, inv_dist, a_cb, natm)
+    out[p] = PA / Z
+
+
+_MAX_PROBES = 16
+
+
+def _make_screened_kernel(max_atoms):
+    if max_atoms is None:
+        @cuda.jit(cache=True)
+        def kernel(coords, atom_idx, atm_coords, inv_dist, a_cb, nprobe, tol, out):
+            p = cuda.grid(1)
+            probe = cuda.local.array(_MAX_PROBES, numba.int64)
+            pdist = cuda.local.array(_MAX_PROBES, numba.float64)
+            if p < coords.shape[0]:
+                _becke_screened_point(p, coords, atom_idx, atm_coords, inv_dist, a_cb, nprobe, tol, False, pdist,
+                                      probe, pdist, out)
+        return kernel
+
+    @cuda.jit(cache=True)
+    def kernel(coords, atom_idx, atm_coords, inv_dist, a_cb, nprobe, tol, out):
+        p = cuda.grid(1)
+        d = cuda.local.array(max_atoms, numba.float64)
+        probe = cuda.local.array(_MAX_PROBES, numba.int64)
+        pdist = cuda.local.array(_MAX_PROBES, numba.float64)
+        if p < coords.shape[0]:
+            _becke_screened_point(p, coords, atom_idx, atm_coords, inv_dist, a_cb, nprobe, tol, True, d, probe,
+                                  pdist, out)
+    return kernel
+
+
+# (number of atoms the kernel stores distances for, kernel); beyond the last, the distances are recomputed
+_SCREENED_VARIANTS = tuple((n, _make_screened_kernel(n)) for n in (32, 128, 512, 2048))
+_SCREENED_ONFLY = _make_screened_kernel(None)
+
+
+def _select_screened_kernel(natm):
+    for max_atoms, kernel in _SCREENED_VARIANTS:
+        if natm <= max_atoms:
+            return kernel
+    return _SCREENED_ONFLY
 
 
 def _stream_pair(cp_stream):
@@ -167,20 +344,30 @@ def _stream_pair(cp_stream):
     return cp_stream, cuda.external_stream(cp_stream.ptr)
 
 
-def becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table=None, cp_stream=None):
+def becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table=None, cp_stream=None, screening=True,
+                                 nprobe=None, tol=None, screening_min_atoms=None):
     """Becke partitioning factors P_A(r)/sum_B P_B(r) of grid points belonging to the atoms ``atom_idx``.
 
     The GPU counterpart of :func:`pyfock.Grids.becke_partition_weights`: ``coords`` (N, 3) and
     ``atom_idx`` (N,) may be host or device arrays, ``atm_coords`` (natoms, 3) and the atomic-size
     adjustment ``a_table`` are small and read on the host. Returns a CuPy array of length N.
 
+    With ``screening`` (default) the screened kernel of the CPU default is used (``nprobe`` probe atoms and the
+    tolerance ``tol``, by default ``Grids.PARTITION_SCREENING_PROBES`` and ``PARTITION_SCREENING_TOL``): every
+    factor within ``tol`` of the all-pairs value, at a cost per point proportional to the number of atoms
+    times the number of atoms around the point. It has no limit on the number of atoms: up to
+    :data:`MAX_GPU_ATOMS` the distances of a point to all atoms are kept in per-thread memory, beyond that
+    they are recomputed. ``screening=False`` evaluates all atom pairs, and so does ``screening=True`` for molecules
+    of fewer than ``screening_min_atoms`` atoms (default :data:`SCREENING_MIN_ATOMS`), where that is cheaper.
+
     Raises
     ------
     GridsGPUError
-        If the molecule has more than :data:`MAX_GPU_ATOMS` atoms.
+        For ``screening=False`` and more than :data:`MAX_GPU_ATOMS` atoms.
     """
     if cp is None:
         raise GridsGPUError('CuPy is not installed; the XC grids cannot be built on the GPU.')
+    from .Grids import PARTITION_SCREENING_PROBES, PARTITION_SCREENING_TOL
     atm_coords = np.ascontiguousarray(np.asarray(atm_coords, dtype=np.float64).reshape(-1, 3))
     natm = atm_coords.shape[0]
     d_coords = cp.ascontiguousarray(cp.asarray(coords, dtype=cp.float64)).reshape(-1, 3)
@@ -188,6 +375,12 @@ def becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table=None, cp_
     out = cp.ones(npts, dtype=cp.float64)
     if natm < 2 or npts == 0:
         return out
+    if screening_min_atoms is None:
+        screening_min_atoms = SCREENING_MIN_ATOMS
+    if screening and (natm >= screening_min_atoms or natm > MAX_GPU_ATOMS):
+        return _becke_screened_cupy(d_coords, atom_idx, atm_coords, a_table, cp_stream,
+                                    PARTITION_SCREENING_PROBES if nprobe is None else nprobe,
+                                    PARTITION_SCREENING_TOL if tol is None else tol, out)
     kernel = _select_becke_kernel(natm)
 
     # The same small host-side tables as the CPU path
@@ -215,6 +408,41 @@ def becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table=None, cp_
         # a small molecule has too few points to fill the device; nothing the caller can do about it
         warnings.simplefilter('ignore', NumbaPerformanceWarning)
         kernel[blocks, threads, nb_stream](d_coords, d_atom_idx, d_atm, d_inv, d_a, use_adjust, out)
+    cp_stream.synchronize()
+    return out
+
+
+def _becke_screened_cupy(d_coords, atom_idx, atm_coords, a_table, cp_stream, nprobe, tol, out):
+    natm = atm_coords.shape[0]
+    npts = int(d_coords.shape[0])
+    diff = atm_coords[:, None, :] - atm_coords[None, :, :]
+    dist = np.sqrt(np.einsum('ijk,ijk->ij', diff, diff))
+    inv_dist = np.zeros((natm, natm))
+    off = ~np.eye(natm, dtype=bool)
+    inv_dist[off] = 1.0 / dist[off]
+    # as on the CPU: the diagonal -1 makes the self factor of every cell function exactly 1
+    a_cb = np.zeros((natm, natm)) if a_table is None else np.array(a_table, dtype=np.float64)
+    np.fill_diagonal(a_cb, -1.0)
+    nprobe = int(max(1, min(int(nprobe), natm, _MAX_PROBES)))
+    upload_stream = cp.cuda.get_current_stream()
+    cp_stream, nb_stream = _stream_pair(cp_stream)
+    if cp_stream.ptr != upload_stream.ptr:
+        cp_stream.wait_event(upload_stream.record())    # the caller's uploads of coords and out come first
+    with cp_stream:
+        d_atom_idx = cp.ascontiguousarray(cp.asarray(atom_idx, dtype=cp.int64))
+        d_atm = cp.asarray(atm_coords)
+        d_inv = cp.asarray(inv_dist)
+        d_acb = cp.asarray(a_cb)
+    kernel = _select_screened_kernel(natm)
+    threads = THREADS_PER_BLOCK
+    blocks = (npts + threads - 1) // threads
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', NumbaPerformanceWarning)
+        kernel[blocks, threads, nb_stream](cuda.as_cuda_array(d_coords, sync=False),
+                                           cuda.as_cuda_array(d_atom_idx, sync=False),
+                                           cuda.as_cuda_array(d_atm, sync=False), cuda.as_cuda_array(d_inv, sync=False),
+                                           cuda.as_cuda_array(d_acb, sync=False), nprobe, float(tol),
+                                           cuda.as_cuda_array(out, sync=False))
     cp_stream.synchronize()
     return out
 
@@ -307,31 +535,34 @@ def box_grouping_order_cupy(atm_coords, coords, box_size=1.2, boundary_penalty=4
 # ---------------------------------------------------------------------------------------------------------------
 def build_treutler_grid_cupy(atm_coords, charges, level=3, pruning='regions', size_adjustment='treutler',
                              overrides=None, sort=True, box_size=1.2, cp_stream=None, to_host=True,
-                             return_atomic_weights=False):
+                             return_atomic_weights=False, screening=True):
     """Build a complete native ('treutler') molecular grid on the GPU.
 
     Parameters are those of the CPU path (:meth:`pyfock.Grids.Grids._build_treutler`): ``overrides`` is
     ``{charge: (n_rad, n_ang)}`` and ``sort`` groups the points into ``box_size`` Bohr boxes.
     Returns ``(coords, weights, atom_idx)`` as NumPy arrays, or as CuPy arrays for ``to_host=False``.
     With ``return_atomic_weights`` the unpartitioned single-atom weights are appended as a fourth array.
+    ``screening`` selects the screened Becke partitioning (default, any number of atoms) or the all-pairs one.
 
     Raises
     ------
     GridsGPUError
-        If CuPy or a CUDA device is unavailable, or the molecule has more than :data:`MAX_GPU_ATOMS` atoms.
+        If CuPy or a CUDA device is unavailable, or for ``screening=False`` and more than :data:`MAX_GPU_ATOMS`
+        atoms.
     """
     if cp is None:
         raise GridsGPUError('CuPy is not installed; the XC grids cannot be built on the GPU.')
     if not gpu_available():
         raise GridsGPUError('No CUDA device is available; the XC grids cannot be built on the GPU.')
     charges = np.asarray(charges, dtype=np.int64)
-    if charges.shape[0] > MAX_GPU_ATOMS:
-        raise GridsGPUError('The GPU grid kernels are compiled for at most ' + str(MAX_GPU_ATOMS)
+    if not screening and charges.shape[0] > MAX_GPU_ATOMS:
+        raise GridsGPUError('The all-pairs GPU partition kernels are compiled for at most ' + str(MAX_GPU_ATOMS)
                             + ' atoms, this molecule has ' + str(charges.shape[0]) + '.')
     coords, vol, atom_idx = atomic_grids_cupy(atm_coords, charges, level=level, pruning=pruning,
                                               overrides=overrides)
     a_table = size_adjustment_table(charges, size_adjustment)
-    weights = vol * becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table, cp_stream=cp_stream)
+    weights = vol * becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table, cp_stream=cp_stream,
+                                                 screening=screening)
     if sort and coords.shape[0] > 0:
         perm = box_grouping_order_cupy(atm_coords, coords, box_size=box_size)
         coords = coords[perm]

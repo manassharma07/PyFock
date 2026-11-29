@@ -466,11 +466,24 @@ class DFT_Grad:
         blocksize = dft_obj.blocksize if dft_obj.blocksize is not None else 5000
         nblocks = ngrids // blocksize
 
+        xc_algo = getattr(dft_obj, 'XC_algo', None)
+        if xc_algo is None:
+            # no SCF of this object chose an algorithm (a density matrix set by hand): the defaults of DFT.scf
+            xc_algo = 4 if use_gpu else 3
+        elif xc_algo == 3 and use_gpu and not getattr(dft_obj, 'use_gpu', False):
+            # the SCF ran on the CPU with algorithm 3 and the gradient runs on the GPU: its GPU counterpart
+            xc_algo = 4
+        # Algorithms 3 (CPU) and 4 (GPU) partition the grid themselves (the XC plan of the SCF is reused when it was
+        # built for this grid); the others need the per-batch screening.
+        uses_plan = self.skala is None and ((xc_algo == 4 and use_gpu) or (xc_algo in (3, 4) and not use_gpu))
         list_nonzero_indices = None
         count_nonzero_indices = None
-        if dft_obj.xc_bf_screen and (use_gpu or getattr(dft_obj, 'XC_algo', None) != 3):
+        if dft_obj.xc_bf_screen and not uses_plan:
             list_nonzero_indices, count_nonzero_indices = Integrals.bf_val_helpers.nonzero_ao_indices(
                 basis, coords_grid, blocksize, nblocks, ngrids)
+        plan = getattr(dft_obj, 'xc_plan', None) if uses_plan else None
+        if plan is not None and not plan.matches(coords_grid, weights_grid):
+            plan = None
 
         explicit_xc_grad = None
         if self.skala is not None:
@@ -485,6 +498,15 @@ class DFT_Grad:
                 count_nonzero_indices=count_nonzero_indices,
                 max_points_per_chunk=self.skala_max_points_per_chunk, **skala_kwargs,
             )
+        elif use_gpu and xc_algo == 4:
+            # Algorithm 4 (the GPU default): the leaves of the SCF's plan, batched GEMMs
+            xc_result = Integrals.eval_xc_grad_4_cupy(
+                basis, dmat, weights_grid, coords_grid, funcid=self.funcid,
+                use_libxc=dft_obj.use_libxc, ncores=ncores, grids=self.grids,
+                grid_response=self.grid_response, plan=plan, cp_stream=self._cp_stream,
+                xc_bf_screen=dft_obj.xc_bf_screen,
+            )
+            dexc_dbf, explicit_xc_grad = xc_result if self.grid_response else (xc_result, None)
         elif use_gpu:
             xc_result = Integrals.eval_xc_grad_2_cupy(
                 basis, dmat, weights_grid, coords_grid, funcid=self.funcid,
@@ -495,11 +517,9 @@ class DFT_Grad:
                 cp_stream=self._cp_stream,
             )
             dexc_dbf, explicit_xc_grad = xc_result if self.grid_response else (xc_result, None)
-        elif getattr(dft_obj, 'XC_algo', None) == 3:
-            # Algorithm 3 (the CPU default): the plan of the SCF is reused when it was built for this grid.
-            plan = getattr(dft_obj, 'xc_plan', None)
-            if plan is not None and not plan.matches(coords_grid, weights_grid):
-                plan = None
+        elif xc_algo in (3, 4):
+            # Algorithm 3 (the CPU default; also after a GPU SCF with algorithm 4): the plan of the SCF is reused
+            # when it was built for this grid.
             xc_result = Integrals.eval_xc_grad_3(
                 basis, dmat, weights_grid, coords_grid, funcid=self.funcid,
                 use_libxc=dft_obj.use_libxc, ncores=ncores, blocksize=blocksize,

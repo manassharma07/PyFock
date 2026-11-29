@@ -246,8 +246,8 @@ def gga_x_pbe_cupy(rho, sigma):
     vx += gvx
     vsigma = 0.5*vsigmax
 
-    vsigma[cp.isnan(vsigma)] = 0
-    vx[cp.isnan(vx)] = 0
-    ex[cp.isnan(ex)] = 0
+    cp.copyto(vsigma, 0.0, where=cp.isnan(vsigma))
+    cp.copyto(vx, 0.0, where=cp.isnan(vx))
+    cp.copyto(ex, 0.0, where=cp.isnan(ex))
 
     return ex, vx, vsigma
