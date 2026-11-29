@@ -98,6 +98,35 @@ def _uses_exact_exchange(xc):
     return False
 
 
+_ROW_DOT_KERNEL = None
+
+
+def _inner_product_cupy(a, b):
+    """
+    ``sum_ij a_ij b_ij`` of two real CuPy matrices, as a Python float: a reduction over the rows (one
+    thread block per row) and then over the row sums. Reducing the whole matrix to one number at once
+    runs in a single thread block when CuPy has no CUB (``CUPY_ACCELERATORS`` empty), 12.6 ms for two
+    3475 x 3475 matrices on an A100 instead of a fraction of a millisecond.
+    """
+    global _ROW_DOT_KERNEL
+    if a.dtype.kind == 'c' or b.dtype.kind == 'c' or a.ndim != 2:
+        return float(cp.vdot(a, b).real)
+    if _ROW_DOT_KERNEL is None:
+        _ROW_DOT_KERNEL = cp.ReductionKernel('T x, T y', 'T z', 'x * y', 'a + b', 'z = a', '0', 'pyfock_row_dot')
+    # reduce along the contiguous axis, so each block reads its row coalesced
+    axis = 0 if a.flags.f_contiguous and not a.flags.c_contiguous else 1
+    return float(_ROW_DOT_KERNEL(a, b, axis=axis).sum())
+
+
+def _single_precision_pays_off():
+    """Whether the current GPU runs single precision much faster than double precision (GeForce cards:
+    64x; data-centre cards such as the A100: 2x, where a single-precision pre-pass only adds work)."""
+    try:
+        return int(cp.cuda.Device().attributes.get('SingleToDoublePrecisionPerfRatio', 1)) >= 8
+    except Exception:
+        return False
+
+
 class DFT:
     """
     A class for performing Density Functional Theory (DFT) calculations 
@@ -471,8 +500,10 @@ class DFT:
         self.strict_schwarz = True
         """ If True, enforce stricter Schwarz screening to aggressively eliminate small two-electron integrals. """
         self.cholesky = True
-        """ Whether to use Cholesky decomposition for DF. Slightly speeds up calculations on CPU. 
-        Cholesky decomposition for DF is not supported on GPUs."""
+        """ Whether to use Cholesky decomposition for DF (DF_algo 6, 10, 11 and 12): the 2c2e metric is factored
+        once per SCF and the fitting coefficients of every iteration come from two triangular solves instead of
+        a factorization of the whole metric. On the GPU the factor (cuSOLVER) stays on the device; if the metric
+        is not numerically positive definite there, every iteration falls back to an LU solve."""
         self.orthogonalize = True
         """ Apply orthogonalization to the AO basis. Should be True for most standard calculations. """
 
@@ -661,6 +692,37 @@ class DFT:
         mf.grids.build()
         return mf.grids
 
+    @staticmethod
+    def _prune_block_cupy(ao, dmat_block, weights, threshold_rho):
+        """
+        ``|rho * w| >= threshold_rho`` for one block of points, ``rho = sum_ij D_ij ao_mi ao_mj``, with
+        every decision equal to the one double precision gives.
+
+        The density is first contracted in single precision (64 times the double-precision rate on
+        GeForce cards), together with the bound ``A_m = sum_ij |D_ij| |ao_mi| |ao_mj|``. However the
+        sums are ordered, the single-precision result differs from the exact one by at most
+        ``(2 n + 5) u A_m`` (``n`` functions, ``u = 2^-24``, input rounding included); points farther
+        from the threshold than twice that are decided by it, and only the rest - a vanishing fraction:
+        the band is ~1e-4 of the density wide - are contracted again in double precision, as before.
+        Used on GPUs whose double precision is slow (GeForce: 3x faster pruning); on an A100, whose single
+        precision is only twice as fast, the plain double-precision block is faster.
+        """
+        a32 = ao.astype(cp.float32)
+        d32 = dmat_block.astype(cp.float32)
+        rho32 = ((a32 @ d32) * a32).sum(axis=1)
+        abs32 = cp.abs(a32)
+        bound = ((abs32 @ cp.abs(d32)) * abs32).sum(axis=1)
+        w = cp.abs(weights)
+        value = cp.abs(rho32.astype(cp.float64)) * w
+        band = 2.0 * (2 * ao.shape[1] + 5) * 2.0**-24 * bound.astype(cp.float64) * w
+        keep = value - band >= threshold_rho
+        undecided = cp.flatnonzero(cp.abs(value - threshold_rho) < band)
+        if undecided.size:
+            rows = ao[undecided]
+            rho = ((rows @ dmat_block) * rows).sum(axis=1)
+            keep[undecided] = cp.abs(rho * weights[undecided]) >= threshold_rho
+        return keep
+
     def grid_pruning_mask(self, grids, basis, dmat, threshold_rho=1e-11, blocksize=None, cp_stream=None):
         """Which grid points carry a non-negligible density: |rho * w| >= ``threshold_rho``.
 
@@ -702,6 +764,8 @@ class DFT:
             bfs_data = [cp.asarray(a) for a in Integrals.bf_val_helpers.pack_bfs_data(basis)]
             keep = cp.ones(ngrids, dtype=cp.bool_)
             threads_per_block = (self.threads_x, self.threads_y)
+            # single-precision screen (same decisions, see _prune_block_cupy) only where it is faster
+            screen_single = _single_precision_pays_off()
 
         for iblock in range(nblocks + 1):
             offset = iblock * blocksize
@@ -729,10 +793,14 @@ class DFT:
                     bfs_data[0], bfs_data[1], bfs_data[2], bfs_data[3], bfs_data[4], bfs_data[5], bfs_data[6],
                     coords_block, nonzero_indices_block, ao_value_block)
                 idx_block = nonzero_indices_block.astype(cp.int64)
-                # rho = sum_ij D_ij ao_mi ao_mj, contracted as the XC term does it
-                Fmj = ao_value_block @ dmat[cp.ix_(idx_block, idx_block)]
-                rho_block = (Fmj * ao_value_block).sum(axis=1)
-                keep[offset:end] = cp.abs(rho_block * weights[offset:end]) >= threshold_rho
+                dmat_block = dmat[cp.ix_(idx_block, idx_block)]
+                if screen_single:
+                    keep[offset:end] = self._prune_block_cupy(ao_value_block, dmat_block, weights[offset:end],
+                                                              threshold_rho)
+                else:
+                    # rho = sum_ij D_ij ao_mi ao_mj, contracted as the XC term does it
+                    rho_block = ((ao_value_block @ dmat_block) * ao_value_block).sum(axis=1)
+                    keep[offset:end] = cp.abs(rho_block * weights[offset:end]) >= threshold_rho
 
         if self.use_gpu:
             cp_stream.synchronize()
@@ -906,7 +974,15 @@ class DFT:
         eigvectors[:,eigvectors[idx,np.arange(len(eigvalues))].real<0] *= -1
         return eigvalues, eigvectors # E, C
     
-    def solve_cupy(self, H, S, orthogonalize=True):
+    @staticmethod
+    def orthogonalizer_cupy(S):
+        """Canonical orthogonalizer ``x`` of the overlap matrix ``S`` (CuPy): eigenvectors of ``S`` with
+        eigenvalues above 1e-7, scaled by the inverse square roots of those eigenvalues."""
+        eig_val_s, eig_vec_s = cp.linalg.eigh(S)
+        # Removing the eigenvectors assoicated to the smallest eigenvalue.
+        return eig_vec_s[:,eig_val_s>1e-7] / cp.sqrt(eig_val_s[eig_val_s>1e-7])
+
+    def solve_cupy(self, H, S, orthogonalize=True, x=None):
         """
         Solve the generalized eigenvalue problem using CuPy (GPU).
 
@@ -921,14 +997,17 @@ class DFT:
         orthogonalize : bool, optional
             If True, solve using orthogonalized basis.
 
+        x : cp.ndarray, optional
+            The orthogonalizer of ``S`` (:meth:`orthogonalizer_cupy`), when the caller has it already;
+            the SCF computes it once instead of diagonalizing the overlap matrix in every iteration.
+
         Returns
         -------
         tuple of (cp.ndarray, cp.ndarray)
             Eigenvalues and eigenvectors (on GPU).
         """
-        eig_val_s, eig_vec_s = cp.linalg.eigh(S)
-        # Removing the eigenvectors assoicated to the smallest eigenvalue.
-        x = eig_vec_s[:,eig_val_s>1e-7] / cp.sqrt(eig_val_s[eig_val_s>1e-7])
+        if x is None:
+            x = self.orthogonalizer_cupy(S)
         xhx = x.T @ H @ x
         #Solve the canonical eigenvalue equation HC = SCE
         eigvalues, eigvectors = cp.linalg.eigh(xhx)
@@ -1039,7 +1118,8 @@ class DFT:
         Hcore : ndarray, optional
             Core Hamiltonian, only used for the core-guess fallback.
         S : ndarray, optional
-            Overlap matrix (CAO, NumPy). Recomputed when not given or not a NumPy array.
+            Overlap matrix (CAO). A NumPy array is used as is; a CuPy array (GPU calculations) also
+            moves the dense algebra of the guess to the device. Recomputed when not given.
         verbose : bool, optional
             Print a summary of the guess and the references to cite.
 
@@ -1052,9 +1132,11 @@ class DFT:
             mol = self.mol
         if basis is None:
             basis = self.basis
-        S_np = S if isinstance(S, np.ndarray) else None
+        # A NumPy S is used as is, a CuPy S (GPU calculation) moves the dense algebra of the guess to
+        # the device; anything else is recomputed on the host.
+        S_in = S if isinstance(S, np.ndarray) or (CUPY_AVAILABLE and isinstance(S, cp.ndarray)) else None
         try:
-            dmat, info = Guess.sano_dmat(mol, basis, S=S_np)
+            dmat, info = Guess.sano_dmat(mol, basis, S=S_in)
         except ValueError as exc:
             print('\nWARNING: SANO initial guess not available (' + str(exc) + ')')
             print('Falling back to the core-Hamiltonian guess.\n', flush=True)
@@ -1185,29 +1267,32 @@ class DFT:
             self.KSmats.pop(0) 
             self.errVecs.pop(0)
             nKS = nKS - 1
-        B = cp.zeros((nKS + 1,nKS + 1)) 
+        B = np.zeros((nKS + 1,nKS + 1))
         B[-1,:] = B[:,-1] = -1.0
         B[-1,-1] = 0.0
-        # B is symmetric
+        # B is symmetric. trace(e_i^H e_j) is the elementwise inner product of the two error matrices:
+        # n^2 operations, where forming the matrix product first costs 2 n^3 (one GEMM per pair of
+        # stored error vectors and iteration, seconds per SCF on a GPU with slow double precision).
+        # It is summed row by row and then over the rows (_inner_product_cupy): a reduction of the whole
+        # matrix to one number runs in a single thread block when CuPy has no CUB, and was slower than
+        # the GEMM on an A100.
         for i in range(nKS):
             for j in range(i+1):
-                B[i,j] = B[j,i] = \
-                    cp.real(cp.trace(cp.dot(cp.conjugate(self.errVecs[i]).T, self.errVecs[j])))
-                                                    
-        residual = cp.zeros((nKS + 1, 1))
+                B[i,j] = B[j,i] = _inner_product_cupy(self.errVecs[i], self.errVecs[j])
+
+        residual = np.zeros((nKS + 1, 1))
         residual[-1] = -1.0
-        weights = cp.linalg.solve(B,residual)
+        weights = np.linalg.solve(B,residual)
 
         # weights is 1 x numFock + 1, but first numFock values
         # should sum to one if we are doing DIIS correctly
-        assert cp.isclose(sum(weights[:-1]),1.0)
+        assert np.isclose(weights[:-1].sum(),1.0)
 
         F = cp.zeros(F.shape)
         for i, KS in enumerate(self.KSmats):
-            weight = weights[i]
-            F += weight * KS
+            F += float(weights[i, 0]) * KS
 
-        return F 
+        return F
 
     def scf(self):
         """
@@ -1567,10 +1652,9 @@ class DFT:
             if not (DF_algo in (6, 10, 11, 12)):
                 print('Warning: The Cholesky decomposition of 2c2e integrals is only compatible with DF algo #6, #10, #11 or #12 so turning it off.')
                 cholesky = False
-        if cholesky:
-            if self.use_gpu:
-                print('Warning: The Cholesky decomposition of 2c2e integrals is only compatible with CPU version, so turning it off.')
-                cholesky = False
+        if cholesky and self.use_gpu and DF_algo == 6:
+            print('Warning: DF algo #6 has no GPU version of the Cholesky solve, so turning it off.')
+            cholesky = False
         if save_ao_values:
             if self.use_gpu and (XC_algo != 4 or skala is not None):
                 print('Warning: AO values and gradients caching is only supported by XC_algo=4 on the GPU. Turning it off')
@@ -2085,6 +2169,10 @@ class DFT:
                     eig_val_s, eig_vec_s = scipy.linalg.eigh(S)
                 # Removing the eigenvectors assoicated to the smallest eigenvalue.
                 x_ortho = eig_vec_s[:,eig_val_s>1e-7] / np.sqrt(eig_val_s[eig_val_s>1e-7])
+            else:
+                # On the GPU the orthogonalizer is computed at the first diagonalization (below) and
+                # then reused: the overlap matrix does not change during the SCF.
+                x_ortho = None
         else:
             x_ortho = None
         durationKS = durationKS + timer() - startKS
@@ -2380,10 +2468,13 @@ class DFT:
                 #### Solve KS equation (Diagonalize KS matrix)
                 startKS = timer()
                 if self.use_gpu:
+                    if x_ortho is None:
+                        # once per SCF instead of a second diagonalization in every iteration
+                        x_ortho = self.orthogonalizer_cupy(S_sao if self.sao else S)
                     if self.sao:
-                        eigvalues, eigvectors = self.solve_cupy(KS_sao, S_sao, orthogonalize=True) # Orthogonalization is necessary with CUDA
+                        eigvalues, eigvectors = self.solve_cupy(KS_sao, S_sao, orthogonalize=True, x=x_ortho) # Orthogonalization is necessary with CUDA
                     else:
-                        eigvalues, eigvectors = self.solve_cupy(KS, S, orthogonalize=True) # Orthogonalization is necessary with CUDA
+                        eigvalues, eigvectors = self.solve_cupy(KS, S, orthogonalize=True, x=x_ortho) # Orthogonalization is necessary with CUDA
                     mo_occ = self.getOcc_cupy(mol, eigvalues, eigvectors)
                     dmat = self.gen_dm_cupy(eigvectors, mo_occ)
                     dmat_cp = dmat

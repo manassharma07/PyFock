@@ -43,14 +43,19 @@ def kin_mat_symm_cupy(basis, slice=None, cp_stream=None):
     #that the second dimension is that of the largest list. So that
     #it can accomadate all the lists.
     maxnprim = max(basis.bfs_nprim)
-    bfs_coeffs = cp.zeros([basis.bfs_nao, maxnprim])
-    bfs_expnts = cp.zeros([basis.bfs_nao, maxnprim])
-    bfs_prim_norms = cp.zeros([basis.bfs_nao, maxnprim])
+    # Filled on the host and uploaded once: assigning device array elements one by one costs one
+    # host-to-device transfer per element.
+    bfs_coeffs = np.zeros([basis.bfs_nao, maxnprim])
+    bfs_expnts = np.zeros([basis.bfs_nao, maxnprim])
+    bfs_prim_norms = np.zeros([basis.bfs_nao, maxnprim])
     for i in range(basis.bfs_nao):
         for j in range(basis.bfs_nprim[i]):
             bfs_coeffs[i,j] = basis.bfs_coeffs[i][j]
             bfs_expnts[i,j] = basis.bfs_expnts[i][j]
             bfs_prim_norms[i,j] = basis.bfs_prim_norms[i][j]
+    bfs_coeffs = cp.asarray(bfs_coeffs)
+    bfs_expnts = cp.asarray(bfs_expnts)
+    bfs_prim_norms = cp.asarray(bfs_prim_norms)
         
 
 

@@ -138,43 +138,72 @@ def cross_overlap_mat_internal(bfsA_coords, bfsA_contr_prim_norms, bfsA_lmn, bfs
     matrix_shape = (num_rows, num_cols)
 
     # Initialize the matrix with zeros
-    S = np.zeros(matrix_shape) 
+    S = np.zeros(matrix_shape)
 
+    # Smallest exponent of every function: when even the most diffuse primitive pair of a
+    # function pair falls below the 1e-12 screen of the primitive loop (with a margin for
+    # rounding: exp(-30) < 1e-12), every primitive pair does and the element is exactly zero.
+    aminA = np.empty(bfsA_nprim.shape[0])
+    for i in range(bfsA_nprim.shape[0]):
+        aminA[i] = bfsA_expnts[i, 0]
+        for ik in range(1, bfsA_nprim[i]):
+            aminA[i] = min(aminA[i], bfsA_expnts[i, ik])
+    aminB = np.empty(bfsB_nprim.shape[0])
+    for j in range(bfsB_nprim.shape[0]):
+        aminB[j] = bfsB_expnts[j, 0]
+        for jk in range(1, bfsB_nprim[j]):
+            aminB[j] = min(aminB[j], bfsB_expnts[j, jk])
+
+    # Scalar arithmetic in the order of the former array expressions (P = (a I + b J)/gamma,
+    # |I - J|^2 summed x, y, z), so the elements are unchanged, without small temporary arrays
+    # in the primitive loop.
     for i in prange(start_row, end_row):
-        I = bfsA_coords[i]
-        lmni = bfsA_lmn[i]
+        Ix = bfsA_coords[i, 0]
+        Iy = bfsA_coords[i, 1]
+        Iz = bfsA_coords[i, 2]
+        la = bfsA_lmn[i, 0]
+        ma = bfsA_lmn[i, 1]
+        na = bfsA_lmn[i, 2]
         Ni = bfsA_contr_prim_norms[i]
-        for j in prange(start_col, end_col):
+        for j in range(start_col, end_col):
             result = 0.0
-            
-            J = bfsB_coords[j]
-            IJ = I - J  
-            tempfac = np.sum(IJ**2)
-            
+
+            Jx = bfsB_coords[j, 0]
+            Jy = bfsB_coords[j, 1]
+            Jz = bfsB_coords[j, 2]
+            dx = Ix - Jx
+            dy = Iy - Jy
+            dz = Iz - Jz
+            tempfac = dx*dx + dy*dy + dz*dz
+            if aminA[i]*aminB[j]/(aminA[i] + aminB[j])*tempfac > 30.0:
+                continue
+
             Nj = bfsB_contr_prim_norms[j]
-            
-            lmnj = bfsB_lmn[j]
-            for ik in prange(bfsA_nprim[i]):
-                alphaik = bfsA_expnts[i][ik]
-                dik = bfsA_coeffs[i][ik]
-                Nik = bfsA_prim_norms[i][ik]
-                for jk in prange(bfsB_nprim[j]):
-                    
-                    alphajk = bfsB_expnts[j][jk]
+
+            lb = bfsB_lmn[j, 0]
+            mb = bfsB_lmn[j, 1]
+            nb = bfsB_lmn[j, 2]
+            for ik in range(bfsA_nprim[i]):
+                alphaik = bfsA_expnts[i, ik]
+                dik = bfsA_coeffs[i, ik]
+                Nik = bfsA_prim_norms[i, ik]
+                for jk in range(bfsB_nprim[j]):
+
+                    alphajk = bfsB_expnts[j, jk]
                     gamma = alphaik + alphajk
                     screenfactor = np.exp(-alphaik*alphajk/gamma*tempfac)
                     if (abs(screenfactor)<1.0e-12):
                         continue
-                    
-                    djk = bfsB_coeffs[j][jk] 
-                    Njk = bfsB_prim_norms[j][jk]
-                    
-                    P = (alphaik*I + alphajk*J)/gamma
-                    PI = P - I
-                    PJ = P - J
-                    Sx = calcS(lmni[0],lmnj[0],gamma,PI[0],PJ[0])
-                    Sy = calcS(lmni[1],lmnj[1],gamma,PI[1],PJ[1])
-                    Sz = calcS(lmni[2],lmnj[2],gamma,PI[2],PJ[2])
+
+                    djk = bfsB_coeffs[j, jk]
+                    Njk = bfsB_prim_norms[j, jk]
+
+                    Px = (alphaik*Ix + alphajk*Jx)/gamma
+                    Py = (alphaik*Iy + alphajk*Jy)/gamma
+                    Pz = (alphaik*Iz + alphajk*Jz)/gamma
+                    Sx = calcS(la,lb,gamma,Px - Ix,Px - Jx)
+                    Sy = calcS(ma,mb,gamma,Py - Iy,Py - Jy)
+                    Sz = calcS(na,nb,gamma,Pz - Iz,Pz - Jz)
                     temp = dik*djk
                     temp = temp*Nik*Njk
                     temp = temp*Ni*Nj
