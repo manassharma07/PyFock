@@ -162,7 +162,7 @@ def gga_x_b88_cupy(rho, sigma):
     # Corresponds to 106 id in Libxc
     ex = gga_x_b88_e_cupy(rho, sigma)
     vx, vsigma = gga_x_b88_v_cupy(rho, sigma)
-    vsigma[cp.isnan(vsigma)] = 0
-    vx[cp.isnan(vx)] = 0
-    ex[cp.isnan(ex)] = 0
+    cp.copyto(vsigma, 0.0, where=cp.isnan(vsigma))
+    cp.copyto(vx, 0.0, where=cp.isnan(vx))
+    cp.copyto(ex, 0.0, where=cp.isnan(ex))
     return ex, vx, vsigma

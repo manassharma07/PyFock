@@ -124,7 +124,7 @@ def gga_c_pbe_sol_cupy(rho, sigma):
     Corresponds to GGA_C_PBE_SOL with ID 133 in LibXC.
     """
     ec, vc, vsigma = gga_c_pbe_sol_cupy_(rho, sigma)
-    vsigma[cp.isnan(vsigma)] = 0
-    vc[cp.isnan(vc)] = 0
-    ec[cp.isnan(ec)] = 0
+    cp.copyto(vsigma, 0.0, where=cp.isnan(vsigma))
+    cp.copyto(vc, 0.0, where=cp.isnan(vc))
+    cp.copyto(ec, 0.0, where=cp.isnan(ec))
     return ec, vc, vsigma

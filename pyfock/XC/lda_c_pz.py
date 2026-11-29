@@ -108,6 +108,6 @@ def lda_c_pz_cupy(rho):
     Reference: Phys. Rev. B 23, 5048 (1981).
     """
     ec, vc = lda_c_pz_cupy_(rho)
-    vc[cp.isnan(vc)] = 0
-    ec[cp.isnan(ec)] = 0
+    cp.copyto(vc, 0.0, where=cp.isnan(vc))
+    cp.copyto(ec, 0.0, where=cp.isnan(ec))
     return ec, vc

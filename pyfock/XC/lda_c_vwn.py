@@ -172,6 +172,6 @@ def lda_c_vwn_cupy(rho):
     This is a numerically safe version of `lda_c_vwn_cupy_` intended for production use.
     """
     ec, vc = lda_c_vwn_cupy_(rho)
-    vc[cp.isnan(vc)] = 0
-    ec[cp.isnan(ec)] = 0
+    cp.copyto(vc, 0.0, where=cp.isnan(vc))
+    cp.copyto(ec, 0.0, where=cp.isnan(ec))
     return ec, vc

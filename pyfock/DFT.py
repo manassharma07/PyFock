@@ -132,7 +132,7 @@ class DFT:
         ``[402]`` (B3LYP). Global hybrids (native 402/475/406, or any LibXC global hybrid with
         ``use_libxc=True``) add their exact-exchange fraction through the density-fitted exchange
         matrix (RI-K: DF_algo 1, 2, 3 or 11 on the CPU with XC_algo 2 or 3; DF_algo 11 on the GPU with
-        XC_algo=3, the defaults; the default DF_algo=12 falls back to 11), or, with ``isDF=False``,
+        XC_algo 3 or 4, the defaults; the default DF_algo=12 falls back to 11), or, with ``isDF=False``,
         through the exchange matrix of the four-center integrals (``direct_scf`` or ``coul_algo``
         1 and 2, with ``rys=True`` or ``rys=False``). Range-separated hybrids are not supported.
 
@@ -142,8 +142,8 @@ class DFT:
         ('treutler', the default: Treutler-Ahlrichs radial grids, Lebedev angular grids, angular pruning and Becke
         partitioning; 'numgrid': numgrid grids with the `grids_preset`, `grids_radial_precision` and
         `grids_angular_points` attributes), and pruned with the starting density (points with |rho * w| < 1e-11
-        are dropped). With `use_gpu=True` the 'treutler' grid is generated on the GPU as well
-        (`grids_options={'use_gpu': False}` keeps that on the CPU).
+        are dropped). With `use_gpu=True` the 'treutler' grid is generated on the GPU as well, with the
+        screened Becke partitioning of the CPU (`grids_options={'use_gpu': False}` keeps that on the CPU).
 
     gridsLevel : int, optional
         Grid level, 0 (coarsest) to 9 (finest); default 3.
@@ -153,14 +153,20 @@ class DFT:
         object is supplied.
 
     blocksize : int, optional
-        Block size for XC grid evaluations (XC_algo 1 and 2 on the CPU, and the GPU algorithms; the
-        CPU default XC_algo=3 partitions the grid itself). Defaults depend on whether GPU is used.
+        Block size for XC grid evaluations (XC_algo 1 and 2 on the CPU, and XC_algo 1-3 on the GPU; the
+        defaults, XC_algo=3 on the CPU and XC_algo=4 on the GPU, partition the grid themselves). Defaults
+        depend on whether GPU is used.
 
     save_ao_values : bool, optional
         If True, keeps the values (and gradients) of the basis functions on the grid between the SCF
         iterations instead of recomputing them. With the CPU default XC_algo=3 the cache is compact
         (per leaf of the grid partition) and the recomputation is cheap, so it pays off mainly when
-        few cores share ample memory bandwidth; it uses more memory in any case.
+        few cores share ample memory bandwidth; it uses more memory in any case. On the GPU only with
+        XC_algo=4 (not with Skala): the values and gradients stay in device memory, padded per leaf, in the
+        precision of the evaluation (rebuilt once when dynamic precision switches to double), which saves
+        the evaluation of the basis functions in both passes but needs a lot of memory (PBE/def2-SVP,
+        139 waters: 10 GB in single, 20 GB in double precision), so it suits small systems; when the cache
+        does not fit, the basis functions are recomputed.
 
     use_gpu : bool, optional
         Whether to use GPU acceleration.
@@ -213,8 +219,9 @@ class DFT:
         ``direct_scf`` instead (None = 80% of the memory available when the SCF starts, 0 = always direct).
 
     XC_algo : int
-        Algorithm selector for XC evaluation (3 for CPU and GPU by default; 2 is the previous CPU
-        algorithm and 1 the serial one).
+        Algorithm selector for XC evaluation: 3 on the CPU and 4 on the GPU by default (the compact
+        k-d tree leaves of Integrals.eval_xc_3 and Integrals.eval_xc_4_cupy); 3 on the GPU is the previous
+        GPU algorithm (fixed batches), 2 the previous CPU algorithm and 1 the serial one.
 
     sortGrids : bool
         Whether to sort DFT integration grids (not recommended).
@@ -263,7 +270,7 @@ class DFT:
 
     dynamic_precision : bool
         Whether to use precision switching during XC evaluation for performance gains. GPU runs only
-        (XC_algo 1 and 3), where it is the default: single precision until the relative energy change
+        (XC_algo 1, 3 and 4), where it is the default: single precision until the relative energy change
         between two iterations falls below 5e-7, double precision from there on.
 
     keep_ints3c2e_in_gpu : bool
@@ -434,8 +441,9 @@ class DFT:
         
         self.XC_algo = None
         """ The algorithm for the XC term: None picks the default, 3 on the CPU (Integrals.eval_xc_3: grid partitioned
-        into compact leaves, one Numba parallel region) and 3 on the GPU (Integrals.eval_xc_3_cupy). 2 and 1 are the
-        previous CPU algorithms (batch-parallel joblib, and serial). """
+        into compact leaves, one Numba parallel region) and 4 on the GPU (Integrals.eval_xc_4_cupy: the same leaves,
+        batched strided GEMMs). 3 on the GPU is the previous GPU algorithm (Integrals.eval_xc_3_cupy, fixed batches);
+        2 and 1 are the previous CPU algorithms (batch-parallel joblib, and serial). """
         # if use_gpu:
         #     self.XC_algo = 3
         # else:
@@ -448,7 +456,8 @@ class DFT:
         self.save_ao_values = save_ao_values
         """ Whether to save atomic orbital (AO) values for reuse during XC evaluation. Improves performance but requires more memory. """
         self.xc_plan = None
-        """ The grid partition of XC_algo=3 (Integrals.eval_xc_3.XCPlan), built by `scf` and reused by DFT_Grad. """
+        """ The grid partition of XC_algo=3 (CPU) and 4 (GPU) (Integrals.eval_xc_3.XCPlan), built by `scf` and reused
+        by DFT_Grad. """
         self.xc_bf_screen = True
         """ Enable screening of basis functions for XC term evaluation to reduce computation time drastically
         (False evaluates every function on every batch/leaf; only for checking the screening). """
@@ -1442,10 +1451,11 @@ class DFT:
             exit()
         if xc != 'HF' and skala is None and (exx_coef > 0 or len(xc) == 1):
             # The semilocal part of a hybrid (or any single xc functional ID) is a sum of components:
-            # supported by the functional-list drivers eval_xc_2 and eval_xc_3 (CPU) and eval_xc_3_cupy (GPU).
-            if (XC_algo not in (None, 3)) if self.use_gpu else (XC_algo not in (None, 2, 3)):
+            # supported by the functional-list drivers eval_xc_2 and eval_xc_3 (CPU) and eval_xc_3_cupy and
+            # eval_xc_4_cupy (GPU).
+            if (XC_algo not in (None, 3, 4)) if self.use_gpu else (XC_algo not in (None, 2, 3)):
                 print('!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!')
-                print('ERROR: Hybrid functionals (and single xc functional IDs) are currently supported only with XC_algo=2 or 3 on the CPU and XC_algo=3 on the GPU!')
+                print('ERROR: Hybrid functionals (and single xc functional IDs) are currently supported only with XC_algo=2 or 3 on the CPU and XC_algo=3 or 4 on the GPU!')
                 print('!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!')
                 exit()
 
@@ -1514,8 +1524,9 @@ class DFT:
                     precision_XC = cp.float64
 
                 if XC_algo is None:
-                    XC_algo = 3
-                    self.XC_algo = 3
+                    # compact k-d tree leaves of the grid, batched GEMMs (Integrals.eval_xc_4_cupy)
+                    XC_algo = 4
+                    self.XC_algo = 4
                 if blocksize is None:
                     blocksize = 20480
                 streams = []
@@ -1540,6 +1551,10 @@ class DFT:
         if XC_algo is None and not self.use_gpu:
             XC_algo = 3
             self.XC_algo = 3
+        if XC_algo == 4 and not self.use_gpu:
+            print('XC_algo=4 is the GPU algorithm; on the CPU its counterpart XC_algo=3 is used.', flush=True)
+            XC_algo = 3
+            self.XC_algo = 3
         if blocksize is None and not self.use_gpu:
             blocksize = 5000
 
@@ -1557,8 +1572,8 @@ class DFT:
                 print('Warning: The Cholesky decomposition of 2c2e integrals is only compatible with CPU version, so turning it off.')
                 cholesky = False
         if save_ao_values:
-            if self.use_gpu:
-                print('Warning: AO values and gradients caching is not support for GPU devices. Turning it off')
+            if self.use_gpu and (XC_algo != 4 or skala is not None):
+                print('Warning: AO values and gradients caching is only supported by XC_algo=4 on the GPU. Turning it off')
                 save_ao_values = False
             
         
@@ -1903,6 +1918,22 @@ class DFT:
                     print('done!', flush=True)
                     durationAO_values = timer() - startAO_values
                     print('Time taken '+str(round(durationAO_values, 2))+' seconds.\n', flush=True)
+            elif XC_algo == 4 and self.use_gpu and skala is None:
+                # The GPU algorithm 4 uses the plan of the CPU algorithm 3 (built here, on the host, from the host
+                # grid), batched for the device; the plan's arrays go to the device once and stay there for the SCF
+                # and for DFT_Grad.
+                startXCpreprocessing = timer()
+                print('\nPreliminary processing for XC term evaluations...', flush=True)
+                print('Partitioning the grid into compact leaves and screening the basis functions per leaf...', flush=True)
+                xc_plan = Integrals.eval_xc_3_module.build_xc_plan(basis, np.asarray(grids.coords), np.asarray(grids.weights),
+                                                                   ncores=ncores, screen=xc_bf_screen)
+                self.xc_plan = xc_plan
+                print(xc_plan.describe(), flush=True)
+                Integrals.eval_xc_4_cupy_module.gpu_plan_data(xc_plan)
+                streams[0].synchronize()
+                print('done!', flush=True)
+                durationXCpreprocessing = timer() - startXCpreprocessing
+                print('Time taken '+str(round(durationXCpreprocessing, 2))+' seconds.\n', flush=True)
             elif xc_bf_screen:
                 # 1 LDA, 2 GGA, 4 mGGA: the highest semilocal family among the functionals (hybrids count as their semilocal part)
                 xc_semilocal_family = XC.xc_semilocal_family(xc, self.use_libxc)
@@ -2191,8 +2222,14 @@ class DFT:
                         Exc, Vxc = Integrals.eval_xc_2_cupy(basis, dmat_cp, grids.weights, cp.asnumpy(grids.coords), funcid, ncores=ncores, blocksize=blocksize, \
                                                     list_nonzero_indices=list_nonzero_indices, count_nonzero_indices=count_nonzero_indices, \
                                                         list_ao_values=list_ao_values, list_ao_grad_values=list_ao_grad_values, debug=debug, use_libxc=self.use_libxc)
+                    if XC_algo==4:
+                        # Default for GPUs: the leaves of the plan, batched strided GEMMs (see Integrals.eval_xc_4_cupy)
+                        Exc, Vxc = Integrals.eval_xc_4_cupy(basis, dmat_cp, grids.weights, grids.coords, funcid,
+                                                            self.use_libxc, plan=xc_plan, precision=precision_XC,
+                                                            debug=debug, cp_stream=streams[0],
+                                                            ao_cache=bool(save_ao_values))
                     if XC_algo==3:
-                        # Default for GPUs
+                        # The previous GPU algorithm: fixed batches screened as a whole
                         Exc, Vxc = Integrals.eval_xc_3_cupy(basis, dmat_cp, grids.weights, grids.coords, funcid, blocksize=blocksize, debug=debug, \
                                                     list_nonzero_indices=list_nonzero_indices, count_nonzero_indices=count_nonzero_indices, \
                                                     list_ao_values=list_ao_values, list_ao_grad_values=list_ao_grad_values, use_libxc=self.use_libxc,\
@@ -2506,6 +2543,8 @@ class DFT:
             # workspaces are released, as the per-batch cache of the other algorithms is.
             xc_plan.cache = None
             xc_plan._ws.clear()
+            if getattr(xc_plan, '_gpu_data', None) is not None:
+                xc_plan._gpu_data.release_ao_cache()
         if rt_tddft:
             if xc_bf_screen and save_ao_values:
                 return Etot, dmat, list_nonzero_indices, count_nonzero_indices, list_ao_values, list_ao_grad_values

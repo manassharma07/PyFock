@@ -142,6 +142,6 @@ def lda_c_pz_mod_cupy(rho):
     Corresponds to LDA_C_PZ_MOD with ID 10 in LibXC.
     """
     ec, vc = lda_c_pz_mod_cupy_(rho)
-    vc[cp.isnan(vc)] = 0
-    ec[cp.isnan(ec)] = 0
+    cp.copyto(vc, 0.0, where=cp.isnan(vc))
+    cp.copyto(ec, 0.0, where=cp.isnan(ec))
     return ec, vc

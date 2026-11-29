@@ -32,8 +32,9 @@ are joined with Becke's fuzzy-cell partitioning:
    smoothing iterations and the atomic-size adjustment a_ij = (chi - 1/chi)/4, |a| <= 1/2, applied
    to the square roots of the Bragg-Slater radii as proposed by Treutler and Ahlrichs
    (`size_adjustment='treutler'`; `'becke'` uses the radii themselves, `None` no adjustment). The
-   partition weights of all points are computed by a parallel Numba kernel over all atom pairs, or
-   on the GPU (see [below](#building-the-grid-on-the-gpu)).
+   partition weights of all points are computed by a screened parallel Numba kernel (see
+   [below](#screened-partitioning)), or by its CUDA port on the GPU (see
+   [below](#building-the-grid-on-the-gpu)).
 
 The Bragg-Slater radii are Slater's table (J. Chem. Phys. 41, 3199 (1964)) with the customary
 0.35 A for H and 1.40 A for He. The points are finally grouped into 1.2 Bohr boxes so that the
@@ -104,7 +105,7 @@ switching factors lie in [0, 1], so that leaving factors out of a cell function 
 The cost per point is then N_atoms times the number of atoms around the point, instead of N_atoms^2, and
 the kernel is branch-free in its inner loops (the self factor of a cell function is made exactly 1 by
 the diagonal of the tables), so it vectorises. The weights agree with the all-pairs kernel
-(`partition_screening=False`, the kernel the GPU grid mirrors) to 1e-14 in absolute value, the sum of
+(`partition_screening=False`) to 1e-14 in absolute value, the sum of
 the weights to 1e-15 relative (`tests/test_grids.py`), and SCF energies to the convergence threshold
 (20 waters, PBE/def2-SVP converged to 1e-9: 5e-12 Ha apart); the result does not depend on the number
 of threads. Build times of the default grid on 4 cores of an AMD
@@ -142,10 +143,15 @@ run on the device:
 1. **Atomic grids.** Only the distinct element templates (the cached single-atom grids) are uploaded.
    The molecular point set is gathered from that pool on the device, so no array of the size of the
    grid is built on the host or sent over the bus.
-2. **Partitioning.** A CUDA kernel that mirrors the Numba kernel pair for pair, one thread per grid
-   point. Each thread holds the distances to all atoms and their unnormalised cell functions in local
-   memory, so the kernel is compiled for a ladder of atom counts (32, 128, 512, 2048) and the smallest
-   variant that fits the molecule is launched. This step is what the build time consists of.
+2. **Partitioning.** The CUDA port of the screened Numba kernel ([above](#screened-partitioning)), one
+   thread per grid point: the point's nearest atoms (eight probes, by insertion into a short sorted list),
+   the early exit for points deep inside another atom's cell, the probe bounds of all other cell
+   functions and the full cell functions of the atoms that survive them, with the same tolerance.
+   Up to 2048 atoms each thread keeps the distances of its point to all atoms in local memory (variants
+   compiled for 32, 128, 512 and 2048 atoms; the smallest that fits is launched); beyond that the
+   distances are recomputed where they are needed, so there is no longer a limit on the number of atoms
+   (`MAX_GPU_ATOMS` = 2048 now only bounds the all-pairs kernel). `partition_screening=False` launches the
+   previous all-pairs kernel, which mirrors the all-pairs Numba kernel pair for pair.
 3. **Box grouping.** The same 1.2 Bohr boxes, ordered by a stable device sort.
 
 The finished grid is copied back, so `coords`, `weights` and `atom_idx` are NumPy arrays either way.
@@ -183,6 +189,33 @@ launched variant (about 0.1 GB for the 32-atom kernel, 0.45 GB for the 512-atom 
 2048-atom one) - which is why the variant is chosen as small as it can be. Molecules with more than
 2048 atoms, a missing CuPy or a missing CUDA device fall back to the CPU build with a warning, and the
 `use_gpu` attribute records what was actually used.
+
+### Screened partitioning on the GPU
+
+The table above is the all-pairs GPU kernel against the all-pairs CPU kernel of that time. With the screening
+on both sides (the defaults) the GPU keeps a lead that grows with the molecule, because the screened kernel
+turns the N_points x N_atoms^2 work of all pairs into N_points x N_atoms x (atoms around the point). Below
+`Grids_cupy.SCREENING_MIN_ATOMS` = 64 atoms the GPU uses the all-pairs kernel, which is cheaper there.
+
+Water clusters at level 3 (unpruned grids), the build of `Grids(mol, level=3, ncores=4, use_gpu=...)`, best
+of two after two warm-ups (`benchmarks_tests/xc_algo4_gpu_water`: `runs/*` and `grid_build/run.py`):
+
+| waters | atoms | points | CPU, 4 threads of an i9-12900K | RTX 5070, all pairs / screened | A100, all pairs / screened | A100 screened vs CPU |
+|---|---|---|---|---|---|---|
+| 10 | 30 | 336,980 | 0.103 s | 0.019 / 0.019 s | 0.010 / 0.012 s | 9x |
+| 20 | 60 | 673,960 | 0.250 s | 0.106 / 0.107 s | 0.035 / 0.030 s | 8x |
+| 32 | 96 | 1,078,336 | 0.493 s | 0.413 / 0.289 s | 0.100 / 0.049 s | 10x |
+| 47 | 141 | 1,583,806 | 1.027 s | 1.259 / 0.667 s | 0.293 / 0.106 s | 10x |
+| 76 | 228 | 2,561,048 | 2.265 s | 5.252 / 1.888 s | 1.124 / 0.252 s | 9x |
+| 100 | 300 | 3,369,800 | 3.719 s | | 2.491 / 0.426 s | 9x |
+| 139 | 417 | 4,684,022 | 6.930 s | | 6.574 / 0.825 s | 8x |
+
+On the A100 the screening makes the build 8x faster at 139 waters than the all-pairs kernel, and the build
+takes 0.8 s of the 43.6 s of a complete PBE SCF of that cluster (6.6 s of 75.2 s before). The kernel is double
+precision throughout: on a GeForce card, which runs double precision at 1/64 of the single-precision rate,
+it is only 1.2-1.5x faster than four CPU threads for the larger clusters (2.8x faster than the all-pairs GPU
+kernel at 76 waters). The screened GPU weights equal the all-pairs GPU weights to 5e-14 and the screened CPU
+weights to 2.4e-13 (the FMA differences described above); the sums of the weights agree to 2e-16 relative.
 
 ### Pruning the grid on the GPU
 

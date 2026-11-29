@@ -166,15 +166,17 @@ def test_partition_weights_match_the_cpu_kernel_for_every_atom_count_variant():
 @pytest.mark.parametrize('disable', ['atoms', 'cupy'])
 def test_an_unusable_gpu_falls_back_to_the_cpu(monkeypatch, capsys, disable):
     mol = _molecule(H2O_XYZ)
-    if disable == 'atoms':   # a molecule with more atoms than the kernels are compiled for
+    options = {}
+    if disable == 'atoms':   # more atoms than the all-pairs kernels are compiled for (the screened ones have no limit)
         monkeypatch.setattr(GC, '_MAX_ATOMS_VARIANTS', GC._MAX_ATOMS_VARIANTS[:0])
         monkeypatch.setattr(GC, 'MAX_GPU_ATOMS', 2)
+        options['partition_screening'] = False
     else:                    # CuPy not installed
         monkeypatch.setattr(GC, 'cp', None)
-    grids = Grids(mol, level=1, ncores=2, verbose=False, use_gpu=True)
+    grids = Grids(mol, level=1, ncores=2, verbose=False, use_gpu=True, **options)
     assert not grids.use_gpu
     assert 'could not be built on the GPU' in capsys.readouterr().out
-    reference = Grids(mol, level=1, ncores=2, verbose=False)
+    reference = Grids(mol, level=1, ncores=2, verbose=False, **options)
     assert np.array_equal(grids.coords, reference.coords)
     assert np.array_equal(grids.weights, reference.weights)
     assert grids.element_points == reference.element_points
@@ -187,3 +189,63 @@ def test_use_gpu_is_ignored_by_the_numgrid_scheme(capsys):
     assert 'only available' in capsys.readouterr().out
     assert 'CPU' in Grids(mol, level=1, ncores=2, verbose=False).describe()
     assert 'GPU' in Grids(mol, level=1, ncores=2, verbose=False, use_gpu=True).describe()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Screened partitioning on the GPU
+# ---------------------------------------------------------------------------------------------------------------
+def _atomic_points(mol, level=3):
+    atm_coords = np.ascontiguousarray(np.asarray(mol.coordsBohrs, dtype=np.float64).reshape(-1, 3))
+    charges = GridsMod.grid_charges(mol)
+    coords, vol, atom_idx = GC.atomic_grids_cupy(atm_coords, charges, level=level)
+    return atm_coords, charges, coords, atom_idx
+
+
+@pytest.mark.parametrize('xyz', [DECANE_XYZ, SNCL4_XYZ])
+def test_screened_gpu_partition_matches_the_all_pairs_gpu_kernel(xyz):
+    """The screened kernel drops only cell functions that cannot move a factor by more than its tolerance
+    (1e-15), so it agrees with the all-pairs kernel of the same device to rounding."""
+    atm_coords, charges, coords, atom_idx = _atomic_points(_molecule(xyz))
+    for scheme in ('treutler', None):
+        a_table = GridsMod.size_adjustment_table(charges, scheme)
+        screened = cp.asnumpy(GC.becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table,
+                                                              screening_min_atoms=0))
+        all_pairs = cp.asnumpy(GC.becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table, screening=False))
+        assert np.abs(screened - all_pairs).max() <= 5e-15
+        assert abs(screened.sum() - all_pairs.sum()) <= 1e-14 * all_pairs.sum()
+
+
+def test_screened_gpu_partition_without_stored_distances_is_the_same(monkeypatch):
+    """Beyond MAX_GPU_ATOMS the distances of a point to the atoms are recomputed rather than kept in per-thread
+    memory; the arithmetic is the same, and so are the factors."""
+    atm_coords, charges, coords, atom_idx = _atomic_points(_molecule(DECANE_XYZ), level=2)
+    a_table = GridsMod.size_adjustment_table(charges, 'treutler')
+    stored = cp.asnumpy(GC.becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table, screening_min_atoms=0))
+    monkeypatch.setattr(GC, '_select_screened_kernel', lambda natm: GC._SCREENED_ONFLY)
+    recomputed = cp.asnumpy(GC.becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table,
+                                                            screening_min_atoms=0))
+    assert np.abs(recomputed - stored).max() <= 1e-15
+
+
+def test_screened_gpu_partition_beyond_the_largest_stored_variant():
+    """A water box of 2100 atoms (more than MAX_GPU_ATOMS) is partitioned on the GPU, at points sampled around
+    its atoms, with the factors of the CPU kernel."""
+    assert 2100 > GC.MAX_GPU_ATOMS
+    o = np.array([0.0, 0.0, 0.2214])
+    h = np.array([[0.0, 1.4305, -0.8857], [0.0, -1.4305, -0.8857]])
+    sites = np.array([[i, j, k] for i in range(9) for j in range(9) for k in range(9)], dtype=np.float64)[:700] * 5.9
+    atm_coords = np.vstack([np.vstack([s + o, s + h[0], s + h[1]]) for s in sites])
+    charges = np.tile(np.array([8, 1, 1], dtype=np.int64), 700)
+    rng = np.random.default_rng(5)
+    atom_idx = rng.integers(0, atm_coords.shape[0], 20000).astype(np.int64)
+    coords = atm_coords[atom_idx] + rng.normal(scale=1.2, size=(20000, 3))
+    a_table = GridsMod.size_adjustment_table(charges, 'treutler')
+    ref = GridsMod.becke_partition_weights(coords, atom_idx, atm_coords, a_table)
+    got = cp.asnumpy(GC.becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table))
+    np.testing.assert_allclose(got, ref, atol=1e-12, rtol=0)
+    assert 0.0 < ref.min() and ref.max() <= 1.0
+    # and the complete grid build takes such a molecule on the GPU
+    mol = Mol(atoms=[[('O', 'H', 'H')[i % 3]] + list(atm_coords[i] / 1.8897259886) for i in range(300)])
+    grids_gpu = Grids(mol, level=0, ncores=2, verbose=False, use_gpu=True)
+    grids_cpu = Grids(mol, level=0, ncores=2, verbose=False)
+    _assert_same_grid(grids_cpu, grids_gpu)
