@@ -132,8 +132,8 @@ def gga_c_pbe_cupy(rho, sigma):
     
     ec, vc, vsigma = gga_c_pbe_cupy_(rho, sigma)
     
-    vsigma[cp.isnan(vsigma)] = 0
-    vc[cp.isnan(vc)] = 0
-    ec[cp.isnan(ec)] = 0
+    cp.copyto(vsigma, 0.0, where=cp.isnan(vsigma))
+    cp.copyto(vc, 0.0, where=cp.isnan(vc))
+    cp.copyto(ec, 0.0, where=cp.isnan(ec))
 
     return ec, vc, vsigma

@@ -983,16 +983,17 @@ class Grids:
             the Numba CPU kernel. The points, the partitioning and the box grouping are all computed on the
             device and the finished grid is copied back, so ``coords``, ``weights`` and ``atom_idx`` are
             NumPy arrays either way: the points, their atom indices and their box order are identical to the
-            CPU ones and the weights agree to about 1e-13 (the GPU evaluates all atom pairs like
-            ``partition_screening=False``; see :mod:`pyfock.Grids_cupy` for the last digits). Falls back to the
-            CPU with a warning when CuPy or a CUDA device is unavailable or the molecule has more atoms than
-            the kernels are compiled for (``Grids_cupy.MAX_GPU_ATOMS``). The attribute ``use_gpu`` records
-            what was actually used.
+            CPU ones and the weights agree to about 1e-13 (see :mod:`pyfock.Grids_cupy` for the last digits).
+            Falls back to the CPU with a warning when CuPy or a CUDA device is unavailable (or, with
+            ``partition_screening=False``, when the molecule has more atoms than the all-pairs kernels are
+            compiled for, ``Grids_cupy.MAX_GPU_ATOMS``). The attribute ``use_gpu`` records what was actually
+            used.
         partition_screening : bool, default=True
-            ``scheme='treutler'`` on the CPU only: evaluate the Becke partitioning with the screened kernel of
-            :func:`becke_partition_weights` (cost per point proportional to the number of atoms around it
-            rather than to the square of the number of atoms; factors within ``PARTITION_SCREENING_TOL`` of the
-            all-pairs result). ``False`` evaluates all atom pairs for every point, as the GPU kernel does.
+            ``scheme='treutler'``: evaluate the Becke partitioning with the screened kernel of
+            :func:`becke_partition_weights` (on the GPU its CUDA port, :func:`Grids_cupy.becke_partition_weights_cupy`):
+            the cost per point is proportional to the number of atoms around it rather than to the square of
+            the number of atoms, and the factors are within ``PARTITION_SCREENING_TOL`` of the all-pairs
+            result. ``False`` evaluates all atom pairs for every point.
 
         Raises
         ------
@@ -1196,7 +1197,8 @@ class Grids:
         self._record_element_points(charges, level, overrides)
         return Grids_cupy.build_treutler_grid_cupy(atm_coords, charges, level=level, pruning=pruning,
                                                    size_adjustment=size_adjustment, overrides=overrides,
-                                                   sort=sort, return_atomic_weights=True)
+                                                   sort=sort, return_atomic_weights=True,
+                                                   screening=self.partition_screening)
 
     # ------------------------------------------------------------------
     def _build_numgrid(self, mol, basis, atm_coords, charges, level, preset, radial_precision, angular_points, hardness):

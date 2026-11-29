@@ -81,6 +81,6 @@ def lda_c_vwn_rpa_cupy_(rho):
 def lda_c_vwn_rpa_cupy(rho):
     """GPU version of LDA_C_VWN_RPA; NaNs (from rho = 0) are replaced by zeros."""
     ec, vc = lda_c_vwn_rpa_cupy_(rho)
-    vc[cp.isnan(vc)] = 0
-    ec[cp.isnan(ec)] = 0
+    cp.copyto(vc, 0.0, where=cp.isnan(vc))
+    cp.copyto(ec, 0.0, where=cp.isnan(ec))
     return ec, vc
