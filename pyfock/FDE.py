@@ -47,7 +47,11 @@ How the terms are computed (see docs/fde_sdft.md):
   a Kohn-Sham calculation of the whole system than the embedding energy. The densities and the
   embedding potential are not changed.
 
-Only closed-shell subsystems and CPUs are supported.
+Only closed-shell subsystems are supported. With ``use_gpu=True`` the grid terms, the density-fitted
+Coulomb term, the diagonalizations and DIIS run on the GPU (CuPy and Numba CUDA,
+:mod:`pyfock.Integrals.eval_xc_emb_cupy`, :mod:`pyfock.Embedding_Helper_cupy`), with the densities and
+Kohn-Sham matrices kept on the device across the freeze-and-thaw cycles; the one-electron integrals, the
+exact exchange of a hybrid subsystem and the four-center Coulomb term (``isDF = False``) stay on the host.
 """
 import os
 from timeit import default_timer as timer
@@ -126,6 +130,8 @@ class FDE:
     xc_env : str, int or list, optional
         Exchange-correlation functional of the environment when it is to differ from ``xc``, which
         is then the functional of the active subsystem (e.g. ``xc='PBE0', xc_env='PBE'``).
+    use_gpu : bool, optional
+        Run on the GPU (see the attribute ``use_gpu`` and docs/fde_sdft.md, section 8).
 
     Examples
     --------
@@ -138,7 +144,7 @@ class FDE:
 
     def __init__(self, mol, basis, active_atoms, auxbasis=None, xc=None, kedf='LC94', xc_nadd=None,
                  conv_crit=1e-7, gridsLevel=3, ncores=1, charge_active=0, basis_expansion='monomolecular',
-                 xc_env=None):
+                 xc_env=None, use_gpu=False):
         self.mol = mol
         """ The whole system. """
         self.basis = basis
@@ -246,6 +252,11 @@ class FDE:
         densities, to second order, so the better these are (freeze-and-thaw cycles), the closer the result
         is to a Kohn-Sham calculation of the whole system. The step needs the integrals between the two
         subsystems once and requires one functional for the whole system (`xc_env` equal to `xc`). """
+        self.use_gpu = bool(use_gpu)
+        """ Run on the GPU: the grid terms, the density-fitted Coulomb term, the diagonalizations and DIIS on the
+        device, the densities and Kohn-Sham matrices kept there across the freeze-and-thaw cycles (see
+        docs/fde_sdft.md, section 8). The one-electron integrals, the exact exchange of a hybrid subsystem and
+        the four-center Coulomb term (`isDF=False`) are evaluated on the host. """
         self.verbose = True
         """ Print the progress of the calculation. """
 
@@ -287,6 +298,63 @@ class FDE:
     def _print(self, *args):
         if self.verbose:
             print(*args, flush=True)
+
+    # ---- host/device helpers: the same code runs on NumPy arrays (CPU) or CuPy arrays (use_gpu)
+    def _dev(self, a):
+        """An array on the device of the run (CuPy with `use_gpu`, else unchanged)."""
+        if not self.use_gpu or a is None or np.isscalar(a):
+            return a
+        import cupy as cp
+        return cp.asarray(a)
+
+    def _host(self, a):
+        """A host (NumPy) copy of an array of the run."""
+        if a is None or np.isscalar(a) or isinstance(a, np.ndarray):
+            return a
+        import cupy as cp
+        return cp.asnumpy(a)
+
+    def _tr(self, A, B):
+        """``sum(A * B)`` as a Python float (the trace of ``A B`` for symmetric matrices)."""
+        if self.use_gpu:
+            from .Embedding_Helper_cupy import inner_product
+            return inner_product(A, B)
+        return float(np.sum(A * B))
+
+    def _vdot(self, a, b):
+        """``a . b`` of two vectors as a Python float (``np.dot`` on the CPU)."""
+        if self.use_gpu:
+            from .Embedding_Helper_cupy import inner_product
+            return inner_product(a, b)
+        return float(np.dot(a, b))
+
+    def _norm(self, a):
+        if self.use_gpu:
+            return float(np.sqrt(self._tr(a, a)))
+        return float(np.linalg.norm(a))
+
+    def _density_on_grid(self, plan, D, nd):
+        if self.use_gpu:
+            from .Integrals import eval_xc_emb_cupy as embg
+            return embg.density_on_grid_cupy(plan, D, nd)
+        return emb.density_on_grid(plan, D, nd, int(self.ncores))
+
+    def _make_background(self, funcs, rho, grad, weights=None):
+        if self.use_gpu:
+            from .Integrals import eval_xc_emb_cupy as embg
+            return embg.make_background_cupy(funcs, rho, grad, weights)
+        return emb.make_background(funcs, rho, grad, weights, int(self.ncores))
+
+    def _eval_embedded(self, plan, D, funcs, bg, pot_sub=True):
+        if self.use_gpu:
+            from .Integrals import eval_xc_emb_cupy as embg
+            return embg.eval_embedded_cupy(plan, D, funcs, bg, pot_sub=pot_sub)
+        return emb.eval_embedded(plan, D, funcs, bg, ncores=int(self.ncores), pot_sub=pot_sub)
+
+    def _sync(self):
+        if self.use_gpu:
+            import cupy as cp
+            cp.cuda.get_current_stream().synchronize()
 
     def _setup(self):
         mol, basis = self.mol, self.basis
@@ -351,9 +419,16 @@ class FDE:
             t0 = timer()
             if self.auxbasis is None:
                 self.auxbasis = Basis(mol, {'all': Basis.load(mol=mol, basis_name='def2-universal-jfit')})
-            self._df = EH.DensityFit(self.auxbasis, sao=self.sao, threshold_schwarz=self.threshold_schwarz,
-                                     strict_schwarz=self.strict_schwarz, multipole_options=self.multipole_options,
-                                     max_memory_ints3c2e=self.max_memory_ints3c2e, verbose=self.verbose)
+            if self.use_gpu:
+                from . import Embedding_Helper_cupy as EHG
+                self._df = EHG.DensityFitGPU(self.auxbasis, sao=self.sao, threshold_schwarz=self.threshold_schwarz,
+                                             strict_schwarz=self.strict_schwarz,
+                                             multipole_options=self.multipole_options,
+                                             max_memory_ints3c2e=self.max_memory_ints3c2e, verbose=self.verbose)
+            else:
+                self._df = EH.DensityFit(self.auxbasis, sao=self.sao, threshold_schwarz=self.threshold_schwarz,
+                                         strict_schwarz=self.strict_schwarz, multipole_options=self.multipole_options,
+                                         max_memory_ints3c2e=self.max_memory_ints3c2e, verbose=self.verbose)
             t_coulomb += timer() - t0
 
         # ---- one-electron integrals
@@ -386,6 +461,17 @@ class FDE:
         for X in (A, B):
             X.H_iso = X.T + X.Vnuc_own + X.Vecp_own
             X.H = X.H_iso + X.Vnuc_other + X.Vecp_other
+        if self.use_gpu:
+            # the matrices of the SCF go to the device once (the orthogonalizer is computed on the host from the
+            # same overlap matrix, as on the CPU)
+            from . import Embedding_Helper_cupy as EHG
+            for X in (A, B):
+                if supermolecular and X is B:
+                    X.space = A.space
+                else:
+                    X.space = EHG.OrbitalSpaceGPU(X.basis, X.S, sao=self.sao)
+                for name in ('T', 'Vnuc_own', 'Vnuc_other', 'Vecp_own', 'Vecp_other', 'H_iso', 'H'):
+                    setattr(X, name, self._dev(getattr(X, name)))
         self._Enn = EH.nuclear_repulsion(mol)
         A.Enn = EH.nuclear_repulsion(A.mol)
         B.Enn = EH.nuclear_repulsion(B.mol)
@@ -431,12 +517,12 @@ class FDE:
         t0 = timer()
         for X, user in ((A, self.active_dmat), (B, self.env_dmat)):
             if user is not None:
-                D = np.array(user, dtype=np.float64)
+                D = self._dev(np.array(self._host(user), dtype=np.float64))
                 if D.shape != (X.basis.bfs_nao, X.basis.bfs_nao):
                     D = X.space.density_to_cao(D)       # given in the spherical basis
                 X.D = D
             else:
-                X.D = EH.atomic_guess(X.mol, X.basis, text)
+                X.D = self._dev(EH.atomic_guess(X.mol, X.basis, text))
             X.Dw = X.space.density_to_work(X.D)
         tm['guess'] = timer() - t0
 
@@ -447,6 +533,9 @@ class FDE:
         if generated:
             options = dict(self.grids_options)
             options.setdefault('sort', False)      # the grid partition orders the points itself
+            if self.use_gpu:
+                from .sDFT import _gpu_double_precision_is_fast
+                options.setdefault('use_gpu', _gpu_double_precision_is_fast())
             grids = Grids(mol, level=self.gridsLevel, ncores=ncores, scheme=self.grids_scheme,
                           verbose=self.verbose, **options)
         coords = np.ascontiguousarray(grids.coords, dtype=np.float64)
@@ -457,7 +546,8 @@ class FDE:
         A.xcplan = build_xc_plan(A.basis, coords, weights, ncores=ncores)
         B.xcplan = A.xcplan if supermolecular else build_xc_plan(B.basis, coords, weights, ncores=ncores)
         if generated and self.prune_grids:
-            rho = emb.density_on_grid(A.xcplan, A.D, 1, ncores)[0] + emb.density_on_grid(B.xcplan, B.D, 1, ncores)[0]
+            rho = (self._host(self._density_on_grid(A.xcplan, A.D, 1)[0])
+                   + self._host(self._density_on_grid(B.xcplan, B.D, 1)[0]))
             keep_plan = np.abs(rho * A.xcplan.weights) >= 1e-11
             keep = np.zeros(coords.shape[0], dtype=bool)
             keep[A.xcplan.perm] = keep_plan
@@ -478,9 +568,13 @@ class FDE:
         if not np.array_equal(A.xcplan.perm, B.xcplan.perm):
             raise RuntimeError('The grid partitions of the two subsystems differ.')
         self.grids = grids
-        self._weights = A.xcplan.weights
-        self._bg0 = emb.zero_background(funcs_A, A.xcplan.ngrids)
-        if self.save_ao_values:
+        self._weights = self._dev(A.xcplan.weights)
+        if self.use_gpu:
+            from .Integrals import eval_xc_emb_cupy as embg
+            self._bg0 = embg.zero_background_cupy(A.xcplan.ngrids)
+        else:
+            self._bg0 = emb.zero_background(funcs_A, A.xcplan.ngrids)
+        if self.save_ao_values and not self.use_gpu:
             for X in ((A,) if supermolecular else (A, B)):
                 emb.build_ao_cache(X.xcplan, nd, ncores)
         self._print(A.xcplan.describe())
@@ -492,7 +586,8 @@ class FDE:
     # Coulomb term of the active subsystem X in the presence of the frozen subsystem Y
     # ------------------------------------------------------------------------------------
     def _whole(self, X, D):
-        """Density matrix of subsystem X placed in the basis of the whole system (four-center mode)."""
+        """Density matrix of subsystem X placed in the basis of the whole system (four-center mode, host)."""
+        D = self._host(D)
         if self.basis_expansion == 'supermolecular':
             return D
         Dw = np.zeros((self.basis.bfs_nao, self.basis.bfs_nao))
@@ -513,15 +608,15 @@ class FDE:
             return
         if self.basis_expansion == 'supermolecular':
             if Y.J_own is None:
-                Y.J_own = self._fc.J(Y.D)
+                Y.J_own = self._dev(self._fc.J(self._host(Y.D)))
             self._J_frozen = Y.J_own
-            self._EJ_frozen = 0.5 * float(np.sum(Y.D * Y.J_own))
+            self._EJ_frozen = 0.5 * self._tr(Y.D, Y.J_own)
         else:
             if Y.J_own is None:
-                Y.J_own = self._fc.J(self._whole(Y, Y.D), quartets='same')[np.ix_(Y.idx, Y.idx)]
+                Y.J_own = self._dev(self._fc.J(self._whole(Y, Y.D), quartets='same')[np.ix_(Y.idx, Y.idx)])
             # Coulomb potential of the frozen density in the basis of the active subsystem
-            self._J_frozen = self._fc.J(self._whole(Y, Y.D), quartets='cross')[np.ix_(X.idx, X.idx)]
-            self._EJ_frozen = 0.5 * float(np.sum(Y.D * Y.J_own))
+            self._J_frozen = self._dev(self._fc.J(self._whole(Y, Y.D), quartets='cross')[np.ix_(X.idx, X.idx)])
+            self._EJ_frozen = 0.5 * self._tr(Y.D, Y.J_own)
 
     def _gamma_of(self, Y):
         if Y.gamma is None:
@@ -535,7 +630,7 @@ class FDE:
             X.gamma = g
             gt = g if self._gamma_frozen is None else g + self._gamma_frozen
             c = self._df.solve(gt)
-            return self._df.J(X.dfplan, c), 0.5 * float(np.dot(gt, c))
+            return self._df.J(X.dfplan, c), 0.5 * self._vdot(gt, c)
         # four-center integrals: the own Coulomb matrix (and, for a hybrid functional, the own exchange
         # matrix from the same integrals) is updated with the change of the density
         t0 = timer()
@@ -544,24 +639,25 @@ class FDE:
         dD = X.D if X.J_own is None else X.D - X._D_last
         if X.exx != 0.0:
             dJ, dK = self._fc.JK(self._whole(X, dD), quartets=same)
-            dK = dK if supermolecular else dK[np.ix_(X.idx, X.idx)]
+            dK = self._dev(dK if supermolecular else dK[np.ix_(X.idx, X.idx)])
             X.K_own = dK if X.K_own is None else X.K_own + dK
         else:
             dJ = self._fc.J(self._whole(X, dD), quartets=same)
-        dJ = dJ if supermolecular else dJ[np.ix_(X.idx, X.idx)]
+        dJ = self._dev(dJ if supermolecular else dJ[np.ix_(X.idx, X.idx)])
         X.J_own = dJ if X.J_own is None else X.J_own + dJ
         X._D_last = X.D
         self.timings['coulomb_4c'] = self.timings.get('coulomb_4c', 0.0) + timer() - t0
-        EJ = 0.5 * float(np.sum(X.D * X.J_own)) + self._EJ_frozen
+        EJ = 0.5 * self._tr(X.D, X.J_own) + self._EJ_frozen
         if self._J_frozen is None:
             return X.J_own, EJ
-        return X.J_own + self._J_frozen, EJ + float(np.sum(X.D * self._J_frozen))
+        return X.J_own + self._J_frozen, EJ + self._tr(X.D, self._J_frozen)
 
     def _exchange(self, X):
         """Exchange matrix of the density of X in its own basis functions (hybrid functionals): density
         fitting with the occupied orbitals, or the matrix the four-center pass of `_coulomb` has updated."""
         if self.isDF:
-            return X.xk.K(X.factor if X.factor is not None else EH.density_factor(X.D))
+            factor = X.factor if X.factor is not None else EH.density_factor(self._host(X.D))
+            return self._dev(X.xk.K(self._host(factor)))
         return X.K_own
 
     def _exchange_energy_of(self, Y):
@@ -573,16 +669,16 @@ class FDE:
         else:
             supermolecular = self.basis_expansion == 'supermolecular'
             K = self._fc.JK(self._whole(Y, Y.D), quartets='all' if supermolecular else 'same')[1]
-            K = K if supermolecular else K[np.ix_(Y.idx, Y.idx)]
-        return -0.25 * Y.exx * float(np.sum(Y.D * K))
+            K = self._dev(K if supermolecular else K[np.ix_(Y.idx, Y.idx)])
+        return -0.25 * Y.exx * self._tr(Y.D, K)
 
     def _coulomb_potential_of(self, Y, X):
         """Coulomb potential of the density of Y as a matrix in the basis of X."""
         if self.isDF:
             return self._df.J(X.dfplan, self._df.solve(self._gamma_of(Y)))
         if self.basis_expansion == 'supermolecular':
-            return self._fc.J(Y.D) if Y.J_own is None else Y.J_own
-        return self._fc.J(self._whole(Y, Y.D), quartets='cross')[np.ix_(X.idx, X.idx)]
+            return self._dev(self._fc.J(self._host(Y.D))) if Y.J_own is None else Y.J_own
+        return self._dev(self._fc.J(self._whole(Y, Y.D), quartets='cross')[np.ix_(X.idx, X.idx)])
 
     # ------------------------------------------------------------------------------------
     def _scf(self, X, Y, label):
@@ -597,20 +693,21 @@ class FDE:
         t_start = timer()
         if Y is not None:
             t0 = timer()
-            rho, grad = emb.density_on_grid(Y.xcplan, Y.D, funcs.nd, ncores)
-            bg = emb.make_background(funcs, rho, grad, self._weights, ncores)
+            rho, grad = self._density_on_grid(Y.xcplan, Y.D, funcs.nd)
+            bg = self._make_background(funcs, rho, grad, self._weights)
             if Y.funcs.same_xc:
                 Exc_Y = bg.Exc
             else:
-                Exc_Y = emb.eval_embedded(Y.xcplan, Y.D, Y.funcs_iso, self._bg0, ncores=ncores)[0]['Exc']
+                Exc_Y = self._eval_embedded(Y.xcplan, Y.D, Y.funcs_iso, self._bg0)[0]['Exc']
             Y.Exc = Exc_Y
+            self._sync()
             tm['frozen_density'] = tm.get('frozen_density', 0.0) + timer() - t0
             if Y.Ex is None:
                 # a density that did not come from an SCF here (env_dmat)
                 t0 = timer()
                 Y.Ex = self._exchange_energy_of(Y)
                 tm['exchange'] = tm.get('exchange', 0.0) + timer() - t0
-            E_const = float(np.sum(Y.D * Y.H)) + Exc_Y + Y.Ex + self._Enn
+            E_const = self._tr(Y.D, Y.H) + Exc_Y + Y.Ex + self._Enn
             H = X.H
         else:
             bg = None
@@ -619,8 +716,13 @@ class FDE:
         self._bg = bg
         t0 = timer()
         self._coulomb_freeze(X, Y)
+        self._sync()
         tm['coulomb_frozen'] = tm.get('coulomb_frozen', 0.0) + timer() - t0
-        diis = EH.DIIS()
+        if self.use_gpu:
+            from . import Embedding_Helper_cupy as EHG
+            diis = EHG.DIISGPU()
+        else:
+            diis = EH.DIIS()
         E_old = None
         X.converged = False
         self._print('\n' + label)
@@ -628,28 +730,30 @@ class FDE:
         for it in range(1, int(self.max_itr) + 1):
             t0 = timer()
             J, EJ = self._coulomb(X, Y)
+            self._sync()
             tm['coulomb'] = tm.get('coulomb', 0.0) + timer() - t0
             t0 = timer()
             if Y is None:
                 # the same kernel without a background: the functionals are then never used at points
                 # where the density of this subsystem vanishes (most of the grid of the whole system)
-                en, Vxc = emb.eval_embedded(X.xcplan, X.D, X.funcs_iso, self._bg0, ncores=ncores)
+                en, Vxc = self._eval_embedded(X.xcplan, X.D, X.funcs_iso, self._bg0)
                 Exc = en['Exc']
                 Tnadd = 0.0
             else:
-                en, Vxc = emb.eval_embedded(X.xcplan, X.D, funcs, bg, ncores=ncores)
+                en, Vxc = self._eval_embedded(X.xcplan, X.D, funcs, bg)
                 Exc = en['Exc']
                 Tnadd = en['T_nadd']
+            self._sync()
             tm['xc'] = tm.get('xc', 0.0) + timer() - t0
             Ex = 0.0
             if exx != 0.0:
                 # exact exchange of the subsystem's own density: F -= exx/2 K, E -= exx/4 tr(D K)
                 t0 = timer()
                 K = self._exchange(X)
-                Ex = -0.25 * exx * float(np.sum(X.D * K))
+                Ex = -0.25 * exx * self._tr(X.D, K)
                 Vxc = Vxc - 0.5 * exx * K
                 tm['exchange'] = tm.get('exchange', 0.0) + timer() - t0
-            E1 = float(np.sum(X.D * H))
+            E1 = self._tr(X.D, H)
             E = E1 + EJ + Exc + Ex + Tnadd + E_const
             X.E1 = E1
             X.EJ = EJ
@@ -659,7 +763,7 @@ class FDE:
             t0 = timer()
             F = X.space.work(H + J + Vxc)
             err = X.space.diis_error(F, X.Dw)
-            enorm = float(np.linalg.norm(err))
+            enorm = self._norm(err)
             dE = 0.0 if E_old is None else E - E_old
             self._print('  %4d   %24.12f   %12.3e   %10.3e' % (it, E, dE, enorm))
             X.niter = it
@@ -674,8 +778,9 @@ class FDE:
             F = diis.extrapolate(F, err)
             X.eps, X.C, X.Dw = X.space.diagonalize(F, X.nocc)
             X.D = X.space.density_to_cao(X.Dw)
-            X.factor = X.space.density_factor(X.C, X.nocc) if exx != 0.0 else None
+            X.factor = self._host(X.space.density_factor(X.C, X.nocc)) if exx != 0.0 else None
             X.gamma = None
+            self._sync()
             tm['diag'] = tm.get('diag', 0.0) + timer() - t0
         if not X.converged:
             self._print('  SCF of the ' + X.name + ' subsystem NOT converged after ' + str(X.niter) + ' iterations.')
@@ -719,6 +824,10 @@ class FDE:
             self._print('Frozen-density embedding' + (' with freeze-and-thaw cycles' if self.fat_cycles > 0 else ''))
             self._print('=' * 78)
             self._print('Running on ' + str(numba.get_num_threads()) + ' threads.')
+            if self.use_gpu:
+                from .sDFT import _gpu_name, _require_gpu
+                _require_gpu()
+                self._print('GPU: ' + _gpu_name() + '.')
             self.Harris_energy = None
             self.harris = {}
             if self.harris_step and self.xc_env is not None \
@@ -730,7 +839,7 @@ class FDE:
             self.fat_energies = []
             if self.env_dmat is None:
                 self._scf(B, None, 'Isolated environment')
-                B.E_iso = float(np.sum(B.D * B.H_iso)) + B.EJ + B.Exc_emb + B.Ex + B.Enn
+                B.E_iso = self._tr(B.D, B.H_iso) + B.EJ + B.Exc_emb + B.Ex + B.Enn
             E = self._scf(A, B, 'Active subsystem in the frozen density of the environment')
             self.fat_energies.append(E)
             self.fat_converged = None
@@ -755,6 +864,12 @@ class FDE:
             self._finalize(E)
             if self.harris_step:
                 self._harris()
+            if self.use_gpu:
+                # the device memory of the run (stored three-center integrals, the factor of the metric) is not kept
+                for X in (A, B):
+                    X.dfplan = None
+                if self.isDF:
+                    self._df.release()
         finally:
             limiter.restore_original_limits()
         self.timings['total'] = timer() - t_scf
@@ -768,17 +883,22 @@ class FDE:
         basis = self.basis
         nao = int(basis.bfs_nao)
         if self.basis_expansion == 'supermolecular':
-            D = A.D + B.D
+            D = self._host(A.D + B.D)
             dfplan = A.dfplan if self.isDF else None       # all pairs of functions of the whole basis
         else:
             bf_atoms = np.asarray(basis.bfs_atoms, dtype=np.int64)
             D = np.zeros((nao, nao))
             for X in (A, B):
                 idx = np.flatnonzero(np.isin(bf_atoms, X.atoms))
-                D[np.ix_(idx, idx)] = X.D
+                D[np.ix_(idx, idx)] = self._host(X.D)
             dfplan = None
         isDF = bool(self.isDF)
-        res = EH.harris_energy(self.mol, basis, D, A.xcplan.coords, A.xcplan.weights, self.xc,
+        if self.use_gpu:
+            from . import Embedding_Helper_cupy as EHG
+            harris = EHG.harris_energy_cupy
+        else:
+            harris = EH.harris_energy
+        res = harris(self.mol, basis, D, A.xcplan.coords, A.xcplan.weights, self.xc,
                                auxbasis=self.auxbasis, df=self._df if isDF else None, dfplan=dfplan, isDF=isDF,
                                sao=self.sao, ncores=int(self.ncores), threshold_schwarz=self.threshold_schwarz,
                                strict_schwarz=self.strict_schwarz, multipole_options=self.multipole_options,
@@ -801,16 +921,21 @@ class FDE:
         funcs = A.funcs
         ncores = int(self.ncores)
         t0 = timer()
-        en, V_nadd = emb.eval_embedded(A.xcplan, A.D, funcs, self._bg, ncores=ncores, pot_sub=False)
+        en, V_nadd = self._eval_embedded(A.xcplan, A.D, funcs, self._bg, pot_sub=False)
         V_coul = self._coulomb_potential_of(B, A)
         V_nuc = A.Vnuc_other + A.Vecp_other
-        self.embedding_potential_parts = {'nuclear': V_nuc, 'coulomb': V_coul, 'nonadditive': V_nadd}
-        self.embedding_potential = V_nuc + V_coul + V_nadd
+        # the embedding potential is kept (and written) as host arrays
+        V_nuc_h = self._host(V_nuc) if not np.isscalar(V_nuc) else V_nuc
+        self.embedding_potential_parts = {'nuclear': V_nuc_h, 'coulomb': self._host(V_coul),
+                                          'nonadditive': self._host(V_nadd)}
+        self.embedding_potential = self._host(V_nuc + V_coul + V_nadd)
         self.timings['embedding_potential'] = timer() - t0
 
-        Ekin = float(np.sum(A.D * A.T) + np.sum(B.D * B.T))
-        Enuc = float(np.sum(A.D * (A.Vnuc_own + A.Vnuc_other)) + np.sum(B.D * (B.Vnuc_own + B.Vnuc_other)))
-        Eecp = float(np.sum(A.D * (A.Vecp_own + A.Vecp_other)) + np.sum(B.D * (B.Vecp_own + B.Vecp_other)))
+        def tr(D, M):
+            return 0.0 if np.isscalar(M) and M == 0.0 else self._tr(D, M)
+        Ekin = tr(A.D, A.T) + tr(B.D, B.T)
+        Enuc = tr(A.D, A.Vnuc_own + A.Vnuc_other) + tr(B.D, B.Vnuc_own + B.Vnuc_other)
+        Eecp = tr(A.D, A.Vecp_own + A.Vecp_other) + tr(B.D, B.Vecp_own + B.Vecp_other)
         Exc_A = en['E_sub']
         Exc_nadd = en['Exc_nadd']
         T_nadd = en['T_nadd']
@@ -832,18 +957,18 @@ class FDE:
             # expectation value of the embedding potential, and the energy of the active subsystem in the
             # fixed embedding potential: <T + v_nuc^A + v_emb> + J[rho_A] + E_xc[rho_A] + E_nn^A
             # (E_xc with the exact exchange of a hybrid functional)
-            'embedding_potential_expectation': float(np.sum(A.D * self.embedding_potential)),
+            'embedding_potential_expectation': float(np.sum(self._host(A.D) * self.embedding_potential)),
         }
         J_AA = self._own_coulomb_energy(A)
-        self.energies['active_in_embedding_potential'] = (float(np.sum(A.D * (A.H_iso + self.embedding_potential)))
+        self.energies['active_in_embedding_potential'] = (self._tr(A.D, A.H_iso + self._dev(self.embedding_potential))
                                                           + J_AA + Exc_A + A.Ex + A.Enn)
         if getattr(B, 'E_iso', None) is not None:
             self.energies['isolated_environment'] = B.E_iso
         self.Total_energy = E
-        self.dmat_active = A.D
-        self.dmat_env = B.D
-        self.mo_energies_active = A.eps
-        self.mo_coefficients_active = A.C
+        self.dmat_active = self._host(A.D)
+        self.dmat_env = self._host(B.D)
+        self.mo_energies_active = self._host(A.eps)
+        self.mo_coefficients_active = self._host(A.C)
         self.converged = bool(A.converged)
 
         label_w = 44
@@ -877,10 +1002,10 @@ class FDE:
         """Coulomb self-energy of the density of X."""
         if self.isDF:
             g = self._gamma_of(X)
-            return 0.5 * float(np.dot(g, self._df.solve(g)))
+            return 0.5 * self._vdot(g, self._df.solve(g))
         if X.J_own is None:
             return 0.0
-        return 0.5 * float(np.sum(X.D * X.J_own))
+        return 0.5 * self._tr(X.D, X.J_own)
 
     # ------------------------------------------------------------------------------------
     def embedding_potential_matrix(self, convention='pyfock', spherical=None):

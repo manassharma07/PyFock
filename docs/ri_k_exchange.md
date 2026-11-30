@@ -320,7 +320,9 @@ block row into the dense row matrix `R`, in SAO mode contracting the pseudo-Cart
 of every auxiliary shell with its Cartesian-to-spherical matrix, so the fit space is the true
 spherical auxiliary basis and the spherical metric needs no regularisation (the prelims keep
 the spherical 2c2e matrix for this and use only the pseudo-Cartesian diagonal for the Schwarz
-bounds). The plan's blocks are released as soon as `R` is filled. The metric is factored with
+bounds; both come from the Cartesian metric shell block by shell block on the device,
+`Basis_cupy.cart2sph_operator_cupy` and `spherical_projection_diagonal_cupy`, without dense
+transformation matrices). The plan's blocks are released as soon as `R` is filled. The metric is factored with
 cuSOLVER (`cupy.linalg.cholesky`) and `B = R L^-T` is one in-place cuBLAS `dtrsm` on `R`'s
 memory (the C-ordered `R` is `R^T` in column-major terms, the C-ordered lower `L` is the upper
 `L^T`; solve `(L^T)^T Y = R^T`), so no second copy of the rows is ever made. `B` is the only

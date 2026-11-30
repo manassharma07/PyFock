@@ -30,9 +30,11 @@ Code: `pyfock/FDE.py`, `pyfock/sDFT.py`, `pyfock/Embedding_Helper.py` (shared ma
 (Coulomb metric). Examples: `examples/ex49` to `ex53`. Tests: `tests/test_kedf.py`,
 `tests/test_embedding_kernels.py`, `tests/test_fde_sdft.py`.
 
-Both modules are for closed-shell subsystems on the CPU, with the natively implemented
-functionals: LDA, GGA, meta-GGA or a global hybrid (B3LYP, B3LYP5, PBE0) for the subsystems, an
-LDA or GGA for the non-additive term.
+Both modules are for closed-shell subsystems, with the natively implemented functionals: LDA, GGA,
+meta-GGA or a global hybrid (B3LYP, B3LYP5, PBE0) for the subsystems, an LDA or GGA for the
+non-additive term. They run on the CPU or, with `use_gpu=True`, on a GPU (section 8; code in
+`pyfock/Integrals/eval_xc_emb_cupy.py`, `eval_xc_emb_cuda_kernels.py`, `pyfock/XC/kinetic_cuda.py` and
+`pyfock/Embedding_Helper_cupy.py`, tests in `tests/test_fde_sdft_gpu.py`).
 
 ## 1. Method
 
@@ -259,7 +261,11 @@ exchange contraction contains no exchange between the subsystems.
 * Convergence: the energy changes by less than `conv_crit` *and* the norm of the commutator
   `FDS - SDF` is below `sqrt(10 conv_crit)`.
 * Spherical functions (`sao = True`) are handled as in `DFT`: matrices are built in the Cartesian
-  functions and diagonalized in the spherical ones.
+  functions and diagonalized in the spherical ones. The density fit uses the spherical auxiliary
+  functions, represented in the Cartesian ones: the metric is projected in place onto the spherical
+  functions of every shell (`Basis.spherical_projection_inplace`, `P V P^T` with the block-diagonal
+  projector `P = sph2cart_basis() @ cart2sph_basis()`, the identity for s and p shells) and its
+  diagonal shifted by 1e-12, with no dense transformation matrix and no second copy of the metric.
 
 ## 3. The embedding potential and its use in other programs
 
@@ -327,7 +333,7 @@ grid and exact Coulomb term) reproduces `active_in_embedding_potential` to 2e-7 
 Shared by both classes: `xc`, `xc_nadd`, `kedf`, `basis_expansion`, `conv_crit`, `ncores`, `isDF`,
 `rys`, `threshold_4c2e`, `threshold_schwarz`, `strict_schwarz`, `multipole_options`,
 `max_memory_ints3c2e`, `sao`, `grids`, `gridsLevel`, `grids_scheme`, `grids_options`,
-`prune_grids`, `harris_step`, `verbose`. With `harris_step = True` both classes also return
+`prune_grids`, `harris_step`, `use_gpu` (section 8), `verbose`. With `harris_step = True` both classes also return
 `Harris_energy` (in `energies['harris']` as well) and `harris`, a dictionary with the pieces of that
 energy and the timings of the step (section 6.1).
 
@@ -800,3 +806,225 @@ point (section 2.1): the grid pass takes 4.7 s for PBE, 10.0 s for PBE0, 36.6 s 
 for TPSS with `rho_cutoff_xc = 1e-6` (energy unchanged to 2e-10 Ha). For 20 molecules sDFT
 therefore keeps a factor of four to five over Kohn-Sham DFT for hybrids, while for meta-GGAs the
 factor is 1.3 to 1.5 (about two for 47 molecules) with the default cutoff.
+
+## 8. GPU (`use_gpu=True`)
+
+```python
+sdft = sDFT(mol, basis, xc='PBE', kedf='LC94', ncores=4, use_gpu=True)
+energy, dmats = sdft.scf()
+fde = FDE(mol, basis, active_atoms=range(24), xc='PBE', kedf='LC94', ncores=4, use_gpu=True)
+energy, dmat_active = fde.scf()
+```
+
+Both classes run on one CUDA GPU (CuPy and Numba CUDA) with the options and results of the CPU (the
+densities, orbitals, energies and the embedding potential come back as NumPy arrays, the embedding
+potential files are the same). On the device: the grid terms of all subsystems, the density-fitted
+Coulomb term (metric, its Cholesky factor, the three-center plan, the `gamma` and `J` passes), the
+linear algebra of the subsystem blocks and DIIS, the nuclear attraction of the one-electron blocks,
+the density on the grid for its pruning, the grid itself where the card's double precision is fast,
+and the Harris step. The density matrices, Kohn-Sham matrices and the DIIS history stay on the device
+across the cycles (and across the freeze-and-thaw cycles of FDE); a cycle sends a few scalars to the
+host. On the host: the k-d tree partition of the grid (once), the metadata of the DF_algo=12 plan,
+the overlap, kinetic-energy and Schwarz factors of the blocks (one percent of the one-electron work),
+the starting density, and two optional terms with their CPU code: the exact exchange of hybrid
+subsystems (RI-K; the occupied orbitals go to the host and the exchange blocks back in every cycle)
+and the four-center Coulomb term (`isDF = False`). Closed shells, as on the CPU.
+
+Code: `pyfock/Integrals/eval_xc_emb_cupy.py` and `eval_xc_emb_cuda_kernels.py` (grid terms),
+`pyfock/XC/kinetic_cuda.py` (the kinetic-energy functionals as CUDA device functions; they equal those
+of `pyfock.XC.kinetic` to rounding), `pyfock/Embedding_Helper_cupy.py` (density fitting, DIIS, linear
+algebra, one-electron blocks, Harris step), `pyfock/Integrals/df_algo12_helpers_cupy.py`
+(`build_plan_cupy(shell_groups=...)`). Tests: `tests/test_fde_sdft_gpu.py`.
+
+### 8.1 Grid terms of all subsystems
+
+The CPU kernel (section 2.1) works leaf by leaf; the device kernels keep its leaves (the plan of
+XC_algo=3, uploaded as for the GPU algorithm 4) and the decomposition into *segments*: the function
+list of a leaf is sorted by subsystem, so the functions of one subsystem are a run of its columns. What
+decides the design is how small the segments are. For the 139-molecule cluster (def2-SVP) a leaf
+carries 152 functions from 33 subsystems on average; a quarter of the segments are a single function
+and another 38 % two (the diffuse s functions of molecules further away). The products with the
+density and potential blocks then cost `sum_I n_I^2 = 1722` per point, against `npad^2 = 25 953` for
+the dense leaf products of the GPU algorithm 4, so the kernels work segment by segment instead of with
+batched GEMMs over whole leaves:
+
+* The basis functions of a chunk of leaves are evaluated in a *function-major* layout (one row of
+  points per function; the shell-warp kernel of algorithm 4 with every lane writing its own point).
+* Density: one block per leaf and one thread per point; every thread goes through the segments of its
+  leaf in order and forms `F_j = sum_i chi_i D^I_ij` and `rho_I = sum_j F_j chi_j` (and the gradient,
+  and tau for a meta-GGA), reading the block of the subsystem through the subsystem-local index of
+  every column (the same element for all threads of a warp: a broadcast). The densities of the
+  subsystems are stored per *pair* (subsystem, point), their sum per point in a fixed order.
+* Functionals: those of the total density once per point (the CuPy implementations of the native xc
+  functionals, the kinetic functional as a device function); the subsystem's own terms per pair, the
+  kinetic functional where `rho_I > rho_cutoff` and, when the subsystem and non-additive xc functionals
+  differ, both where `rho_I > rho_cutoff_xc` (those pairs are gathered first).
+* Pair kernel: the factors of the potential of every pair applied to the segment's functions,
+  `Bm = f0 chi + f . grad chi` (and `ft d_c chi` for a meta-GGA), and the energy terms of every segment
+  (warp sums, then one atomic addition per warp).
+* Potential: one block per leaf, its threads over the elements `(i, j)` of the blocks of all segments
+  of the leaf, `M_ij = sum_k chi_ik Bm_jk` over the leaf's points, added to the subsystem's block with an
+  atomic addition; `V_I = M_I + M_I^T` at the end.
+
+On an RTX 5070 one evaluation for 139 molecules (4.7 million points) took 1.72 s with a first mapping
+(a warp per point with its lanes over the functions of a segment, a 32 x 32 tile per segment for the
+potential) and takes 0.44 s with these kernels (basis functions 0.16 s, density 0.075 s, functionals
+0.04 s, pair kernel 0.11 s, potential 0.07 s), against about 1.0 s per cycle for the CPU kernel on 16
+threads of a Core i9-12900K. `eval_subsystems_cupy(..., precision=cupy.float32)` evaluates the basis
+functions and products in single precision (0.25 s; the xc energy then moves by ~1e-4 Ha for 139
+molecules); `sDFT` uses double precision throughout. The pair kernel is half fp64 transcendentals of the
+kinetic functional, which a GeForce card runs at 1/64 of its single-precision rate.
+
+The xc functionals of the GPU are the CuPy implementations, those of the CPU kernels the NumPy/Numba ones;
+both floor the density at 1e-12. (The CuPy versions of B88 exchange and LYP correlation did not, and a BLYP
+embedding potential differed from the CPU's by up to 7e-7, because FDE evaluates the active density down to
+1e-13; they now floor it as well, which also affects the GPU algorithm 4 of `DFT`, at points of negligible
+density.)
+
+### 8.2 Coulomb term
+
+The fit is that of section 2.2. The metric is computed on the device (`rys_2c2e_symm_cupy`) on cards
+with fast double precision (an A100) and on the host otherwise (`mmd_2c2e_symm`, as on the CPU; on a
+GeForce card it is faster there); the two agree to 2e-12 and change the energy of 139 molecules by
+1.3e-11 Ha. In spherical functions it is projected in place on the device
+(`Basis_cupy.spherical_projection_inplace_cupy`, which KS-DFT's fit on the GPU uses as well: the rows,
+then the columns, of the d and higher shells gathered in chunks of at most 256 MB and multiplied by the
+projector of their angular momentum). The metric is
+factorized in its own memory (cuSOLVER `potrf`, no copy: 14.5 GB for the 42 500 auxiliary functions of
+500 molecules), and every cycle solves with the factor (two triangular solves). The three-center plan is the GPU plan of DF_algo=12 restricted to the pairs within the
+subsystems (`build_plan_cupy(shell_groups=...)`, the argument of the CPU builder); `gamma` and `J` run
+on dense device matrices of the whole basis that are only filled within the blocks (1.25 GB each for
+500 molecules).
+
+### 8.3 Linear algebra, DIIS, setup
+
+* The orthogonalizers of the blocks are computed on the host exactly as on the CPU and uploaded once;
+  the transformations are batched matrix products over the subsystems of the same size, and the
+  diagonalization of a batch is one call of `cupy.linalg.eigh` on the stack (cuSOLVER `syevjBatched` for
+  blocks of up to 32 functions; 8 ms for 500 blocks of 25 functions on the RTX 5070).
+* DIIS keeps its history on the device; the inner products are row-wise reductions, the small linear
+  system is solved on the host.
+* One-electron blocks: overlap, kinetic energy and Schwarz factors on the host (the first pass of
+  `block_one_electron`), the attraction by all nuclei (99 % of the work: 6.6 of 6.7 s for 300 molecules
+  on 4 threads) on the device, with the kernel of `nuc_mat_symm_cupy` restricted to the pairs within
+  the blocks by its Schwarz screen.
+* The grid is built on the device when the card's double precision is at least a quarter of its
+  single-precision rate (`grids_options={'use_gpu': ...}` overrides this); on the RTX 5070 the screened
+  GPU Becke partition takes 7 s for 139 molecules, the threaded CPU one 2.5 s (16 threads).
+* Pruning: after the starting density has been evaluated on the device, the dropped points are removed
+  from the plan as it is (`eval_xc_emb_cupy.compact_plan`: the leaves keep their shell lists, the device
+  copy is compacted on the device) instead of partitioning the grid a second time.
+
+### 8.4 FDE and the supermolecular expansion
+
+One density on a frozen background (`eval_embedded_cupy`) uses the passes of the GPU algorithm 4 (the
+leaves' blocks of the density matrix gathered, batched GEMMs), with the background added to the density
+before the functionals and the terms of the active density evaluated as in `eval_xc_emb.eval_embedded`.
+`FDE` runs the same methods on the host or on the device (NumPy or CuPy arrays); its embedding potential
+is copied to the host at the end, so `embedding_potential_matrix` and `write_embedding_potential` are
+unchanged. The supermolecular expansion of `sDFT` evaluates every subsystem in the background of the
+others with the same function.
+
+### 8.5 Validation
+
+Against the CPU code, on the RTX 5070 (the same tests pass on an A100 80GB):
+
+| what | GPU - CPU |
+|---|---|
+| kinetic functionals, all 29 (`kedf_compute_cupy`) | 1e-15 relative (1e-11 to 7e-10 where a derivative is a difference of nearly equal terms) |
+| grid terms of all subsystems: LDA/TF, PBE/LC94, PBE without kinetic functional, TPSS/LC94 (also with `rho_cutoff_xc = 1e-6`), BLYP/APBEK with PBE non-additive, PBE0 (semilocal part) | energies 9e-13 Ha, subsystem energies 2e-13, potential blocks 3e-15 (TPSS 2e-12: CuPy against Numba meta-GGA) |
+| one density on a frozen background (PBE, LDA, TPSS, BLYP/PBE; with and without the subsystem potential) | energies 1e-13 Ha, potential 6e-13 (largest element 47) |
+| sDFT, 5 molecules: monomolecular PBE/LC94, LDA/TF, TPSS/LC94, BP86/TW02 with PBE non-additive, PBE0, four-center integrals, spherical functions, Harris step; supermolecular PBE/LC94, LDA/TF four-center, PBE with the Harris step | total energy 1.1e-12 Ha, Harris energy 1.5e-11 Ha, the same number of cycles |
+| FDE, 5 molecules (3 + 12 atoms): frozen environment, freeze-and-thaw, LDA/TF four-center, supermolecular, TPSS, PBE0 active / PBE environment, spherical functions, Harris step | total energy 1e-12 Ha in the same iterations of every SCF; embedding potential and the written `.npz`/text files 2e-12 |
+| sDFT, water clusters of 32 to 500 molecules, PBE/LC94 (section 8.6) | 1.5e-11 Ha ((H2O)139 of the paper set, 10 cycles on both) to 5e-10 Ha ((H2O)500, 12 cycles on both) |
+
+`tests/test_fde_sdft_gpu.py` (marked `gpu`, 33 tests, 26 s on the RTX 5070 with the kernels compiled) checks these with tolerances
+of 1e-9 Ha for the energies (1e-10 for the grid terms), the same numbers of cycles and iterations, and
+the embedding-potential files.
+
+### 8.6 Timings
+
+Water spheres of 32, 139, 300 and 500 molecules carved from one liquid-water snapshot
+(`benchmarks_tests/sdft_gpu_water`: the structures, one directory per run with its script, log and results,
+`collect.py` and a README), PBE with LC94, def2-SVP (Cartesian), def2-universal-jfit, level-3 grid pruned by
+the starting density, `conv_crit = 1e-7`, one subsystem per molecule. Wall time of `scf()`: GPU runs after a
+warm-up calculation of the same system in the same process, CPU runs after a 5-molecule warm-up (the
+compiled kernels loaded). The GPU is an A100 80GB PCIe with 4 host cores of its node (Xeon E5-2650 v4); the
+CPU reference is a complete ara CPU node (2 x 12-core Xeon E5-2650 v4, all 48 hardware threads; one thread
+per physical core, pinned, is 1 to 5 % slower), next to a Core i9-12900K at 16 threads and an RTX 5070
+(12 GB, 4 host threads):
+
+| molecules | basis / auxiliary functions | grid points | A100 | ara node, 48 threads | i9-12900K, 16 threads | RTX 5070 | A100 vs ara node |
+|---|---|---|---|---|---|---|---|
+| 32 | 800 / 2 720 | 0.88 M | 1.2 s | 3.2 s | 2.4 s | 1.7 s | 2.6x |
+| 139 | 3 475 / 11 815 | 3.7 M | 7.7 s | 21.7 s | 21.8 s | 16.9 s | 2.8x |
+| 300 | 7 500 / 25 500 | 7.9 M | 23.0 s | 68.0 s | 83.8 s | 120 s (pages) | 3.0x |
+| 500 | 12 500 / 42 500 | 13.2 M | 53.2 s | 163.7 s | | | 3.1x |
+
+Every run of a size converges in the same number of cycles (10, 12, 12, 12) to energies within 5e-10 Ha
+of each other; for (H2O)500 -38142.5328396932 Ha on the CPU node and -38142.5328396937 Ha on the A100. The
+500-molecule calculation needs 27 GB of host memory on the CPU (the metric alone is 14.5 GB), 11.6 GB of
+host and at most 45 GB of device memory on the A100 (including the blocks CuPy keeps for reuse).
+
+The cycles and the setup gain differently (A100 against the 48 threads of the ara node):
+
+| molecules | time per cycle (grid terms, Coulomb, DIIS) | setup (everything else) |
+|---|---|---|
+| 139 | 0.24 s against 1.22 s (5.0x) | 4.8 s against 7.0 s (1.5x) |
+| 300 | 0.65 s against 3.08 s (4.8x) | 15.3 s against 31.0 s (2.0x) |
+| 500 | 1.31 s against 5.36 s (4.1x) | 37.4 s against 99.3 s (2.7x) |
+
+Steps of the 500-molecule calculation in s:
+
+| step | A100 | ara node, 48 threads |
+|---|---|---|
+| one-electron integrals | 3.94 | 11.76 |
+| metric / its Cholesky factorization / three-center plan | 5.97 / 1.60 / 2.30 | 9.30 / 42.52 / 3.46 |
+| grid construction | 11.79 | 28.25 |
+| grid partition and pruning | 11.43 | 3.57 |
+| Coulomb matrices, 12 cycles (`gamma` / solve / `J`) | 7.86 (3.26 / 0.24 / 4.36) | 21.96 (7.18 / 7.26 / 6.96) |
+| exchange-correlation and non-additive terms, 12 cycles | 7.82 | 41.71 |
+| DIIS and diagonalization, 12 cycles | 0.10 | 0.67 |
+| complete `scf()` | 53.19 | 163.68 |
+
+One evaluation of the grid terms takes 0.65 s on the A100 (basis functions 0.13 s, densities 0.18 s,
+functionals 0.05 s, pair kernel 0.10 s, potential 0.14 s) against 3.5 s on the CPU node, and it grows
+linearly (0.18, 0.39 and 0.65 s for 139, 300 and 500 molecules). What dominates the A100 run at 500 molecules
+is setup that grows quadratically with the system or runs on the four host cores: the Becke partition of the
+grid (it evaluates the cell function of an atom over all atoms, for every point, as the CPU kernel it
+reproduces: 0.8, 4.1 and 11.8 s), the partition of the grid into leaves and its device tables (the k-d tree
+and the shell lists on the host), the metric (Rys quadrature, one element per thread) and the attraction of
+the blocks by all nuclei (the kernel of `nuc_mat_symm_cupy`). These are the steps to move to the device or to
+make linear for larger systems; the Cholesky factorization, the largest step on the CPU, takes 1.6 s on the
+A100.
+
+The RTX 5070 runs double precision at 1/64 of its single-precision rate and has 12 GB: it is 1.3 to 1.4
+times faster than 16 threads of the i9 up to 139 molecules; at 300 molecules the calculation needs 12.8 GB
+(the factor of the metric alone 5.2 GB), the driver pages and the run is slower than the CPU.
+
+Larger spheres, the Harris step and Kohn-Sham DFT of the whole system (`benchmarks_tests/sdft_gpu_water/final`,
+same settings, 24 threads of the ara node, one per physical core). Its spheres are complete; the spheres above
+miss 1 to 46 molecules of the liquid within their radius, which does not affect the comparison of machines.
+Wall time of `scf()` in s:
+
+| molecules | sDFT, 24 threads | sDFT, A100 | sDFT + Harris step, 24 threads | sDFT + Harris step, A100 | KS-DFT, 24 threads |
+|---|---|---|---|---|---|
+| 139 | 22.4 | 7.7 | 46.0 | 13.2 | 230.5 |
+| 300 | 69.4 | 23.0 | 204.6 | 74.5 | 1499 |
+| 500 | 175.7 | 53.7 | 623.9 | | |
+| 800 | 443.0 | 147.5 | | | |
+
+sDFT lies 8.2, 10.4 and 10.9 mHa per molecule above KS-DFT for 32, 139 and 300 molecules; with the Harris
+step 0.44, 0.45 and 0.47 mHa per molecule below it. The CPU and the A100 agree to 1.4e-9 Ha (800 molecules).
+
+### 8.7 Limitations
+
+* Meta-GGAs: the CuPy implementations of TPSS and r2SCAN dominate (4.2 s per evaluation for TPSS on the
+  32 million pairs of 139 molecules on the RTX 5070, of 5.0 s); `rho_cutoff_xc` reduces the pairs.
+* Hybrids (exact exchange) and four-center integrals run on the host (the CPU code), the rest on the GPU.
+* Memory: the dense metric (`8 naux^2` bytes) and two dense matrices of the whole basis on the device; a
+  12 GB card runs about 150 to 200 water molecules with def2-SVP without paging (300 need 12.8 GB),
+  (H2O)800 runs on an 80 GB card (80.7 GB in use at the peak), (H2O)1000 does not (the metric alone is
+  57.8 GB). The Harris step builds the DF_algo=12 plan of all pairs of the whole system: 300 molecules fit
+  on the 80 GB card, 500 on a CPU node with 125 GB.
+* Setup steps that grow quadratically or run on the host dominate the largest systems (section 8.6).
