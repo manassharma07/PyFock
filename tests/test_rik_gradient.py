@@ -18,7 +18,6 @@ import pytest
 import scipy.linalg
 
 from pyfock import Basis, Data, DFT, DFT_Grad, Integrals, Mol
-from pyfock.DFT_Helper_Coulomb import _pseudo_cartesian_metric_diagonal
 from pyfock.Integrals import df_algo11_exchange as algo11x
 from pyfock.Integrals import df_algo12_grad as grad12
 from pyfock.Integrals.df_algo10_helpers import STRICT_PAIR_CUTOFF
@@ -54,7 +53,7 @@ def test_row_weights_reproduce_coulomb_kernel(sao, strict):
     nao = basis.bfs_nao
     rng = np.random.default_rng(1)
     if sao:
-        metric_diag = _pseudo_cartesian_metric_diagonal(aux, aux.cart2sph_operator_blockwise(V), aux.sph2cart_basis()) + 1e-12
+        metric_diag = aux.spherical_projection_diagonal(V) + 1e-12
         T = aux.cart2sph_basis()
         c_fit = rng.standard_normal(T.shape[0])
         c_cart = T.T @ c_fit

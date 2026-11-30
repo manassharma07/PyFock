@@ -526,13 +526,17 @@ def _build_batch(plan, batch, offsets, values):
 # ----------------------------------------------------------------------------
 def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold,
                     strict_schwarz, sao=False, max_memory_gb=None, options=None,
-                    cp_stream=None, *, batch_memory_gb=None, debug=False):
+                    cp_stream=None, *, batch_memory_gb=None, debug=False, shell_groups=None):
     """Build CPU-identical metadata and evaluate the cached near-field blocks on the GPU.
 
     ``batch_memory_gb`` optionally limits extra direct workspace (default: at most 1 GB and one
     quarter of currently free memory); a whole shell-pair row block must fit in it.  Inputs may
     be NumPy or CuPy arrays.  ``debug`` verifies the device near-field screening, the column
     offsets and counts, and finiteness after every build, including direct batches.
+    ``shell_groups`` restricts the plan to the shell pairs within groups, as in the CPU builder
+    (:func:`~pyfock.Integrals.df_algo12_helpers._plan_metadata`; subsystem DFT in the
+    monomolecular basis expansion): ``gamma`` and ``J`` are then those of a density matrix that
+    is block-diagonal in the groups.
     """
     if cp is None:
         raise ImportError('DF_algo=12 on the GPU requires CuPy')
@@ -556,7 +560,7 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
 
     host = _plan_metadata(basis, auxbasis, _host(sqrt_ints4c2e_diag), _host(sqrt_diag_ints2c2e),
                           threshold, strict_schwarz, sao, max_memory_gb, options=options,
-                          columns_fn=columns_fn, translate_fn=translate_fn)
+                          shell_groups=shell_groups, columns_fn=columns_fn, translate_fn=translate_fn)
     if max(host.shell_l.max(), host.aux_l.max()) > 6:
         raise ValueError('DF_algo=12 CUDA supports orbital and auxiliary shells through l=6')
     if max(host.n_pairs_total, host.naux, host.aux_off.size) > np.iinfo(np.int32).max:

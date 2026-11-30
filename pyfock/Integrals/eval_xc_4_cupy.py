@@ -493,6 +493,9 @@ if cp is not None:
     _factor_tau = cp.ElementwiseKernel(
         'float64 w, float64 vtau', 'T gt', 'double a = 0.25 * w * vtau; gt = isfinite(a) ? (T)a : (T)0;',
         'pyfock_xc4_factor_tau')
+else:                                   # pragma: no cover - CPU-only install
+    # the names exist (other modules import them) but are never called without CuPy
+    _finite_or_zero = _factors_lda = _factors_gga = _factor_tau = None
 
 
 # ---------------------------------------------------------------------------------------------------

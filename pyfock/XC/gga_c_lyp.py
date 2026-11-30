@@ -88,7 +88,8 @@ def gga_c_lyp_e_cupy(rho, sigma):
     # Corresponds to 106 id in Libxc
     # Adapted from https://github.com/dylan-jayatilaka/tonto/blob/master/foofiles/dft_functional.foo
     # Return the values of the Lee-Yang-Parr energy density and potential
-    # rho = cp.maximum(rho, 1e-12)
+    # the density floor of the CPU implementation above (the reference)
+    rho = cp.maximum(rho, np.float64(1e-12))
     # Constants
     # cupy.fuse infers the type of bare Python scalars inside the kernel and may
     # evaluate these constants in single precision; np.float64 pins them (see
@@ -116,7 +117,8 @@ def gga_c_lyp_v_cupy(rho, sigma):
     # Corresponds to 106 id in Libxc
     # Adapted from https://github.com/dylan-jayatilaka/tonto/blob/master/foofiles/dft_functional.foo
     # Return the derivatives of the LYP correlation functional.
-    # rho = cp.maximum(rho, 1e-12)
+    # the density floor of the CPU implementation above (the reference)
+    rho = cp.maximum(rho, np.float64(1e-12))
     # cupy.fuse infers the type of bare Python scalars inside the kernel and may
     # evaluate these constants in single precision; np.float64 pins them (see
     # the CPU implementation above, which is the reference).

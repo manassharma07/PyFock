@@ -16,7 +16,6 @@ def main():
     from pyfock import Integrals
     from pyfock.Integrals import df_algo12_helpers as algo12
     from pyfock.Integrals.schwarz_helpers import eri_4c2e_diag
-    from pyfock.DFT_Helper_Coulomb import _pseudo_cartesian_metric_diagonal
     for xyz in MOLECULES + ['Tetracontane_C40H82.xyz']:
         if not os.path.exists(os.path.join(HERE, xyz)):
             print(xyz, 'not found')
@@ -24,7 +23,7 @@ def main():
         mol, basis, aux, dft = setup(xyz, 8)
         metric_cart = Integrals.rys_2c2e_symm(aux)
         metric_sph = aux.cart2sph_operator_blockwise(metric_cart)
-        diag_pc = _pseudo_cartesian_metric_diagonal(aux, metric_sph, aux.sph2cart_basis()) + 1e-12
+        diag_pc = aux.spherical_projection_diagonal(metric_cart) + 1e-12
         sqrt4 = np.sqrt(np.abs(eri_4c2e_diag(basis)))
         sqrt2 = np.sqrt(np.abs(diag_pc))
         plan = algo12._plan_metadata(basis, aux, sqrt4, sqrt2, 1e-9, False, sao=True)

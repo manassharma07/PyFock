@@ -143,14 +143,14 @@ def test_exchange_rejects_partially_cached_plan():
 
 
 def test_pseudo_cartesian_metric_diagonal_matches_dense():
-    from pyfock.DFT_Helper_Coulomb import _pseudo_cartesian_metric_diagonal
+    # Schwarz bounds of the SAO fits: diag(S (C V C^T) S^T), S = sph2cart_basis(), from V's diagonal shell blocks
     mol = Mol(atoms=[list(a) for a in WATER])
     aux = Basis(mol, {"all": Basis.load(mol=mol, basis_name=AUX_BASIS_NAME)})  # has d, f (and g) shells
     metric_cart = Integrals.rys_2c2e_symm(aux)
     metric_sph = aux.cart2sph_operator_blockwise(metric_cart)
     S = aux.sph2cart_basis()
     dense = S @ metric_sph @ S.T
-    np.testing.assert_allclose(_pseudo_cartesian_metric_diagonal(aux, metric_sph, S), np.diag(dense), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(aux.spherical_projection_diagonal(metric_cart), np.diag(dense), rtol=1e-12, atol=1e-12)
 
 
 def test_mo_factor_matches_density_factor_path():
