@@ -63,3 +63,42 @@ def test_def2_cd_ecp_is_parsed_and_applied():
     assert [ecp["ncore"] for ecp in basis.ecps] == [28, 28]
     assert [ecp["local_label"] for ecp in basis.ecps] == ["f", "f"]
     assert set(basis.ecps[0]["projector_terms"]) == {0, 1, 2}
+
+
+def test_spherical_projection_in_place_matches_the_dense_transformation():
+    # an auxiliary basis with d, f and g shells; P = sph2cart_basis() @ cart2sph_basis(), applied blockwise
+    mol = build_h2o_mol()
+    aux = build_basis(mol, "def2-universal-jfit")
+    offsets, sizes, index, projectors = aux.spherical_projector_tables()
+    assert sorted(set(sizes.tolist())) == [6, 10, 15]
+    s2c, c2s = aux.sph2cart_basis(), aux.cart2sph_basis()
+    A = np.random.default_rng(5).standard_normal((aux.bfs_nao, aux.bfs_nao))
+    projected = aux.spherical_projection_inplace(A.copy())
+    assert np.abs(projected - s2c @ c2s @ A @ c2s.T @ s2c.T).max() < 1e-13
+    # a projection: applying it again changes nothing
+    assert np.abs(aux.spherical_projection_inplace(projected.copy()) - projected).max() < 1e-13
+    # the metric of the density fits: s2c @ (metric in the spherical functions) @ s2c.T, and its diagonal
+    S = A + A.T
+    dense = s2c @ aux.cart2sph_operator_blockwise(S) @ s2c.T
+    assert np.abs(aux.spherical_projection_inplace(S.copy()) - dense).max() < 1e-13
+    assert np.abs(aux.spherical_projection_diagonal(S) - np.diag(dense)).max() < 1e-13
+
+
+def test_one_sided_projection_and_vector_transforms_match_the_dense_matrices():
+    mol = build_h2o_mol()
+    aux = build_basis(mol, "def2-universal-jfit")
+    s2c, c2s = aux.sph2cart_basis(), aux.cart2sph_basis()
+    P = s2c @ c2s
+    rng = np.random.default_rng(7)
+    A = rng.standard_normal((aux.bfs_nao, aux.bfs_nao))
+    assert np.abs(aux.spherical_projection_inplace(A.copy(), columns=False) - P @ A).max() < 1e-13
+    B = rng.standard_normal((7, aux.bfs_nao))           # e.g. three-center integrals (ij|P), one row per pair
+    assert np.abs(aux.spherical_projection_inplace(B.copy(), rows=False) - B @ P.T).max() < 1e-13
+    x, X = rng.standard_normal(aux.bfs_nao), rng.standard_normal((aux.bfs_nao, 3))
+    y = rng.standard_normal(c2s.shape[0])
+    assert np.abs(aux.cart2sph_vector_blockwise(x) - c2s @ x).max() < 1e-13
+    assert np.abs(aux.cart2sph_vector_blockwise(X) - c2s @ X).max() < 1e-13
+    assert np.abs(aux.sph2cart_vector_blockwise(y) - c2s.T @ y).max() < 1e-13
+    W = rng.standard_normal((c2s.shape[0], c2s.shape[0]))
+    W = W + W.T
+    assert np.abs(aux.sph2cart_dmat_blockwise(W) - c2s.T @ W @ c2s).max() < 1e-12

@@ -14,7 +14,8 @@ from pyfock import Data
 from pyfock import Dispersion
 from pyfock.Basis import Basis
 from pyfock.Mol import Mol
-from pyfock.DFT_Helper_Coulomb import _pseudo_cartesian_metric_diagonal, metric_cholesky_cupy, metric_solve_cupy
+from pyfock.DFT_Helper_Coulomb import metric_cholesky_cupy, metric_solve_cupy
+import pyfock.Basis_cupy as Basis_cupy
 from pyfock.Integrals.df_algo10_helpers import STRICT_PAIR_CUTOFF
 
 try:
@@ -379,8 +380,9 @@ class DFT_Grad:
             Ymat = Y.reshape(naux, -1)
             W = Ymat @ Ymat.T
             if dft_obj.sao:
-                c2sph_aux = dft_obj.auxbasis.cart2sph_basis()
-                W = c2sph_aux.T @ W @ c2sph_aux
+                # W weights the spherical metric T (P|Q) T^T (T = cart2sph_basis()), so in the Cartesian
+                # auxiliary functions it is T^T W T, as a density matrix (not the inverse of T . T^T)
+                W = dft_obj.auxbasis.sph2cart_dmat_blockwise(W)
         Integrals.df_algo11_exchange.gradient_rows(exchange, X, Y, scale=scale, dmat=dmat, coeff=coulomb_coeff)
         return np.ascontiguousarray(W)
 
@@ -397,8 +399,8 @@ class DFT_Grad:
         Y = Integrals.df_algo11_exchange_cupy.occupied_fit_blocks_cupy(exchange, X, metric_fit)
         W = Integrals.df_algo11_exchange_cupy.exchange_metric_weights_cupy(Y)
         if dft_obj.sao:
-            c2sph_aux = cp.asarray(dft_obj.auxbasis.cart2sph_basis())
-            W = c2sph_aux.T @ W @ c2sph_aux
+            # T^T W T (T = cart2sph_basis()), as on the CPU, without the dense T
+            W = Basis_cupy.sph2cart_dmat_cupy(W, dft_obj.auxbasis)
         return X, Y, W
 
     def _nuclear_repulsion_grad(self):
@@ -582,8 +584,9 @@ class DFT_Grad:
             # near/far classification and group moments.
             start = timer()
             if dft_obj.sao:
-                metric_diag = _pseudo_cartesian_metric_diagonal(
-                    auxbasis, ints2c2e_sph, auxbasis.sph2cart_basis()) + 1e-12
+                # the SCF's Schwarz bounds: the diagonal of the projected metric P V P^T (+ its 1e-12 shift),
+                # from the diagonal shell blocks of V
+                metric_diag = auxbasis.spherical_projection_diagonal(ints2c2e) + 1e-12
             else:
                 metric_diag = _to_host(ints2c2e.diagonal())
             plan = Integrals.df_algo12_grad.build_grad_plan(
@@ -645,10 +648,10 @@ class DFT_Grad:
                 # usual gradient formula holds since T is geometry
                 # independent. (A projected gamma, as algorithms 11 and 12
                 # produce it in SAO mode, has the same T gamma.)
-                c2sph_aux = auxbasis.cart2sph_basis()
-                gamma_sph = gamma_fit if gamma_fit is not None else c2sph_aux @ _to_host(gamma)
+                gamma_sph = (gamma_fit if gamma_fit is not None
+                             else auxbasis.cart2sph_vector_blockwise(_to_host(gamma)))      # T gamma
                 c_sph = scipy.linalg.solve(ints2c2e_sph, gamma_sph, assume_a='pos')
-                df_coeff = c2sph_aux.T @ c_sph
+                df_coeff = auxbasis.sph2cart_vector_blockwise(c_sph)                   # T^T c_sph
             elif use_gpu:
                 # cuSOLVER's Cholesky factorization (half the work of an LU) and two triangular
                 # solves, so the naux x naux metric never leaves the device.

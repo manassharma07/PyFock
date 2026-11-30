@@ -45,7 +45,10 @@ system and its occupied eigenvalues. This energy (``Harris_energy``) does not co
 approximate kinetic-energy functional any more and is much closer to a Kohn-Sham calculation of
 the whole system than the subsystem energy is; the subsystem densities are not changed.
 
-Only closed-shell subsystems and CPUs are supported. See docs/fde_sdft.md.
+Only closed-shell subsystems are supported. With ``use_gpu=True`` the grid terms, the density-fitted Coulomb
+term, the linear algebra of the blocks and DIIS run on the GPU (CuPy and Numba CUDA,
+:mod:`pyfock.Integrals.eval_xc_emb_cupy`, :mod:`pyfock.Embedding_Helper_cupy`), the matrices staying on the
+device across the cycles. See docs/fde_sdft.md (section 8 for the GPU).
 """
 import copy
 import os
@@ -65,6 +68,39 @@ from .Integrals.block_one_electron import block_one_electron
 from . import Embedding_Helper as EH
 
 __all__ = ['sDFT']
+
+
+def _require_gpu():
+    """Raise a clear error when ``use_gpu=True`` is asked for without CuPy or a CUDA device."""
+    try:
+        import cupy as cp
+        from numba import cuda
+        available = cuda.is_available() and cp.cuda.runtime.getDeviceCount() > 0
+    except Exception:
+        available = False
+    if not available:
+        raise RuntimeError('use_gpu=True needs CuPy, Numba CUDA and a CUDA device; none is available here.')
+
+
+def _gpu_name():
+    try:
+        import cupy as cp
+        dev = cp.cuda.Device()
+        props = cp.cuda.runtime.getDeviceProperties(dev.id)
+        name = props['name'].decode() if isinstance(props['name'], bytes) else str(props['name'])
+        return name + ' (' + format(props['totalGlobalMem'] / 1e9, '.0f') + ' GB)'
+    except Exception as error:                      # pragma: no cover
+        return 'unknown (' + str(error) + ')'
+
+
+def _gpu_double_precision_is_fast():
+    """Whether the current GPU runs double precision at least at a quarter of its single-precision rate
+    (data-centre cards such as the A100: 1/2; GeForce cards: 1/64)."""
+    try:
+        import cupy as cp
+        return int(cp.cuda.Device().attributes.get('SingleToDoublePrecisionPerfRatio', 64)) <= 4
+    except Exception:                               # pragma: no cover
+        return False
 
 
 def _basis_with_cutoff(basis, ao_cutoff):
@@ -120,6 +156,8 @@ class sDFT:
         Charge of every subsystem (default: all neutral). Positive charges remove electrons.
     basis_expansion : {'monomolecular', 'supermolecular'}, optional
         Basis functions of each subsystem: those of its own atoms (default) or those of all atoms.
+    use_gpu : bool, optional
+        Run on the GPU (see the attribute ``use_gpu`` and docs/fde_sdft.md, section 8).
 
     Examples
     --------
@@ -130,7 +168,8 @@ class sDFT:
     """
 
     def __init__(self, mol, basis, subsystems=None, auxbasis=None, xc=None, kedf='LC94', xc_nadd=None,
-                 conv_crit=1e-7, gridsLevel=3, ncores=1, charges=None, basis_expansion='monomolecular'):
+                 conv_crit=1e-7, gridsLevel=3, ncores=1, charges=None, basis_expansion='monomolecular',
+                 use_gpu=False):
         self.mol = mol
         """ The whole system. """
         self.basis = basis
@@ -236,6 +275,11 @@ class sDFT:
         the error of the subsystem-DFT energy against a Kohn-Sham calculation of the whole system. The step
         needs the integrals between the subsystems once: in the monomolecular expansion it costs about as
         much as the subsystem calculation itself (see docs/fde_sdft.md). """
+        self.use_gpu = bool(use_gpu)
+        """ Run on the GPU (CuPy and Numba CUDA): the grid terms of all subsystems, the density-fitted Coulomb
+        term, the linear algebra of the blocks and DIIS on the device, the data kept there across the cycles
+        (see docs/fde_sdft.md, section 8). The one-electron integrals, the exact exchange of hybrid
+        functionals and the four-center Coulomb term (`isDF=False`) are evaluated on the host. """
         self.verbose = True
         """ Print the progress of the calculation. """
 
@@ -332,10 +376,13 @@ class sDFT:
             self.Harris_energy = None
             self.harris = {}
             self._dfplan_all = None
+            if self.use_gpu:
+                _require_gpu()
+                self._print('GPU: ' + _gpu_name() + '.')
             if self.basis_expansion == 'monomolecular':
-                E = self._scf_monomolecular()
+                E = self._scf_monomolecular_gpu() if self.use_gpu else self._scf_monomolecular()
             else:
-                E = self._scf_supermolecular()
+                E = self._scf_supermolecular_gpu() if self.use_gpu else self._scf_supermolecular()
             if self.harris_step:
                 self._harris()
             self._dfplan_all = None           # the stored three-center integrals are not kept after the run
@@ -349,7 +396,12 @@ class sDFT:
         """Harris energy of the converged subsystem densities (see `harris_step`)."""
         t0 = timer()
         isDF = bool(self.isDF)
-        res = EH.harris_energy(self.mol, self.basis, self.total_density_matrix(), self.grids.coords,
+        if self.use_gpu:
+            from . import Embedding_Helper_cupy as EHG
+            harris = EHG.harris_energy_cupy
+        else:
+            harris = EH.harris_energy
+        res = harris(self.mol, self.basis, self.total_density_matrix(), self.grids.coords,
                                self.grids.weights, self.xc, auxbasis=self.auxbasis,
                                df=self._df if isDF else None, dfplan=self._dfplan_all if isDF else None,
                                isDF=isDF, sao=self.sao, ncores=int(self.ncores),
@@ -360,6 +412,8 @@ class sDFT:
         self.Harris_energy = res['harris']
         self.energies['harris'] = res['harris']
         self.harris = {key: res[key] for key in ('functional', 'band', 'gap', 'timings')}
+        if self.use_gpu and isDF:
+            self._df.release()            # the factor of the metric on the device
         self.timings['harris'] = timer() - t0
 
     # ------------------------------------------------------------------------------------
@@ -370,6 +424,10 @@ class sDFT:
         if generated:
             options = dict(self.grids_options)
             options.setdefault('sort', False)      # the grid partition orders the points itself
+            if self.use_gpu:
+                # the screened Becke partitioning on the device where double precision is fast (on a GeForce
+                # card the threaded CPU kernel is faster)
+                options.setdefault('use_gpu', _gpu_double_precision_is_fast())
             grids = Grids(mol, level=self.gridsLevel, ncores=int(self.ncores), scheme=self.grids_scheme,
                           verbose=self.verbose, **options)
         self.timings['grids'] = timer() - t0
@@ -818,6 +876,489 @@ class sDFT:
         return E
 
     # ------------------------------------------------------------------------------------
+    def _scf_monomolecular_gpu(self):
+        """:meth:`_scf_monomolecular` on the GPU: the same layout, starting density, grid and plans, with
+        the grid terms, the Coulomb term, the block linear algebra and DIIS on the device (the density
+        matrices, Kohn-Sham matrices and DIIS history stay there across the cycles)."""
+        import cupy as cp
+        from . import Embedding_Helper_cupy as EHG
+        from .Integrals import eval_xc_emb_cupy as embg
+        tm = self.timings
+        ncores = int(self.ncores)
+        funcs = self.funcs
+        nsub = self.nsub
+        stream = cp.cuda.get_current_stream()
+
+        def sync():
+            stream.synchronize()
+
+        t0 = timer()
+        mol, basis, perm_to_given = self._ordered_system()
+        nel = self._electrons(mol)
+        nao = int(basis.bfs_nao)
+        bf_atoms = np.asarray(basis.bfs_atoms, dtype=np.int64)
+        atom_sub = np.repeat(np.arange(nsub), [len(a) for a in self.subsystems])
+        bf_sub = atom_sub[bf_atoms]
+        sh_bf0 = np.asarray(basis.shell_bfs_offset, dtype=np.int64)
+        sh_sub = np.ascontiguousarray(bf_sub[sh_bf0])
+        sub_n = np.bincount(bf_sub, minlength=nsub).astype(np.int64)
+        b0 = np.zeros(nsub + 1, dtype=np.int64)
+        b0[1:] = np.cumsum(sub_n)
+        self.bfs_of_subsystem = [perm_to_given[b0[I]:b0[I + 1]] for I in range(nsub)]
+        self._print('\n' + str(mol.natoms) + ' atoms, ' + str(int(mol.nelectrons)) + ' electrons, ' + str(nao)
+                    + ' basis functions; subsystems with ' + str(int(sub_n.min())) + ' to ' + str(int(sub_n.max()))
+                    + ' basis functions; ' + ('spherical' if self.sao else 'Cartesian') + ' basis functions.')
+        tm['subsystems'] = timer() - t0
+
+        # ---- one-electron integrals of every subsystem block: overlap, kinetic energy and Schwarz factors on the
+        # host, the attraction by all nuclei (most of the work) on the device
+        t0 = timer()
+        S_1e, T_1e, V_flat_1e, Q_1e = EHG.block_one_electron_cupy(basis, mol, b0, schwarz_screening=self.strict_schwarz,
+                                                                  ncores=ncores)
+        blk = np.zeros(nsub + 1, dtype=np.int64)
+        blk[1:] = np.cumsum(sub_n ** 2)
+        sqrt_diag = np.zeros((nao, nao))
+        for I in range(nsub):
+            a, b = int(b0[I]), int(b0[I + 1])
+            sqrt_diag[a:b, a:b] = Q_1e[blk[I]:blk[I + 1]].reshape(b - a, b - a)
+        S_blk = [S_1e[blk[I]:blk[I + 1]].reshape(int(sub_n[I]), int(sub_n[I])) for I in range(nsub)]
+        T_flat = cp.asarray(T_1e)
+        H_flat = T_flat + V_flat_1e
+        del V_flat_1e
+        if getattr(basis, 'has_ecp', False):
+            Vecp = Integrals.ecp_mat_symm(basis)
+            Vecp_flat = np.concatenate([Vecp[int(b0[I]):int(b0[I + 1]), int(b0[I]):int(b0[I + 1])].ravel()
+                                        for I in range(nsub)])
+            H_flat += cp.asarray(Vecp_flat)
+        Enn = EH.nuclear_repulsion(mol)
+        sync()
+        tm['one_electron'] = timer() - t0
+
+        # ---- Coulomb: the fit on the device; four-center integrals on the host
+        t0 = timer()
+        if self.isDF:
+            if self.auxbasis is None:
+                self.auxbasis = Basis(self.mol, {'all': Basis.load(mol=self.mol, basis_name='def2-universal-jfit')})
+            df = EHG.DensityFitGPU(self.auxbasis, sao=self.sao, threshold_schwarz=self.threshold_schwarz,
+                                   strict_schwarz=self.strict_schwarz, multipole_options=self.multipole_options,
+                                   max_memory_ints3c2e=self.max_memory_ints3c2e, verbose=self.verbose)
+            dfplan = df.make_plan(basis, sqrt_diag, shell_groups=sh_sub, verbose=self.verbose)
+            self._df = df
+        else:
+            fc = EH.FourCenterCoulomb(basis, sh_sub, threshold=self.threshold_4c2e, rys=self.rys, verbose=self.verbose)
+        del sqrt_diag
+        sync()
+        tm['coulomb_setup'] = timer() - t0
+
+        # ---- exact exchange of every subsystem (hybrid functionals): on the host, as on the CPU
+        exx = funcs.exx
+        xk = None
+        if exx != 0.0 and self.isDF:
+            t0 = timer()
+            species_all = {str(sp) for sp in mol.basisSpecies}
+            text = EH.basis_blocks(basis.basisSet, species_all)
+            aux_text = EH.basis_text(species_all, str(self.auxbasis_exchange))
+            atom0 = np.concatenate(([0], np.cumsum([len(a) for a in self.subsystems]))).astype(np.int64)
+            xk = []
+            for I in range(nsub):
+                atoms_I = list(range(int(atom0[I]), int(atom0[I + 1])))
+                species = {str(mol.basisSpecies[i]) for i in atoms_I}
+                basis_I = EH.submolecule(mol, atoms_I, 0, EH.basis_blocks(text, species)).basis
+                aux_I = EH.submolecule(mol, atoms_I, 0, EH.basis_blocks(aux_text, species)).basis
+                a, b = int(b0[I]), int(b0[I + 1])
+                if int(basis_I.bfs_nao) != b - a:
+                    raise RuntimeError('The basis of subsystem ' + str(I) + ' does not match its block.')
+                Qb = Q_1e[blk[I]:blk[I + 1]].reshape(b - a, b - a)
+                xk.append(EH.FittedExchange(basis_I, aux_I, np.ascontiguousarray(Qb), sao=self.sao,
+                                            threshold_schwarz=self.threshold_schwarz,
+                                            strict_schwarz=self.strict_schwarz, verbose=False))
+            tm['exchange_setup'] = timer() - t0
+            self._print('Exact exchange (RI-K, ' + str(self.auxbasis_exchange) + ', host): '
+                        + str(sum(x.naux for x in xk)) + ' auxiliary functions in ' + str(nsub) + ' subsystems, '
+                        + format(sum(float(x.exchange.memory_gb) for x in xk), '.2f') + ' GB of three-center rows, '
+                        + format(tm['exchange_setup'], '.2f') + ' s.')
+
+        # ---- starting density (host, as on the CPU)
+        t0 = timer()
+        if self.dmats_guess is not None:
+            D_blk = [np.array(D, dtype=np.float64) for D in self.dmats_guess]
+        else:
+            D0 = EH.atomic_guess(mol, basis)
+            D_blk = [np.ascontiguousarray(D0[b0[I]:b0[I + 1], b0[I]:b0[I + 1]]) for I in range(nsub)]
+        tm['guess'] = timer() - t0
+
+        # ---- grid (on the device), partition (host), pruning with the starting density (device)
+        grids, generated = self._make_grid(self.mol)
+        t0 = timer()
+        basis_grid = _basis_with_cutoff(basis, self.ao_cutoff)
+
+        def build(g):
+            return build_xc_plan(basis_grid, np.ascontiguousarray(g.coords, dtype=np.float64),
+                                 np.ascontiguousarray(g.weights, dtype=np.float64), ncores=ncores)
+        plan = build(grids)
+        sgrid = embg.SubsystemGridGPU(plan, sh_sub)
+        if generated and self.prune_grids:
+            # the points where the starting density times the weight is below 1e-11 are dropped from the plan
+            # as it is (no second partition of the grid; see eval_xc_emb_cupy.compact_plan)
+            rho = cp.asnumpy(embg.subsystem_density_cupy(sgrid, sgrid.pack(D_blk)))
+            keep_plan = np.abs(rho * plan.weights) >= 1e-11
+            ndel = int(keep_plan.shape[0] - np.count_nonzero(keep_plan))
+            if ndel > 0:
+                keep = sgrid.compact(keep_plan)
+                if hasattr(grids, 'prune_by_mask'):
+                    grids.prune_by_mask(keep)
+                else:
+                    grids.coords = np.ascontiguousarray(np.asarray(grids.coords)[keep])
+                    grids.weights = np.ascontiguousarray(np.asarray(grids.weights)[keep])
+            del rho
+            self._print('Grid: ' + str(plan.ngrids) + ' points (' + str(ndel)
+                        + ' dropped where the starting density is negligible).')
+        else:
+            self._print('Grid: ' + str(plan.ngrids) + ' points.')
+        self.grids = grids
+        self._print(sgrid.describe())
+        sync()
+        tm['xc_plan'] = timer() - t0
+
+        # ---- linear algebra of the blocks on the device, batched over subsystems of the same size
+        t0 = timer()
+        spaces = EHG.BlockSpacesGPU(_BlockSpaces(basis, b0, S_blk, [n // 2 for n in nel], self.sao), sgrid.sub_ptr)
+        size = int(sgrid.size)
+        D_flat = cp.asarray(sgrid.pack(D_blk))
+        Dw = spaces.density_to_work(spaces.gather(D_flat))
+        flat_idx_h = np.concatenate(
+            [(np.arange(b0[I], b0[I + 1])[:, None] * nao + np.arange(b0[I], b0[I + 1])[None, :]).ravel()
+             for I in range(nsub)])
+        flat_idx = cp.asarray(flat_idx_h)
+        D_full = cp.zeros((nao, nao)) if self.isDF else None
+        sync()
+        tm['setup_linear_algebra'] = timer() - t0
+
+        rho_xc = float(self.rho_cutoff if self.rho_cutoff_xc is None else self.rho_cutoff_xc)
+        diis = EHG.DIISGPU(self.diis_space)
+        E_old = None
+        self.converged = False
+        self.scf_energies = []
+        J_flat = None
+        K_flat = None
+        D_last = None
+        factors = None
+        Ex = 0.0
+        self.xc_timings = {}
+        self._print('\n cycle        total energy / Ha          change      |FDS-SDF|      time / s')
+        for it in range(1, int(self.max_cycles) + 1):
+            t_it = timer()
+            # ---- Coulomb matrices of all subsystems (potential of the total density)
+            t0 = timer()
+            if self.isDF:
+                D_full.ravel()[flat_idx] = D_flat
+                gamma = df.gamma(dfplan, D_full)
+                coeff = df.solve(gamma)
+                J_flat = df.J(dfplan, coeff).ravel()[flat_idx]
+                EJ = 0.5 * EHG.inner_product(gamma, coeff)
+            else:
+                # four-center integrals on the host, updated with the change of the density; with a hybrid
+                # functional the same pass gives the exchange within the subsystems
+                Dh = cp.asnumpy(D_flat)
+                D_host = np.zeros((nao, nao))
+                np.put(D_host, flat_idx_h, Dh if J_flat is None else Dh - D_last)
+                if exx != 0.0:
+                    dJ, dK = fc.JK(D_host)
+                    dKf = cp.asarray(np.take(dK, flat_idx_h))
+                    K_flat = dKf if K_flat is None else K_flat + dKf
+                else:
+                    dJ = fc.J(D_host)
+                dJf = cp.asarray(np.take(dJ, flat_idx_h))
+                J_flat = dJf if J_flat is None else J_flat + dJf
+                D_last = Dh
+                EJ = 0.5 * EHG.inner_product(D_flat, J_flat)
+            sync()
+            tm['coulomb'] = tm.get('coulomb', 0.0) + timer() - t0
+            if exx != 0.0:
+                t0 = timer()
+                if self.isDF:
+                    if factors is None:
+                        factors = [EH.density_factor(D) for D in sgrid.unpack(cp.asnumpy(D_flat))]
+                    K_flat = cp.asarray(sgrid.pack([xk[I].K(factors[I]) for I in range(nsub)]))
+                Ex = -0.25 * exx * EHG.inner_product(D_flat, K_flat)
+                tm['exchange'] = tm.get('exchange', 0.0) + timer() - t0
+            # ---- exchange-correlation and non-additive terms of all subsystems
+            t0 = timer()
+            en, V_flat = embg.eval_subsystems_cupy(sgrid, D_flat, funcs, rho_sub=self.rho_cutoff, rho_xc=rho_xc,
+                                                   timings=self.xc_timings)
+            sync()
+            tm['xc'] = tm.get('xc', 0.0) + timer() - t0
+            t0 = timer()
+            E1 = EHG.inner_product(D_flat, H_flat)
+            E = E1 + Enn + EJ + en['Exc'] + Ex + en['T_nadd']
+            self.scf_energies.append(E)
+            G_flat = H_flat + J_flat + V_flat
+            if exx != 0.0:
+                G_flat -= 0.5 * exx * K_flat
+            F = spaces.work(spaces.gather(G_flat))
+            err = spaces.diis_error(F, Dw)
+            enorm = float(np.sqrt(sum(EHG.inner_product(e, e) for e in err)))
+            dE = 0.0 if E_old is None else E - E_old
+            self.niter = it
+            if E_old is not None and abs(dE) < self.conv_crit and enorm < np.sqrt(10.0 * self.conv_crit):
+                self.converged = True
+            if not self.converged and it < int(self.max_cycles):
+                Fx = diis.extrapolate(spaces.flatten(F), spaces.flatten(err))
+                eps, C, Dw = spaces.diagonalize(spaces.unflatten(Fx))
+                D_flat = spaces.scatter(spaces.density_to_cao(Dw), size)
+                if exx != 0.0 and self.isDF:
+                    factors = spaces.density_factors(C)
+            sync()
+            tm['diag'] = tm.get('diag', 0.0) + timer() - t0
+            self._print(' %4d   %24.12f   %12.3e   %10.3e   %10.2f' % (it, E, dE, enorm, timer() - t_it))
+            E_old = E
+            if self.converged:
+                break
+        if self.converged:
+            self._print(' converged after ' + str(self.niter) + ' cycles.')
+        else:
+            self._print(' NOT converged after ' + str(self.niter) + ' cycles.')
+        eps, C, _ = spaces.diagonalize(F)
+        self.Total_energy = E
+        D_host = cp.asnumpy(D_flat)
+        self.dmats = [np.array(D) for D in sgrid.unpack(D_host)]
+        self.mo_energies = spaces.per_subsystem(eps)
+        self.mo_coefficients = spaces.per_subsystem(C)
+        Ekin = EHG.inner_product(D_flat, T_flat)
+        self.energies = {'total': E, 'kinetic': Ekin, 'nuclear_attraction_and_ecp': E1 - Ekin,
+                         'nuclear_repulsion': Enn, 'coulomb': EJ, 'xc': en['Exc'],
+                         'kinetic_nonadditive': en['T_nadd'], 'electrons': en['nelec'],
+                         'electrons_of_subsystems': en['subsystems'][:, 0].copy()}
+        if 'Exc_nadd' in en:
+            self.energies['xc_nonadditive'] = en['Exc_nadd']
+            self.energies['xc_subsystems'] = en['E_sub']
+        if exx != 0.0:
+            K_host = cp.asnumpy(K_flat)
+            self.energies['exact_exchange'] = Ex
+            self.energies['exact_exchange_of_subsystems'] = -0.25 * exx * np.array(
+                [float(np.sum(D * K)) for D, K in zip(sgrid.unpack(D_host), sgrid.unpack(K_host))])
+        # the device memory of the run (chunk tables, stored three-center integrals, factor of the metric)
+        # is not kept; the Harris step needs the fit
+        sgrid.release()
+        if self.isDF and not self.harris_step:
+            df.release()
+        return E
+
+    # ------------------------------------------------------------------------------------
+    def _scf_supermolecular_gpu(self):
+        """:meth:`_scf_supermolecular` on the GPU: the one-electron matrices (host, as on the CPU) and the
+        orthogonalizer are uploaded once; the Coulomb fit, the grid terms of every subsystem (one active
+        density in the background of the others, :func:`pyfock.Integrals.eval_xc_emb_cupy.eval_embedded_cupy`),
+        DIIS and the diagonalizations run on the device."""
+        import cupy as cp
+        from . import Embedding_Helper_cupy as EHG
+        from .Integrals import eval_xc_emb_cupy as embg
+        tm = self.timings
+        ncores = int(self.ncores)
+        funcs = self.funcs
+        nsub = self.nsub
+        mol, basis = self.mol, self.basis
+        stream = cp.cuda.get_current_stream()
+        if getattr(basis, 'has_ecp', False):
+            raise NotImplementedError('Effective core potentials are not supported with the supermolecular '
+                                      'basis expansion.')
+        nao = int(basis.bfs_nao)
+        Zall = np.asarray(mol.Zcharges, dtype=np.int64)
+        nel = []
+        for I, atoms in enumerate(self.subsystems):
+            n = int(Zall[atoms].sum()) - self.charges[I]
+            if n <= 0 or n % 2 != 0:
+                raise ValueError('Subsystem ' + str(I) + ' has ' + str(n) + ' electrons: only closed-shell '
+                                 'subsystems are supported (see the charges argument).')
+            nel.append(n)
+        if sum(nel) != int(mol.nelectrons):
+            raise ValueError('The subsystem charges give ' + str(sum(nel)) + ' electrons, but the molecule has '
+                             + str(int(mol.nelectrons)) + '.')
+        self._print('\n' + str(mol.natoms) + ' atoms, ' + str(int(mol.nelectrons)) + ' electrons, ' + str(nao)
+                    + ' basis functions for every subsystem.')
+        t0 = timer()
+        S_h = Integrals.overlap_mat_symm(basis)
+        T_h = Integrals.kin_mat_symm(basis)
+        sqrt_diag = EH.schwarz_factors(basis) if (self.isDF or self.strict_schwarz) else None
+        V_h = Integrals.nuc_mat_symm(basis, mol, None, sqrt_diag if self.strict_schwarz else None)
+        H = cp.asarray(T_h + V_h)
+        T = cp.asarray(T_h)
+        space = EHG.OrbitalSpaceGPU(basis, S_h, sao=self.sao)
+        Enn = EH.nuclear_repulsion(mol)
+        stream.synchronize()
+        tm['one_electron'] = timer() - t0
+        t0 = timer()
+        if self.isDF:
+            if self.auxbasis is None:
+                self.auxbasis = Basis(mol, {'all': Basis.load(mol=mol, basis_name='def2-universal-jfit')})
+            df = EHG.DensityFitGPU(self.auxbasis, sao=self.sao, threshold_schwarz=self.threshold_schwarz,
+                                   strict_schwarz=self.strict_schwarz, multipole_options=self.multipole_options,
+                                   max_memory_ints3c2e=self.max_memory_ints3c2e, verbose=self.verbose)
+            dfplan = df.make_plan(basis, sqrt_diag, verbose=self.verbose)
+            self._df = df
+            self._dfplan_all = dfplan         # all pairs of functions: what the Harris step needs
+        else:
+            fc = EH.FourCenterCoulomb(basis, None, threshold=self.threshold_4c2e, rys=self.rys, verbose=self.verbose)
+        stream.synchronize()
+        tm['coulomb_setup'] = timer() - t0
+        exx = funcs.exx
+        xk = None
+        if exx != 0.0 and self.isDF:
+            t0 = timer()
+            species_all = {str(sp) for sp in mol.basisSpecies}
+            aux_k = EH.submolecule(mol, range(int(mol.natoms)), 0,
+                                   EH.basis_text(species_all, str(self.auxbasis_exchange))).basis
+            self._print('Exact exchange of the subsystems (host): ' + str(self.auxbasis_exchange) + '.')
+            xk = EH.FittedExchange(basis, aux_k, sqrt_diag, sao=self.sao, threshold_schwarz=self.threshold_schwarz,
+                                   strict_schwarz=self.strict_schwarz, verbose=self.verbose)
+            tm['exchange_setup'] = timer() - t0
+        t0 = timer()
+        if self.dmats_guess is not None:
+            D_h = [np.array(Dg, dtype=np.float64) for Dg in self.dmats_guess]
+        else:
+            D0 = EH.atomic_guess(mol, basis)
+            bf_atoms = np.asarray(basis.bfs_atoms, dtype=np.int64)
+            D_h = []
+            for atoms in self.subsystems:
+                mask = np.isin(bf_atoms, atoms)
+                D_h.append(np.where(mask[:, None] & mask[None, :], D0, 0.0))
+        D = [cp.asarray(Di) for Di in D_h]
+        Dw = [space.density_to_work(Di) for Di in D]
+        tm['guess'] = timer() - t0
+        grids, generated = self._make_grid(mol)
+        t0 = timer()
+
+        def build(g):
+            return build_xc_plan(basis, np.ascontiguousarray(g.coords, dtype=np.float64),
+                                 np.ascontiguousarray(g.weights, dtype=np.float64), ncores=ncores)
+        plan = build(grids)
+        if generated and self.prune_grids:
+            rho0 = cp.asnumpy(embg.density_on_grid_cupy(plan, sum(D), 1)[0])
+            plan = self._prune(grids, plan, rho0, build)
+        else:
+            self._print('Grid: ' + str(plan.ngrids) + ' points.')
+        self.grids = grids
+        self._print(plan.describe())
+        stream.synchronize()
+        tm['xc_plan'] = timer() - t0
+
+        diis = EHG.DIISGPU(self.diis_space)
+        E_old = None
+        self.converged = False
+        self.scf_energies = []
+        J = None
+        K = [None] * nsub
+        factors = [None] * nsub
+        D_last = None
+        Ex = 0.0
+        self._print('\n cycle        total energy / Ha          change      |FDS-SDF|      time / s')
+        for it in range(1, int(self.max_cycles) + 1):
+            t_it = timer()
+            t0 = timer()
+            Dtot = sum(D)
+            if self.isDF:
+                gamma = df.gamma(dfplan, Dtot)
+                coeff = df.solve(gamma)
+                J = df.J(dfplan, coeff)
+                EJ = 0.5 * EHG.inner_product(gamma, coeff)
+            elif exx != 0.0:
+                # one four-center pass per subsystem (host): its exchange matrix, and the Coulomb matrices add up
+                dJ = 0.0
+                for I in range(nsub):
+                    dD = cp.asnumpy(D[I] if D_last is None else D[I] - D_last[I])
+                    dJ_I, dK_I = fc.JK(dD)
+                    K[I] = cp.asarray(dK_I) if K[I] is None else K[I] + cp.asarray(dK_I)
+                    dJ = dJ + dJ_I
+                J = cp.asarray(dJ) if J is None else J + cp.asarray(dJ)
+                D_last = [Di.copy() for Di in D]
+                EJ = 0.5 * EHG.inner_product(Dtot, J)
+            else:
+                J = cp.asarray(fc.J(cp.asnumpy(Dtot))) if J is None else J + cp.asarray(fc.J(cp.asnumpy(Dtot - D_last)))
+                D_last = Dtot
+                EJ = 0.5 * EHG.inner_product(Dtot, J)
+            stream.synchronize()
+            tm['coulomb'] = tm.get('coulomb', 0.0) + timer() - t0
+            if exx != 0.0:
+                t0 = timer()
+                if self.isDF:
+                    K = [cp.asarray(xk.K(factors[I] if factors[I] is not None else EH.density_factor(cp.asnumpy(D[I]))))
+                         for I in range(nsub)]
+                Ex_sub = [-0.25 * exx * EHG.inner_product(D[I], K[I]) for I in range(nsub)]
+                Ex = float(sum(Ex_sub))
+                tm['exchange'] = tm.get('exchange', 0.0) + timer() - t0
+            t0 = timer()
+            dens = [embg.density_on_grid_cupy(plan, Di, funcs.nd) for Di in D]
+            rho_t = sum(d[0] for d in dens)
+            grad_t = sum(d[1] for d in dens)
+            Exc = 0.0
+            T_act = 0.0
+            F = []
+            for I in range(nsub):
+                bg = embg.make_background_cupy(funcs, rho_t - dens[I][0], grad_t - dens[I][1])
+                en, Vxc = embg.eval_embedded_cupy(plan, D[I], funcs, bg)
+                if exx != 0.0:
+                    Vxc = Vxc - 0.5 * exx * K[I]
+                F.append(space.work(H + J + Vxc))
+                T_act += en['T_act']
+                if funcs.same_xc:
+                    Exc = en['Exc_tot']
+                else:
+                    Exc += en['E_sub'] - en['Exc_act']
+                    Exc_tot = en['Exc_tot']
+            if not funcs.same_xc:
+                Exc += Exc_tot
+            T_nadd = (en['T_tot'] - T_act) if funcs.nk > 0 else 0.0
+            del dens, rho_t, grad_t
+            stream.synchronize()
+            tm['xc'] = tm.get('xc', 0.0) + timer() - t0
+            t0 = timer()
+            E1 = EHG.inner_product(Dtot, H)
+            E = E1 + Enn + EJ + Exc + Ex + T_nadd
+            self.scf_energies.append(E)
+            err = [space.diis_error(F[I], Dw[I]) for I in range(nsub)]
+            enorm = float(np.sqrt(sum(EHG.inner_product(e, e) for e in err)))
+            dE = 0.0 if E_old is None else E - E_old
+            self.niter = it
+            if E_old is not None and abs(dE) < self.conv_crit and enorm < np.sqrt(10.0 * self.conv_crit):
+                self.converged = True
+            if not self.converged and it < int(self.max_cycles):
+                Fx = diis.extrapolate(cp.stack(F), cp.stack(err)).reshape(nsub, space.n, space.n)
+                for I in range(nsub):
+                    e_I, C_I, Dw[I] = space.diagonalize(Fx[I], nel[I] // 2)
+                    D[I] = space.density_to_cao(Dw[I])
+                    if exx != 0.0 and self.isDF:
+                        factors[I] = cp.asnumpy(space.density_factor(C_I, nel[I] // 2))
+            stream.synchronize()
+            tm['diag'] = tm.get('diag', 0.0) + timer() - t0
+            self._print(' %4d   %24.12f   %12.3e   %10.3e   %10.2f' % (it, E, dE, enorm, timer() - t_it))
+            E_old = E
+            if self.converged:
+                break
+        if self.converged:
+            self._print(' converged after ' + str(self.niter) + ' cycles.')
+        else:
+            self._print(' NOT converged after ' + str(self.niter) + ' cycles.')
+        eps, C = [], []
+        for I in range(nsub):
+            e_I, C_I, _ = space.diagonalize(F[I], nel[I] // 2)
+            eps.append(cp.asnumpy(e_I))
+            C.append(cp.asnumpy(C_I))
+        self.Total_energy = E
+        self.dmats = [cp.asnumpy(Di) for Di in D]
+        self.mo_energies = eps
+        self.mo_coefficients = C
+        Ekin = EHG.inner_product(Dtot, T)
+        self.energies = {'total': E, 'kinetic': Ekin, 'nuclear_attraction_and_ecp': E1 - Ekin,
+                         'nuclear_repulsion': Enn, 'coulomb': EJ, 'xc': Exc, 'kinetic_nonadditive': T_nadd}
+        if exx != 0.0:
+            self.energies['exact_exchange'] = Ex
+            self.energies['exact_exchange_of_subsystems'] = np.array(Ex_sub)
+        if self.isDF and not self.harris_step:
+            df.release()
+            self._dfplan_all = None
+        return E
+
+    # ------------------------------------------------------------------------------------
     def total_density_matrix(self):
         """
         Density matrix of the whole system in the basis of the whole system (``basis``), i.e. the
@@ -951,9 +1492,9 @@ class _BlockSpaces:
                 a, b = int(b0[I]), int(b0[I + 1])
                 k0 = int(np.searchsorted(sh_first, a))
                 k1 = int(np.searchsorted(sh_first, b))
-                T = np.ascontiguousarray(c2s_full[sph_off[k0]:sph_off[k1], a:b])
+                T = np.ascontiguousarray(c2s_full[sph_off[k0]:sph_off[k1], a:b])   # C of the block
                 Sw = T @ S @ T.T
-                P = np.linalg.pinv(T)
+                P = np.linalg.pinv(T)          # C^+ of the block (not the projector C^+ C of Basis)
             else:
                 T = None
                 P = None
@@ -989,17 +1530,22 @@ class _BlockSpaces:
         return flat
 
     def work(self, stacks):
-        """Operator matrices, CAO -> working representation."""
+        """Operator matrices, CAO -> working representation: ``T A T^T`` per block in SAO mode (``T``: the
+        rows of ``basis.cart2sph_basis()`` of the block)."""
         if not self.sao:
             return stacks
         return [np.matmul(np.matmul(g['T'], A), g['T'].transpose(0, 2, 1)) for g, A in zip(self.groups, stacks)]
 
     def density_to_work(self, stacks):
+        """Density matrices, CAO -> working representation: ``P^T D P`` per block in SAO mode (``P =
+        pinv(T)``), the inverse of :meth:`density_to_cao`."""
         if not self.sao:
             return stacks
         return [np.matmul(np.matmul(g['P'].transpose(0, 2, 1), A), g['P']) for g, A in zip(self.groups, stacks)]
 
     def density_to_cao(self, stacks):
+        """Density matrices, working -> CAO representation: ``T^T D T`` per block in SAO mode (keeps ``tr(D A)``
+        with the operators of :meth:`work`; not the inverse of :meth:`work`)."""
         if not self.sao:
             return stacks
         return [np.matmul(np.matmul(g['T'].transpose(0, 2, 1), A), g['T']) for g, A in zip(self.groups, stacks)]

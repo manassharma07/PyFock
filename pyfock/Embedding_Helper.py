@@ -251,13 +251,19 @@ class OrbitalSpace:
         self._c2s = None
 
     def work(self, A_cao):
-        """Operator matrix: CAO -> working representation."""
+        """Operator matrix (overlap, Kohn-Sham) CAO -> working representation: ``C A C^T`` in SAO mode
+        (``C = basis.cart2sph_basis()``, :meth:`pyfock.Basis.Basis.cart2sph_operator_blockwise`)."""
         return self.basis.cart2sph_operator_blockwise(A_cao) if self.sao else A_cao
 
     def density_to_cao(self, D_work):
+        """Density matrix working -> CAO representation: ``C^T D C`` in SAO mode
+        (:meth:`pyfock.Basis.Basis.sph2cart_dmat_blockwise`), which keeps ``tr(D A)`` with the operators of
+        :meth:`work`; not the inverse of :meth:`work`."""
         return self.basis.sph2cart_dmat_blockwise(D_work) if self.sao else D_work
 
     def density_to_work(self, D_cao):
+        """Density matrix CAO -> working representation: ``C^+^T D C^+`` in SAO mode (``C^+ =
+        basis.sph2cart_basis()``, dense), the inverse of :meth:`density_to_cao` (``C C^+ = 1``)."""
         if not self.sao:
             return D_cao
         if self._s2c is None:
@@ -372,10 +378,9 @@ class FittedExchange:
         metric = Integrals.mmd_2c2e_symm(auxbasis)
         if sao:
             # fit in the spherical auxiliary functions; the plan screens with the diagonal of the
-            # metric projected back onto the Cartesian functions
+            # metric projected back onto the Cartesian functions (from its diagonal shell blocks)
+            diag = auxbasis.spherical_projection_diagonal(metric) + 1e-12
             metric = auxbasis.cart2sph_operator_blockwise(metric)
-            s2c = auxbasis.sph2cart_basis()
-            diag = np.sum((s2c @ metric) * s2c, axis=1) + 1e-12
         else:
             diag = np.diag(metric)
         plan = df11.build_plan(basis, auxbasis, sqrt_ints4c2e_diag, np.sqrt(np.abs(diag)), threshold_schwarz,
@@ -430,11 +435,12 @@ class DensityFit:
         t0 = timer()
         V = Integrals.mmd_2c2e_symm(auxbasis)
         if self.sao:
-            # spherical fit space, represented in the Cartesian auxiliary functions (as in DFT)
-            V = auxbasis.cart2sph_operator_blockwise(V)
-            s2c = auxbasis.sph2cart_basis()
-            V = s2c @ V @ s2c.T
-            V += 1e-12 * np.eye(V.shape[0])
+            # spherical fit space, represented in the Cartesian auxiliary functions (as in DFT): the
+            # metric projected onto the spherical functions of every shell in place (no dense
+            # transformation matrices, no second matrix) and its diagonal shifted for the factorization
+            auxbasis.spherical_projection_inplace(V)
+            diag = np.arange(V.shape[0])
+            V[diag, diag] += 1e-12
         self.naux = int(V.shape[0])
         self.sqrt_diag = np.sqrt(np.abs(np.diag(V)))
         self.timings['metric'] = timer() - t0

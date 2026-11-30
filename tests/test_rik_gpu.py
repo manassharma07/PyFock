@@ -21,7 +21,6 @@ except cp.cuda.runtime.CUDARuntimeError:
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not GPU_AVAILABLE, reason='CUDA device unavailable')]
 
 from pyfock import Basis, DFT, Integrals, Mol
-from pyfock.DFT_Helper_Coulomb import _pseudo_cartesian_metric_diagonal
 from pyfock.Integrals import df_algo11_exchange as cpu_x
 from pyfock.Integrals import df_algo11_exchange_cupy as gpu_x
 from pyfock.Integrals import df_algo11_helpers as cpu_plan
@@ -42,7 +41,7 @@ def _system(sao, two_waters=True):
     sqrt4 = np.sqrt(np.abs(eri_4c2e_diag(basis)))
     if sao:
         metric_fit = aux.cart2sph_operator_blockwise(metric_cart)
-        sqrt2 = np.sqrt(np.abs(_pseudo_cartesian_metric_diagonal(aux, metric_fit, aux.sph2cart_basis()) + 1e-12))
+        sqrt2 = np.sqrt(np.abs(aux.spherical_projection_diagonal(metric_cart) + 1e-12))
     else:
         metric_fit = metric_cart
         sqrt2 = np.sqrt(np.abs(np.diag(metric_cart)))

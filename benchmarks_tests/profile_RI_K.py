@@ -24,7 +24,6 @@ def main():
     from pyfock.Integrals import df_algo11_helpers as algo11
     from pyfock.Integrals import df_algo11_exchange as algo11x
     from pyfock.Integrals.schwarz_helpers import eri_4c2e_diag
-    from pyfock.DFT_Helper_Coulomb import _pseudo_cartesian_metric_diagonal
 
     mol, basis, aux, dft = setup(args.xyz, args.ncores)
     nao = basis.bfs_nao
@@ -32,7 +31,7 @@ def main():
     with threadpool_limits(limits=args.ncores, user_api='blas'):
         metric_cart = Integrals.rys_2c2e_symm(aux)
         metric_sph = aux.cart2sph_operator_blockwise(metric_cart)
-        diag_pc = _pseudo_cartesian_metric_diagonal(aux, metric_sph, aux.sph2cart_basis()) + 1e-12
+        diag_pc = aux.spherical_projection_diagonal(metric_cart) + 1e-12
         sqrt4 = np.sqrt(np.abs(eri_4c2e_diag(basis)))
         sqrt2 = np.sqrt(np.abs(diag_pc))
         plan = algo11.build_plan(basis, aux, sqrt4, sqrt2, 1e-9, False, sao=True)

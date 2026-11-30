@@ -89,8 +89,8 @@ def gga_x_b88_e_cupy(rho, sigma):
     # The restricted Becke 88 exchange energy density.
     # Corresponds to 106 id in Libxc
 
-    # rho_cutoff = 1e-12  # define rho_cutoff constant
-    # rho = cp.maximum(rho, 1e-12)
+    # the density floor of the CPU implementation above (the reference)
+    rho = cp.maximum(rho, np.float64(1e-12))
 
     # cupy.fuse infers the type of bare Python scalars inside the kernel and may
     # evaluate these constants in single precision; np.float64 pins them (see
@@ -122,7 +122,8 @@ def gga_x_b88_v_cupy(rho, sigma):
     # be 1/3 not 4/3.
     # Corresponds to 106 id in Libxc
 
-    # rho = cp.maximum(rho, 1e-12)
+    # the floors of the CPU implementation above (the reference)
+    rho = cp.maximum(rho, np.float64(1e-12))
     sigma = cp.maximum(sigma, 1e-30)
 
     # cupy.fuse infers the type of bare Python scalars inside the kernel and may

@@ -816,14 +816,25 @@ class Basis:
 
     def cart2sph(l, ordering='pyscf'):
         """
-        Get the transformation matrix from Cartesian to real spherical harmonics for a given angular momentum.
-        
+        ``T_l``: the real spherical functions of one shell of angular momentum ``l`` expressed in its normalized
+        Cartesian functions, spherical function ``m`` = ``sum_k T_l[m, k]`` * Cartesian function ``k``. Every
+        Cartesian <-> spherical transformation of PyFock is built from these matrices (see the overview above
+        :meth:`cart2sph_basis`).
+
+        Shape ``(2l+1, (l+1)(l+2)/2)``. Columns: the Cartesian functions in PyFock's order (for d: xx, xy, xz,
+        yy, yz, zz). Rows: the spherical functions in PySCF's order, ``m = -l .. l`` (for d: xy, yz, z^2, xz,
+        x^2-y^2), with ``ordering='pyscf'`` (the default, used throughout PyFock); in HORTON's order otherwise
+        (the two differ for p to g; h and i have one table). For s and p (PySCF order) ``T_l`` is the identity.
+        From d on it has fewer rows than columns: the Cartesian shell contains combinations with no spherical
+        counterpart (for d, xx + yy + zz), so ``T_l`` has a pseudo-inverse ``pinv(T_l)`` (``T_l pinv(T_l) = 1``)
+        that differs from its transpose.
+
         Args:
-            l (int): Angular momentum quantum number
-            ordering (str): Ordering convention ('pyscf' or other)
-            
+            l (int): angular momentum (0 to 6)
+            ordering (str): 'pyscf' (default) or any other value for HORTON's order
+
         Returns:
-            numpy.ndarray: Transformation matrix from Cartesian to spherical basis
+            numpy.ndarray: ``T_l``, shape (2l+1, (l+1)(l+2)/2)
         """
         # This routine is used to get the transformation matrix from cartesian to real spherical basis for a given l
         # This assumes that the basis functions are normalized.
@@ -928,29 +939,69 @@ class Basis:
             c2s_l = [l0,l1,l2,l3,l4,l5,l6] # HORTON ordering of SAOs
         return c2s_l[l]
 
+    # ---------------------------------------------------------------------------------------------------------
+    # Cartesian <-> spherical transformations. Notation of the docstrings below:
+    #   T_l = Basis.cart2sph(l)  (2l+1) x ncart(l): the spherical functions of a shell in its Cartesian ones
+    #   C   = cart2sph_basis()   nsph x ncart, block-diagonal with the T_l of all shells
+    #   C^+ = sph2cart_basis()   ncart x nsph, block-diagonal with pinv(T_l): C C^+ = 1, but C^+ C = P != 1
+    #   P   = C^+ C              ncart x ncart, block-diagonal with pinv(T_l) T_l: the projector onto the
+    #                            spherical part of every shell (identity for s and p; for d it removes
+    #                            xx + yy + zz)
+    # Which transformation applies depends on the kind of quantity, and pinv(T_l) != T_l^T from d on:
+    #   integrals and operator matrices (overlap, Kohn-Sham, Coulomb metric), and vectors built from integrals
+    #   such as gamma_P = sum_ij D_ij (ij|P):
+    #       Cartesian -> spherical    A_sph = C A C^T     cart2sph_operator_blockwise
+    #                                 x_sph = C x         cart2sph_vector_blockwise
+    #   coefficients: density matrices (D, energy-weighted W), MO and fitting coefficients, gradient weights:
+    #       spherical -> Cartesian    D_cart = C^T D C    sph2cart_dmat_blockwise
+    #                                 c_cart = C^T c      sph2cart_vector_blockwise
+    #       (keeps every contraction with the integrals: tr(D_cart A) = tr(D A_sph), c_cart . x = c . x_sph)
+    #   a matrix of integrals over the spherical functions, kept in the Cartesian functions (the density fits
+    #   in SAO mode): C^+ A_sph C^+^T, which for A_sph = C A C^T is P A P^T
+    #                                 spherical_projection_inplace (diagonal: spherical_projection_diagonal)
+    # C^T D C is not the inverse of C A C^T (from d on neither C C^T nor C^T C is the identity). The inverses
+    # use C^+: an operator returns to the Cartesian functions as A_sph -> C^+ A_sph C^+^T (C maps that back to
+    # A_sph exactly), a density matrix returns to the spherical functions as D_cart -> C^+^T D_cart C^+.
+    # The cart2sph_*/sph2cart_*/spherical_* methods apply these shell block by shell block, without the dense
+    # C and C^+ of cart2sph_basis() and sph2cart_basis(). GPU (CuPy) counterparts: pyfock.Basis_cupy.
+    # ---------------------------------------------------------------------------------------------------------
+
     def cart2sph_basis(self):
         """
-        Return the complete Cartesian to spherical harmonic basis transformation matrix for all shells.
-        
+        ``C``: the dense ``nsph x ncart`` block-diagonal matrix of the ``T_l = Basis.cart2sph(l)`` of all shells
+        (rows: the spherical functions of the basis, columns: its Cartesian functions).
+
+        ``C A C^T`` transforms integrals and operator matrices from the Cartesian to the spherical functions,
+        ``C^T D C`` density matrices (and other coefficients) from the spherical to the Cartesian ones; the
+        blockwise methods :meth:`cart2sph_operator_blockwise`, :meth:`sph2cart_dmat_blockwise`,
+        :meth:`cart2sph_vector_blockwise` and :meth:`sph2cart_vector_blockwise` do this without this matrix.
+
         Returns:
-            matrix: Block diagonal transformation matrix for the entire basis set
+            numpy.ndarray: ``C``, shape (nsph, ncart)
         """
-        # Returns the complete Cartesian to Spherical (real) basis transformation matrix
+        # T_l of every shell, on the diagonal
         cart2sph = []
         for i in range(self.nshells):
             l = self.shells[i]-1
             cart2sph.append(Basis.cart2sph(l))
 
         return scipy.linalg.block_diag(*cart2sph)
-    
+
     def sph2cart_basis(self):
         """
-        Return the complete spherical to Cartesian basis transformation matrix for all shells.
+        ``C^+``: the dense ``ncart x nsph`` block-diagonal matrix of the pseudo-inverses ``pinv(T_l)`` of all shells.
+
+        A right inverse of ``C = cart2sph_basis()`` (``C C^+ = 1``) but not a left inverse: ``C^+ C = P``, the
+        projector of :meth:`spherical_projection_inplace`. ``C^+ A_sph C^+^T`` represents a matrix of integrals
+        over the spherical functions in the Cartesian ones (``C`` maps it back to ``A_sph`` exactly; for
+        ``A_sph = C A C^T`` it is ``P A P^T``), and ``C^+^T D C^+`` takes a density matrix from the Cartesian to
+        the spherical functions (the inverse of :meth:`sph2cart_dmat_blockwise`). It is not ``C^T``:
+        ``pinv(T_l) != T_l^T`` from d on.
 
         Returns:
-            matrix: Block diagonal transformation matrix (pseudoinverse of cart2sph)
+            numpy.ndarray: ``C^+``, shape (ncart, nsph)
         """
-        # Returns the complete Cartesian to Spherical (real) basis transformation matrix
+        # pinv(T_l) of every shell, on the diagonal
         sph2cart = []
         for i in range(self.nshells):
             l = self.shells[i]-1
@@ -962,9 +1013,10 @@ class Basis:
 
     def _blockwise_transform_tables(self):
         """
-        Packed per-shell Cartesian->spherical transforms of this basis and the
-        Cartesian/spherical shell offsets, built on first use and cached (the shell
-        structure of a Basis does not change after construction).
+        The ``T_l`` of every shell packed for the Numba kernels of :meth:`cart2sph_operator_blockwise` and
+        :meth:`sph2cart_dmat_blockwise` (``T_flat, T_offsets, T_rows, T_cols``, see :func:`_pack_transforms`)
+        and the first Cartesian and first spherical function of every shell (``cart_offsets, sph_offsets``),
+        built on first use and cached (the shell structure of a Basis does not change after construction).
         """
         cache = getattr(self, '_blockwise_transform_cache', None)
         if cache is None or cache[0] != self.nshells:
@@ -981,25 +1033,33 @@ class Basis:
 
     def cart2sph_operator_blockwise(self, A):
         """
-        Blockwise Cartesian → spherical transformation of a *symmetric* operator.
+        ``C A C^T``: a matrix of integrals over the Cartesian functions (an operator such as the overlap,
+        Kohn-Sham or Coulomb-metric matrix) transformed to the spherical functions, shell block by shell block:
+        ``A_sph[I, J] = T_I A[I, J] T_J^T`` (``T_I = Basis.cart2sph(l_I)``, ``C = cart2sph_basis()``).
 
-        Speed-ups over the original
-        ---------------------------
-        1. Symmetry: only the upper-triangle shell pairs (i ≤ j) are computed;
-           off-diagonal blocks are copied by transposition.
-        2. Numba @njit: the double shell loop and the two matrix multiplications
-           run as compiled machine code with no Python overhead.
-        3. Contiguous memory: all per-shell T matrices are pre-packed into a
-           single 2-D float64 array so Numba never touches Python objects in
-           the hot path.
+        Not to be confused with
+          * :meth:`sph2cart_dmat_blockwise` (``C^T D C``): the opposite direction, for density matrices; it is
+            not the inverse of this one.
+          * :meth:`spherical_projection_inplace` (``P A P^T``): the result of this one written back in the
+            Cartesian functions (``C^+ (C A C^T) C^+^T``), in place and without the spherical matrix.
+          * :meth:`cart2sph_vector_blockwise` (``C x``): the same transformation for a vector.
+        GPU: ``pyfock.Basis_cupy.cart2sph_operator_cupy`` (any ``A``, not only symmetric).
+
+        Speed-ups over the product with the dense ``C``:
+        1. Symmetry: only the shell pairs ``I <= J`` are computed; the other blocks are copied by
+           transposition (so ``A`` must be symmetric).
+        2. Numba @njit: the double shell loop and the two small matrix multiplications per block run as
+           compiled machine code with no Python overhead.
+        3. Contiguous memory: all per-shell ``T`` matrices are pre-packed into a single 2-D float64 array
+           (:meth:`_blockwise_transform_tables`) so Numba never touches Python objects in the hot path.
 
         Args
         ----
-        A : (nao_cart, nao_cart) ndarray – symmetric Cartesian operator
+        A : (ncart, ncart) ndarray, symmetric; not changed
 
         Returns
         -------
-        A_sph : (nao_sph, nao_sph) ndarray
+        A_sph : (nsph, nsph) ndarray, new
         """
         nshells = self.nshells
         # Per-shell transforms and offsets, packed once per Basis and cached
@@ -1025,18 +1085,32 @@ class Basis:
 
     def sph2cart_dmat_blockwise(self, D_sph):
         """
-        Blockwise spherical → Cartesian back-transformation of a symmetric operator.
+        ``C^T D C``: a density matrix over the spherical functions (or any symmetric matrix of coefficients: an
+        energy-weighted density matrix, the weights of a gradient contraction) expressed in the Cartesian
+        functions, shell block by shell block: ``D_cart[I, J] = T_I^T D[I, J] T_J``.
 
-        Applies:  D_cart[i,j] = Ti.T @ D_sph[i,j] @ Tj
-        which is the inverse of the cart→sph transform  Ti @ A @ Tj.T
+        It keeps every contraction with the integrals: ``tr(D_cart A) = tr(D (C A C^T))``, so energies and
+        gradients can be evaluated with Cartesian integrals. It is *not* the inverse of
+        :meth:`cart2sph_operator_blockwise`: ``C^T C`` is not the identity, so an operator must not be taken
+        back to the Cartesian functions this way (that is ``C^+ A_sph C^+^T`` with ``C^+ = sph2cart_basis()``,
+        see :meth:`spherical_projection_inplace`). Its own inverse, for density matrices, is
+        ``C^+^T D_cart C^+``.
+
+        Not to be confused with
+          * :meth:`cart2sph_operator_blockwise` (``C A C^T``): integrals, the opposite direction.
+          * :meth:`sph2cart_vector_blockwise` (``C^T c``): the same transformation for a vector of coefficients.
+        GPU: ``pyfock.Basis_cupy.sph2cart_dmat_cupy``.
+
+        Only the shell pairs ``I <= J`` are computed (Numba, as :meth:`cart2sph_operator_blockwise`), so ``D``
+        must be symmetric.
 
         Args
         ----
-        D_sph : (nao_sph, nao_sph) ndarray – symmetric operator in spherical basis
+        D_sph : (nsph, nsph) ndarray, symmetric; not changed
 
         Returns
         -------
-        D_cart : (nao_cart, nao_cart) ndarray
+        D_cart : (ncart, ncart) ndarray, new
         """
         nshells = self.nshells
         # Per-shell transforms and offsets, packed once per Basis and cached
@@ -1057,6 +1131,155 @@ class Basis:
         )
 
         return D_cart
+
+    def spherical_projector_tables(self):
+        """
+        The shells with l >= 2 and the projectors ``P_l`` onto their spherical part, for
+        :meth:`spherical_projection_inplace`, :meth:`spherical_projection_diagonal` and their GPU
+        counterparts in :mod:`pyfock.Basis_cupy` (built on first use and cached).
+
+        Returns
+        -------
+        offsets : (nsh,) int64 ndarray
+            First Cartesian function of every d and higher shell.
+        sizes : (nsh,) int64 ndarray
+            Its number of Cartesian functions.
+        index : (nsh,) int64 ndarray
+            The index of its projector in ``projectors``.
+        projectors : (nl, nmax, nmax) ndarray
+            One per angular momentum present, ``pinv(T_l) @ T_l`` with ``T_l = Basis.cart2sph(l)`` (the
+            blocks of ``sph2cart_basis() @ cart2sph_basis()``), zero-padded to the largest shell. s and p
+            shells are left out: their projector is the identity.
+        """
+        cache = getattr(self, '_spherical_projector_cache', None)
+        if cache is None or cache[0] != self.nshells:
+            ls = np.asarray(self.shells, dtype=np.int64).reshape(-1) - 1
+            first = np.asarray(self.shell_bfs_offset, dtype=np.int64).reshape(-1)
+            lvals = sorted({int(l) for l in ls if l >= 2})
+            nmax = max([(l + 1) * (l + 2) // 2 for l in lvals] + [1])
+            projectors = np.zeros((max(len(lvals), 1), nmax, nmax))
+            for p, l in enumerate(lvals):
+                T = Basis.cart2sph(l)
+                n = T.shape[1]
+                projectors[p, :n, :n] = np.linalg.pinv(T) @ T
+            sel = ls >= 2
+            index_of_l = {l: p for p, l in enumerate(lvals)}
+            offsets = np.ascontiguousarray(first[sel])
+            sizes = np.ascontiguousarray((ls[sel] + 1) * (ls[sel] + 2) // 2)
+            index = np.array([index_of_l[int(l)] for l in ls[sel]], dtype=np.int64)
+            cache = (self.nshells, offsets, sizes, index, projectors)
+            self._spherical_projector_cache = cache
+        return cache[1:]
+
+    def spherical_projection_inplace(self, A, rows=True, columns=True):
+        """
+        ``A <- P A P^T`` in place: a matrix of integrals over the Cartesian functions reduced to its spherical
+        part, still indexed by the Cartesian functions. ``P = C^+ C = sph2cart_basis() @ cart2sph_basis()`` is
+        block diagonal with ``P_l = pinv(T_l) T_l`` per shell: the identity for s and p shells; from d on it
+        removes the Cartesian combinations with no spherical counterpart (for d, xx + yy + zz).
+
+        ``P A P^T = C^+ (C A C^T) C^+^T``: the spherical matrix of :meth:`cart2sph_operator_blockwise` written
+        back in the Cartesian functions with ``C^+``. It holds exactly the information of ``C A C^T``
+        (``C P = C``, so ``C (P A P^T) C^T = C A C^T``) at the Cartesian dimension, which lets Cartesian code work
+        with spherical functions: the density fits in SAO mode use it for the metric of the spherical
+        auxiliary functions (singular then, so its diagonal is shifted by 1e-12) and, with ``rows=False``, for
+        the auxiliary index of three-center integrals. Both steps at once, without the dense ``C``, ``C^+``
+        and the spherical matrix: no memory beyond ``A``, ``ncol * sum n_shell^2`` operations for the rows and
+        ``nrow * sum n_shell^2`` for the columns, over the d and higher shells.
+
+        Not to be confused with
+          * :meth:`cart2sph_operator_blockwise` (``C A C^T``): the spherical matrix itself (nsph x nsph).
+          * :meth:`sph2cart_dmat_blockwise` (``C^T D C``): density matrices to the Cartesian functions;
+            ``C^T`` is not ``C^+``.
+        GPU: ``pyfock.Basis_cupy.spherical_projection_inplace_cupy``.
+
+        Args
+        ----
+        A : (nrow, ncol) float64 ndarray (C-contiguous for speed), overwritten; need not be symmetric.
+        rows, columns : project the rows (``P A``, ``nrow = ncart``) and/or the columns (``A P^T``,
+            ``ncol = ncart``; e.g. the auxiliary index of three-center integrals stored as ``(nao^2, ncart)``).
+
+        Returns
+        -------
+        A
+        """
+        offsets, sizes, index, projectors = self.spherical_projector_tables()
+        if offsets.size:
+            if rows:
+                _spherical_projection_rows(A, offsets, sizes, index, projectors)
+            if columns:
+                _spherical_projection_cols(A, offsets, sizes, index, projectors)
+        return A
+
+    def spherical_projection_diagonal(self, A):
+        """
+        ``diag(P A P^T)`` (see :meth:`spherical_projection_inplace`) without forming the matrix: only the
+        diagonal shell blocks of ``A`` enter, and ``A`` is not changed. The Schwarz bounds of the spherical
+        auxiliary functions in SAO mode. GPU: ``pyfock.Basis_cupy.spherical_projection_diagonal_cupy``.
+
+        Returns
+        -------
+        (ncart,) ndarray, new
+        """
+        d = np.array(np.diag(A), dtype=np.float64)
+        offsets, sizes, index, projectors = self.spherical_projector_tables()
+        for o, n, p in zip(offsets, sizes, index):
+            P = projectors[p, :n, :n]
+            d[o:o + n] = np.einsum('km,mq,kq->k', P, A[o:o + n, o:o + n], P)
+        return d
+
+    def _transform_index_groups(self):
+        """``[(T_l, Cartesian indices (k, ncart_l), spherical indices (k, 2l+1))]`` of the k shells of every
+        angular momentum, with ``T_l = Basis.cart2sph(l)`` (the blocks of ``cart2sph_basis()``)."""
+        _, _, _, _, cart_offsets, sph_offsets = self._blockwise_transform_tables()
+        ls = np.asarray(self.shells, dtype=np.int64).reshape(-1) - 1
+        groups = []
+        for l in np.unique(ls):
+            T = Basis.cart2sph(int(l))
+            groups.append((T, cart_offsets[ls == l][:, None] + np.arange(T.shape[1]),
+                           sph_offsets[ls == l][:, None] + np.arange(T.shape[0])))
+        return groups
+
+    def cart2sph_vector_blockwise(self, x):
+        """
+        ``C x`` (``C = cart2sph_basis()``): a vector over the Cartesian functions that transforms like the
+        integrals, such as ``gamma_P = sum_ij D_ij (ij|P)``, transformed to the spherical functions; ``x`` may be
+        a matrix with the functions along its first axis. The vector counterpart of
+        :meth:`cart2sph_operator_blockwise`, shell by shell without the dense ``C``.
+
+        Not to be confused with :meth:`sph2cart_vector_blockwise` (``C^T y``, coefficients, the opposite
+        direction; not the inverse of this one).
+
+        Returns
+        -------
+        (nsph, ...) ndarray, new
+        """
+        x = np.asarray(x, dtype=np.float64)
+        groups = self._transform_index_groups()
+        out = np.empty((sum(s.size for _, _, s in groups),) + x.shape[1:])
+        for T, cart, sph in groups:
+            out[sph] = np.einsum('sc,kc...->ks...', T, x[cart])
+        return out
+
+    def sph2cart_vector_blockwise(self, y):
+        """
+        ``C^T y`` (``C = cart2sph_basis()``): coefficients over the spherical functions (fitting coefficients,
+        MO coefficients) expressed in the Cartesian functions, so that every contraction with the integrals is
+        unchanged: ``(C^T y) . x = y . (C x)``; ``y`` may be a matrix with the functions along its first axis.
+        The vector counterpart of :meth:`sph2cart_dmat_blockwise` (``C^T D C`` is this for ``D = y y^T``).
+
+        Not to be confused with :meth:`cart2sph_vector_blockwise` (``C x``, integrals, the opposite direction):
+        this is not its inverse (``C^T C != 1``).
+
+        Returns
+        -------
+        (ncart, ...) ndarray, new
+        """
+        y = np.asarray(y, dtype=np.float64)
+        out = np.empty((int(self.bfs_nao),) + y.shape[1:])
+        for T, cart, sph in self._transform_index_groups():
+            out[cart] = np.einsum('sc,ks...->kc...', T, y[sph])
+        return out
 
     # #Probably won't be used
     # def readBasisFunctionsfromFile(self, mol, basis_name):
@@ -1395,11 +1618,10 @@ def _transform_kernel_sph2cart(
     D_cart,
 ):
     """
-    Compute  D_cart[ci0:ci1, cj0:cj1] = Ti.T @ D_sph[si-block, sj-block] @ Ti
-    for every shell pair (i, j), exploiting symmetry of D_sph.
-
-    The cart2sph transform T has shape (n_sph, n_cart), so:
-        sph -> cart:  T.T @ D_sph @ T   (n_cart x n_cart result)
+    ``D_cart = C^T D_sph C`` shell block by shell block (:meth:`Basis.sph2cart_dmat_blockwise`):
+    ``D_cart[I, J] = T_I^T D_sph[I, J] T_J`` for the shell pairs ``I <= J`` (in parallel over ``I``); the
+    blocks ``J < I`` are their transposes (``D_sph`` symmetric). ``T_I`` (spherical x Cartesian functions of
+    shell ``I``) is read from the packed ``T_flat``.
     """
     for i in prange(nshells):
         si0   = sph_offsets[i]
@@ -1415,8 +1637,8 @@ def _transform_kernel_sph2cart(
             nj    = T_cols[j]
             Tj_r0 = T_offsets[j]
 
-            # Pass 1: Ti.T @ D_sph_block  →  tmp  (ni × rj)
-            # Ti.T[k, p] = Ti[p, k] = T_flat[Ti_r0 + p, k]
+            # Pass 1: tmp = Ti.T @ D_sph[i-block, j-block]   (ni x rj)
+            #   Ti.T[k, p] = Ti[p, k] = T_flat[Ti_r0 + p, k]
             tmp = np.zeros((ni, rj))
             for k in range(ni):
                 for p in range(ri):
@@ -1424,8 +1646,8 @@ def _transform_kernel_sph2cart(
                     for q in range(rj):
                         tmp[k, q] += tik * D_sph[si0 + p, sj0 + q]
 
-            # Pass 2: tmp @ Tj  →  out  (ni × nj)
-            # Tj[q, l] = T_flat[Tj_r0 + q, l]
+            # Pass 2: D_cart[i-block, j-block] = tmp @ Tj   (ni x nj)
+            #   Tj[q, l] = T_flat[Tj_r0 + q, l]
             for k in range(ni):
                 for l in range(nj):
                     s = 0.0
@@ -1475,9 +1697,9 @@ def _transform_kernel(
     A_sph,
 ):
     """
-    Compute  A_sph[si0:si1, sj0:sj1] = Ti @ A[i-block, j-block] @ Tj.T
-    for every shell pair (i, j).  Exploits symmetry: only the upper triangle
-    (i <= j) is computed; the lower triangle is filled by transposition.
+    ``A_sph = C A C^T`` shell block by shell block (:meth:`Basis.cart2sph_operator_blockwise`):
+    ``A_sph[I, J] = T_I A[I, J] T_J^T`` for the shell pairs ``I <= J`` (in parallel over ``I``); the blocks
+    ``J < I`` are their transposes (``A`` symmetric). ``T_I`` is read from the packed ``T_flat``.
     """
     for i in prange(nshells):
         i0  = cart_offsets[i]
@@ -1493,22 +1715,8 @@ def _transform_kernel(
             rj  = T_rows[j]
             Tj_r0 = T_offsets[j]
 
-            #  tmp = Ti @ A_block  (ri x nj) 
-            for p in range(ri):
-                for q in range(nj):
-                    s = 0.0
-                    for k in range(ni):
-                        s += T_flat[Ti_r0 + p, k] * A[i0 + k, j0 + q]
-                    # ── result = tmp @ Tj.T  (ri x rj), but Tj.T[q,l]=Tj[l,q]
-                    # We fuse the second matmul here:
-                    # A_sph[si0+p, sj0+l] += tmp[p,q] * Tj[l,q]
-                    # → split into two nested loops (see below)
-
-            # Re-do properly with fused loops for cache efficiency
-            # tmp[p, q] = sum_k Ti[p,k] * A[i0+k, j0+q]   (ri × nj)
-            # out[p, l] = sum_q tmp[p,q] * Tj[l,q]          (ri × rj)
-
-            # Pass 1: Ti @ A_block → tmp
+            # Pass 1: tmp = Ti @ A[i-block, j-block]   (ri x nj)
+            #   tmp[p, q] = sum_k Ti[p, k] * A[i0 + k, j0 + q]
             tmp = np.zeros((ri, nj))
             for p in range(ri):
                 for k in range(ni):
@@ -1516,7 +1724,8 @@ def _transform_kernel(
                     for q in range(nj):
                         tmp[p, q] += tik * A[i0 + k, j0 + q]
 
-            # Pass 2: tmp @ Tj.T → block
+            # Pass 2: A_sph[i-block, j-block] = tmp @ Tj.T   (ri x rj)
+            #   A_sph[si0 + p, sj0 + l] = sum_q tmp[p, q] * Tj[l, q]
             for p in range(ri):
                 for l in range(rj):
                     s = 0.0
@@ -1529,3 +1738,57 @@ def _transform_kernel(
                         A_sph[sj0 + l, si0 + p] = s
 
     return A_sph
+
+
+@njit(cache=True, parallel=True)
+def _spherical_projection_rows(A, offsets, sizes, index, projectors):
+    """
+    ``A[rows of shell t] <- P_t @ A[rows of shell t]`` for every listed (d and higher) shell, ``P_t =
+    pinv(T_l) T_l`` of its angular momentum: the rows half of :meth:`Basis.spherical_projection_inplace`
+    (``P A``). The shells own disjoint rows, so they run in parallel, each in tiles of columns.
+    """
+    ncol = A.shape[1]
+    nmax = projectors.shape[1]
+    tile = 256
+    for t in prange(offsets.shape[0]):
+        r0 = offsets[t]
+        n = sizes[t]
+        p = index[t]
+        buf = np.empty((nmax, tile))
+        for j0 in range(0, ncol, tile):
+            w = min(tile, ncol - j0)
+            for k in range(n):
+                for jj in range(w):
+                    buf[k, jj] = 0.0
+                for m in range(n):
+                    c = projectors[p, k, m]
+                    if c != 0.0:
+                        for jj in range(w):
+                            buf[k, jj] += c * A[r0 + m, j0 + jj]
+            for k in range(n):
+                for jj in range(w):
+                    A[r0 + k, j0 + jj] = buf[k, jj]
+
+
+@njit(cache=True, parallel=True)
+def _spherical_projection_cols(A, offsets, sizes, index, projectors):
+    """
+    ``A[:, columns of shell t] <- A[:, columns of shell t] @ P_t^T`` for every listed (d and higher) shell:
+    the columns half of :meth:`Basis.spherical_projection_inplace` (``A P^T``), in parallel over the rows.
+    """
+    nrow = A.shape[0]
+    nmax = projectors.shape[1]
+    nsh = offsets.shape[0]
+    for i in prange(nrow):
+        tmp = np.empty(nmax)
+        for t in range(nsh):
+            c0 = offsets[t]
+            n = sizes[t]
+            p = index[t]
+            for k in range(n):
+                s = 0.0
+                for m in range(n):
+                    s += A[i, c0 + m] * projectors[p, k, m]
+                tmp[k] = s
+            for k in range(n):
+                A[i, c0 + k] = tmp[k]

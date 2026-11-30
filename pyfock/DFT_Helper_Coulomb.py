@@ -1,6 +1,7 @@
 import pyfock.Mol as Mol
 import pyfock.Basis as Basis
 import pyfock.Integrals as Integrals
+import pyfock.Basis_cupy as Basis_cupy
 from timeit import default_timer as timer
 import numba
 import numpy as np
@@ -48,14 +49,10 @@ def density_fitting_prelims_for_DFT_development(mol, basis, auxbasis, dftObj, T,
     cho_decomp_ints2c2e = None
     durationDF_cholesky = 0
 
-    if dftObj.sao:
-        c2sph_mat_aux = auxbasis.cart2sph_basis() # CAO --> SAO
-        sph2c_mat_pseudo_aux = auxbasis.sph2cart_basis() # SAO --> CAO
-        if dftObj.use_gpu:
-            c2sph_mat_aux_cp = cp.asarray(c2sph_mat_aux, dtype=cp.float64)
-            sph2c_mat_pseudo_aux_cp = cp.asarray(sph2c_mat_pseudo_aux, dtype=cp.float64)
-            # streams[0].synchronize()
-            cp.cuda.Stream.null.synchronize()
+    # With SAOs the auxiliary functions are spherical, represented in the Cartesian ones: the metric
+    # becomes P V P^T with the block-diagonal projector P = sph2cart_basis() @ cart2sph_basis() (per shell
+    # pinv(T_l) T_l, the identity for s and p shells), applied shell by shell in place
+    # (Basis.spherical_projection_inplace, Basis_cupy on the GPU) without the dense transformation matrices.
 
     # exact (RI) exchange is needed for HF and for global hybrid functionals
     rihf = (isinstance(dftObj.xc, str) and dftObj.xc == 'HF') or getattr(dftObj, 'exx_coef', 0.0) > 0
@@ -67,34 +64,33 @@ def density_fitting_prelims_for_DFT_development(mol, basis, auxbasis, dftObj, T,
         if not use_gpu:
             ints2c2e = Integrals.rys_2c2e_symm(auxbasis)
             if dftObj.sao:
-                # Convert the 2c2e matrix from CAO to SAO basis
-                ints2c2e = auxbasis.cart2sph_operator_blockwise(ints2c2e) # CAO --> SAO 
-                ints2c2e_sph = ints2c2e # spherical metric, kept for RI-HF with DF_algo=11
                 eps = 1e-12
                 if rihf and DF_algo == 11:
-                    # RI-HF with DF_algo=11 fits in the spherical space; of the pseudo-Cartesian
-                    # metric only the diagonal (Schwarz bounds) is needed, and it only involves
-                    # the diagonal shell blocks of the spherical metric.
-                    diag_pseudo_cart = _pseudo_cartesian_metric_diagonal(auxbasis, ints2c2e_sph, sph2c_mat_pseudo_aux) + eps
+                    # RI-HF with DF_algo=11 fits in the spherical space (CAO --> SAO, shell block by
+                    # shell block); of the pseudo-Cartesian metric P V P^T only the diagonal (Schwarz
+                    # bounds) is needed, and it only involves the diagonal shell blocks.
+                    diag_pseudo_cart = auxbasis.spherical_projection_diagonal(ints2c2e) + eps
+                    ints2c2e = ints2c2e_sph = auxbasis.cart2sph_operator_blockwise(ints2c2e)
                 else:
-                    # ints2c2e = np.dot(c2sph_mat_aux, np.dot(ints2c2e, c2sph_mat_aux.T)) # CAO --> SAO
-                    # Convert back to CAO so that now we lose the extra information that the CAO basis had
-                    ints2c2e = np.dot(sph2c_mat_pseudo_aux, np.dot(ints2c2e, sph2c_mat_pseudo_aux.T))
-                    ints2c2e += eps * np.eye(ints2c2e.shape[0])
+                    # CAO --> SAO --> CAO, so that the Cartesian functions lose the extra information
+                    # they had: P V P^T, in place
+                    auxbasis.spherical_projection_inplace(ints2c2e)
+                    diag = np.arange(ints2c2e.shape[0])
+                    ints2c2e[diag, diag] += eps
         else:
             ints2c2e = Integrals.rys_2c2e_symm_cupy(auxbasis)
             if dftObj.sao:
-                ints2c2e_sph = cp.dot(c2sph_mat_aux_cp, cp.dot(ints2c2e, c2sph_mat_aux_cp.T)) # CAO --> SAO
                 eps = 1e-12
                 if rihf and DF_algo == 11:
                     # RI-HF fits in the spherical space on the GPU as well (Integrals.df_algo11_exchange_cupy);
                     # of the pseudo-Cartesian metric only the diagonal (Schwarz bounds of the plan) is needed.
-                    diag_pseudo_cart = _pseudo_cartesian_metric_diagonal(auxbasis, cp.asnumpy(ints2c2e_sph), sph2c_mat_pseudo_aux) + eps
-                    ints2c2e = ints2c2e_sph
+                    diag_pseudo_cart = cp.asnumpy(Basis_cupy.spherical_projection_diagonal_cupy(ints2c2e, auxbasis)) + eps
+                    ints2c2e = ints2c2e_sph = Basis_cupy.cart2sph_operator_cupy(ints2c2e, auxbasis)
                 else:
-                    # Convert back to CAO so that now we lose the extra information that the CAO basis had
-                    ints2c2e = cp.dot(sph2c_mat_pseudo_aux_cp, cp.dot(ints2c2e_sph, sph2c_mat_pseudo_aux_cp.T))
-                    ints2c2e += eps * cp.eye(ints2c2e.shape[0])
+                    # P V P^T in place, as on the CPU
+                    Basis_cupy.spherical_projection_inplace_cupy(ints2c2e, auxbasis)
+                    diag = cp.arange(ints2c2e.shape[0])
+                    ints2c2e[diag, diag] += eps
         duration2c2e = timer() - start2c2e
         print('Time taken for two-centered two-electron integrals '+str(round(duration2c2e, 2))+' seconds.\n', flush=True)
         if DF_algo==4: #Triangular version
@@ -653,10 +649,11 @@ def density_fitting_prelims_for_DFT_development(mol, basis, auxbasis, dftObj, T,
         
     else:
         start2c2e = timer()
-        ints2c2e = Integrals.conv_2c2e_symm(auxbasis) 
+        ints2c2e = Integrals.conv_2c2e_symm(auxbasis)
         if dftObj.sao:
             eps = 1e-12
-            ints2c2e += eps * np.eye(ints2c2e.shape[0])
+            diag = np.arange(ints2c2e.shape[0])
+            ints2c2e[diag, diag] += eps
         duration2c2e = timer() - start2c2e
         print('Time taken for two-centered two-electron integrals '+str(round(duration2c2e, 2))+' seconds.\n', flush=True)
         ints3c2e = Integrals.conv_3c2e_symm(basis, auxbasis)
@@ -675,10 +672,9 @@ def density_fitting_prelims_for_DFT_development(mol, basis, auxbasis, dftObj, T,
     # Compute the intermediate DF coefficients (df_coeff0) 
     if DF_algo==1:
         if dftObj.sao:
-            # Convert the only the aux bfs of 3c2e matrix from CAO to SAO basis
-            ints3c2e = np.einsum('rk,mnk->mnr', c2sph_mat_aux, ints3c2e, optimize=True)
-            # Convert back to CAO so that now we lose the extra information that the CAO basis had
-            ints3c2e = np.einsum('rk,mnk->mnr', sph2c_mat_pseudo_aux, ints3c2e, optimize=True)
+            # Only the aux bfs of the 3c2e tensor: CAO --> SAO --> CAO (the projector P), so that
+            # they lose the extra information that the CAO basis had
+            ints3c2e = _project_auxiliary_index(auxbasis, ints3c2e)
         #The following solve step is very sloww and makes the Coulomb time much longer.
         df_coeff0 = scipy.linalg.solve(ints2c2e, ints3c2e.T)
         
@@ -694,8 +690,7 @@ def density_fitting_prelims_for_DFT_development(mol, basis, auxbasis, dftObj, T,
         ##### A lot of reshaping is involved, but it is checked that it does not result in copies of arrays by using 
         ##### np.shares_memory(a,b) https://stackoverflow.com/questions/69447431/numpy-reshape-copying-data-or-not
         if dftObj.sao:
-            ints3c2e = np.einsum('rk,mnk->mnr', c2sph_mat_aux, ints3c2e, optimize=True)
-            ints3c2e = np.einsum('rk,mnk->mnr', sph2c_mat_pseudo_aux, ints3c2e, optimize=True)
+            ints3c2e = _project_auxiliary_index(auxbasis, ints3c2e)
         try:
             metric_sqrt = scipy.linalg.cholesky(ints2c2e, lower=True)
             use_triangular_metric_sqrt = True
@@ -724,8 +719,7 @@ def density_fitting_prelims_for_DFT_development(mol, basis, auxbasis, dftObj, T,
     if DF_algo==3: # Best algorithm (Memory efficient and fast without any prefactor linalg.solve)
         #https://aip.scitation.org/doi/pdf/10.1063/1.1567253
         if dftObj.sao:
-            ints3c2e = np.einsum('rk,mnk->mnr', c2sph_mat_aux, ints3c2e, optimize=True)
-            ints3c2e = np.einsum('rk,mnk->mnr', sph2c_mat_pseudo_aux, ints3c2e, optimize=True)
+            ints3c2e = _project_auxiliary_index(auxbasis, ints3c2e)
         print('Two Center Two electron ERI size in GB ',ints2c2e.nbytes/1e9, flush=True)
         print('Three Center Two electron ERI size in GB ',ints3c2e.nbytes/1e9, flush=True)
     if DF_algo==4 or DF_algo==5 or DF_algo==6 or DF_algo==8 or DF_algo==10:
@@ -1051,24 +1045,15 @@ def _fit_coefficients_cupy(gamma_alpha, ints2c2e, cholesky, cho_decomp_ints2c2e)
     return df_coeff
 
 
-def _pseudo_cartesian_metric_diagonal(auxbasis, metric_sph, sph2cart_pseudo):
+def _project_auxiliary_index(auxbasis, ints3c2e):
     """
-    Diagonal of ``S M_sph S^T`` (``S`` = block-diagonal spherical->pseudo-Cartesian map)
-    without forming the dense matrix: only the diagonal shell blocks of ``M_sph`` enter.
+    ``(ij|P) <- sum_Q P_PQ (ij|Q)`` for a dense three-center tensor with the auxiliary index last: the
+    projector of :meth:`pyfock.Basis.Basis.spherical_projection_inplace` on that index only (in place when
+    the tensor is C-contiguous).
     """
-    nshells = auxbasis.nshells
-    cart_off = np.asarray(auxbasis.shell_bfs_offset, dtype=np.int64)
-    cart_n = np.asarray(auxbasis.bfs_nbfshell, dtype=np.int64)
-    sph_n = 2 * (np.asarray(auxbasis.shells, dtype=np.int64) - 1) + 1
-    sph_off = np.concatenate(([0], np.cumsum(sph_n)[:-1])).astype(np.int64)
-    diag = np.zeros(int(cart_n.sum()), dtype=np.float64)
-    for K in range(nshells):
-        c0, nc = cart_off[K], cart_n[K]
-        s0, ns = sph_off[K], sph_n[K]
-        S_K = sph2cart_pseudo[c0:c0 + nc, s0:s0 + ns]
-        M_K = metric_sph[s0:s0 + ns, s0:s0 + ns]
-        diag[c0:c0 + nc] = np.einsum('ij,jk,ik->i', S_K, M_K, S_K)
-    return diag
+    flat = np.ascontiguousarray(ints3c2e).reshape(-1, ints3c2e.shape[-1])
+    auxbasis.spherical_projection_inplace(flat, rows=False)
+    return flat.reshape(ints3c2e.shape)
 
 
 def _density_matrix_factor(dmat, tol=1e-10):

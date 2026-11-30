@@ -60,9 +60,9 @@ def test_exchange_contraction_independent_of_threads_storage_and_blocking():
     mol = Mol(atoms=atoms)
     basis = Basis(mol, {"all": Basis.load(mol=mol, basis_name=BASIS)})
     aux = Basis(mol, {"all": Basis.load(mol=mol, basis_name=AUX)})
-    from pyfock.DFT_Helper_Coulomb import _pseudo_cartesian_metric_diagonal
-    metric_sph = aux.cart2sph_operator_blockwise(Integrals.rys_2c2e_symm(aux))
-    sqrt2 = np.sqrt(np.abs(_pseudo_cartesian_metric_diagonal(aux, metric_sph, aux.sph2cart_basis()) + 1e-12))
+    metric_cart = Integrals.rys_2c2e_symm(aux)
+    metric_sph = aux.cart2sph_operator_blockwise(metric_cart)
+    sqrt2 = np.sqrt(np.abs(aux.spherical_projection_diagonal(metric_cart) + 1e-12))
     sqrt4 = np.sqrt(np.abs(eri_4c2e_diag(basis)))
     plan = algo11.build_plan(basis, aux, sqrt4, sqrt2, 1e-9, False, sao=True)
     ex_stored = algo11x.build_exchange(plan, basis, aux, metric_sph, sao=True, store_partner_slabs=True)
