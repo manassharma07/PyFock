@@ -30,10 +30,10 @@ except Exception:                       # pragma: no cover - CPU-only install
 from . import Integrals
 from . import Embedding_Helper as EH
 from .Basis import Basis
-from .Basis_cupy import spherical_projection_inplace_cupy
+from .Basis_cupy import spherical_projection_inplace_cupy, spherical_complement_add_inplace_cupy
 
-__all__ = ['cholesky_inplace_cupy', 'cholesky_solve_cupy', 'DensityFitGPU', 'DIISGPU', 'OrbitalSpaceGPU',
-           'BlockSpacesGPU', 'block_one_electron_cupy', 'harris_energy_cupy', 'inner_product',
+__all__ = ['cholesky_inplace_cupy', 'cholesky_solve_cupy', 'DensityFitGPU', 'DensityFitSparseGPU', 'DIISGPU',
+           'OrbitalSpaceGPU', 'BlockSpacesGPU', 'block_one_electron_cupy', 'harris_energy_cupy', 'inner_product',
            'double_precision_is_fast']
 
 
@@ -53,7 +53,8 @@ def block_one_electron_cupy(basis, mol, block_ptr, schwarz_screening=True, ncore
     same flat layout), with the expensive part on the device: the overlap, kinetic-energy and Schwarz factors
     of the pairs within the blocks are computed on the host (their pass of the CPU routine, a small part of
     its time), the attraction of every pair by all nuclei on the device (the kernel of
-    ``Integrals.nuc_mat_symm_cupy``, restricted to the pairs within the blocks through its Schwarz screen).
+    ``Integrals.nuc_mat_symm_cupy`` for the pairs within the blocks,
+    :func:`pyfock.Integrals.nuc_mat_symm_cupy.nuc_blocks_cupy`).
     Returns ``(S, T, Q)`` as host arrays and ``V`` as a device array (flat blocks).
     """
     from .Integrals import block_one_electron as B1
@@ -84,21 +85,18 @@ def block_one_electron_cupy(basis, mol, block_ptr, schwarz_screening=True, ncore
     Q = np.empty(size)
     B1._block_kernel_stq(*pack_basis_arrays(basis), item_b, item_i, item_j, blk_bf0, blk_n, blk_off, 8,
                          np.zeros(1, dtype=np.int64), nthreads, S, T, Q)
-    nao = int(basis.bfs_nao)
-    flat_idx = cp.asarray(np.concatenate([(np.arange(block_ptr[I], block_ptr[I + 1])[:, None] * nao
-                                           + np.arange(block_ptr[I], block_ptr[I + 1])[None, :]).ravel()
-                                          for I in range(blk_n.shape[0])]))
-    # the screen of the device kernel: Q inside the blocks (or 1 without screening), zero between them
-    screen = cp.zeros((nao, nao))
-    screen.ravel()[flat_idx] = cp.asarray(Q) if schwarz_screening else 1.0
+    # the attraction by all nuclei of the same work items (the lower triangles of the blocks) on the device,
+    # written to both orders of every pair in the flat layout: no matrix of the whole basis
+    from .Integrals.nuc_mat_symm_cupy import nuc_blocks_cupy
+    n_of = blk_n[item_b]
+    off_of = blk_off[item_b]
     stream = cp.cuda.get_current_stream()
     try:
-        Vfull = Integrals.nuc_mat_symm_cupy(basis, mol, cp_stream=stream, sqrt_ints4c2e_diag=screen)
+        V = nuc_blocks_cupy(basis, mol, blk_bf0[item_b] + item_i, blk_bf0[item_b] + item_j,
+                            off_of + item_i * n_of + item_j, off_of + item_j * n_of + item_i, size,
+                            Q=Q if schwarz_screening else None, cp_stream=stream)
     finally:
         stream.use()
-    del screen
-    V = Vfull.ravel()[flat_idx]
-    del Vfull
     stream.synchronize()
     return S, T, V, Q
 
@@ -191,10 +189,13 @@ class DensityFitGPU:
         if metric == 'host':
             V = Integrals.mmd_2c2e_symm(auxbasis)
             if self.sao:
-                # as in Embedding_Helper.DensityFit: projected in place, diagonal shifted
+                # as in Embedding_Helper.DensityFit: projected in place, its null space filled with the
+                # identity (positive definite, the same fit)
                 auxbasis.spherical_projection_inplace(V)
-                diag = np.arange(V.shape[0])
-                V[diag, diag] += 1e-12
+                self.sqrt_diag = np.sqrt(np.abs(np.diag(V) + 1e-12))
+                auxbasis.spherical_complement_add_inplace(V)
+            else:
+                self.sqrt_diag = np.sqrt(np.abs(np.diag(V)))
             Vd = cp.asarray(np.ascontiguousarray(V))
             del V
         else:
@@ -202,14 +203,14 @@ class DensityFitGPU:
                 Vd = Integrals.rys_2c2e_symm_cupy(auxbasis, cp_stream=stream)
             finally:
                 stream.use()
-            if self.sao:
-                Vd = cp.ascontiguousarray(Vd)
-                spherical_projection_inplace_cupy(Vd, auxbasis)
-                diag = cp.arange(Vd.shape[0])
-                Vd[diag, diag] += 1e-12
             Vd = cp.ascontiguousarray(Vd)
+            if self.sao:
+                spherical_projection_inplace_cupy(Vd, auxbasis)
+                self.sqrt_diag = cp.asnumpy(cp.sqrt(cp.abs(cp.diagonal(Vd) + 1e-12)))
+                spherical_complement_add_inplace_cupy(Vd, auxbasis)
+            else:
+                self.sqrt_diag = cp.asnumpy(cp.sqrt(cp.abs(cp.diagonal(Vd))))
         self.naux = int(Vd.shape[0])
-        self.sqrt_diag = cp.asnumpy(cp.sqrt(cp.abs(cp.diagonal(Vd))))
         stream.synchronize()
         self.timings['metric'] = timer() - t0
         t0 = timer()
@@ -227,16 +228,18 @@ class DensityFitGPU:
     def memory_gb(self):
         return self.naux * self.naux * 8 / 1e9
 
-    def make_plan(self, basis, sqrt_ints4c2e_diag=None, shell_groups=None, verbose=True):
+    def make_plan(self, basis, sqrt_ints4c2e_diag=None, shell_groups=None, verbose=True, blocks=False):
         """Three-center plan of ``basis`` with the auxiliary basis on the device (see
         :meth:`pyfock.Embedding_Helper.DensityFit.make_plan`)."""
         from .Integrals import df_algo12_helpers_cupy as df12g
         t0 = timer()
         if sqrt_ints4c2e_diag is None:
+            if blocks:
+                raise ValueError('blocks=True needs the Schwarz factors of the blocks.')
             sqrt_ints4c2e_diag = EH.schwarz_factors(basis)
         plan = df12g.build_plan_cupy(basis, self.auxbasis, sqrt_ints4c2e_diag, self.sqrt_diag, self.threshold_schwarz,
                                      self.strict_schwarz, sao=self.sao, max_memory_gb=self.max_memory_ints3c2e,
-                                     options=self.multipole_options, shell_groups=shell_groups)
+                                     options=self.multipole_options, shell_groups=shell_groups, blocks=blocks)
         self.timings['plans'] += timer() - t0
         if verbose:
             print(plan.summary(), flush=True)
@@ -256,6 +259,10 @@ class DensityFitGPU:
         self.timings['solve'] += timer() - t0
         return c
 
+    def energy(self, gamma, coeff):
+        """Fitted Coulomb energy ``gamma . c / 2`` for the coefficients ``coeff = solve(gamma)``."""
+        return 0.5 * inner_product(gamma, coeff)
+
     def J(self, plan, coeff):
         from .Integrals import df_algo12_helpers_cupy as df12g
         t0 = timer()
@@ -266,6 +273,163 @@ class DensityFitGPU:
     def release(self):
         """Free the device memory of the factor."""
         self._factor = None
+
+
+class DensityFitSparseGPU:
+    """
+    :class:`pyfock.Embedding_Helper.DensityFitSparse` on the device: the same sparse metric and the same local
+    inverses of the preconditioner (built on the host with the routines of the CPU path and uploaded once), the
+    applications of the metric, the preconditioner and the solver itself on the GPU
+    (:mod:`pyfock.Integrals.coulomb_metric_sparse_cupy`), the three-center passes of the GPU driver of
+    DF_algo=12. The interface is that of :class:`DensityFitGPU`.
+    """
+
+    def __init__(self, auxbasis, atom_groups=None, sao=False, threshold_schwarz=1e-9, strict_schwarz=True,
+                 multipole_options=None, max_memory_ints3c2e=None, verbose=True, precision=None,
+                 overlap_radius=None, overlap_lmax=None, tol=None, max_directions=600, direct_below=None,
+                 coarse=True, coarse_memory=None, max_iterations=None):
+        from .Integrals import coulomb_metric_sparse as cms
+        from .Integrals import coulomb_metric_solver as cmsolve
+        from .Integrals import coulomb_metric_sparse_cupy as cmsg
+        self.auxbasis = auxbasis
+        self.sao = bool(sao)
+        self.threshold_schwarz = float(threshold_schwarz)
+        self.strict_schwarz = bool(strict_schwarz)
+        self.multipole_options = dict(multipole_options or {})
+        self.max_memory_ints3c2e = max_memory_ints3c2e
+        self.timings = {'metric': 0.0, 'cholesky': 0.0, 'plans': 0.0, 'gamma': 0.0, 'solve': 0.0, 'J': 0.0}
+        stream = cp.cuda.get_current_stream()
+        t0 = timer()
+        host = cms.SparseCoulombMetric(auxbasis, sao=self.sao,
+                                       precision=cms.DEFAULT_PRECISION if precision is None else precision)
+        self.naux = int(host.naux)
+        self.sqrt_diag = np.sqrt(np.abs(host.diag_cart + (1e-12 if self.sao else 0.0)))
+        self.metric = cmsg.SparseCoulombMetricGPU(host)
+        self.timings['metric'] = timer() - t0
+        t0 = timer()
+        direct_below = cmsolve.DEFAULT_DIRECT_BELOW if direct_below is None else int(direct_below)
+        if atom_groups is None or host.n <= direct_below:
+            blocks = np.zeros(host.natoms, dtype=np.int64)
+        else:
+            atom_groups = np.asarray(atom_groups, dtype=np.int64)
+            first_shell = host.atom_shells[host.atom_shell_ptr[:-1]]
+            mol_atom = np.asarray(auxbasis.bfs_atoms, dtype=np.int64)[host.off[first_shell]]
+            blocks = atom_groups[mol_atom]
+        pre = cmsolve.RestrictedSchwarz(
+            host, blocks,
+            overlap_radius=cmsolve.DEFAULT_OVERLAP_RADIUS if overlap_radius is None else overlap_radius,
+            overlap_lmax=cmsolve.DEFAULT_OVERLAP_LMAX if overlap_lmax is None else overlap_lmax)
+        self.precond = cmsg.RestrictedSchwarzGPU(pre)
+        description = host.describe() + ', ' + format(self.timings['metric'], '.2f') + ' s; ' + pre.describe()
+        self.coarse = None
+        self.block_condition = None
+        if coarse and pre.nblocks > 1:
+            space = cmsg.ChargeDeflationGPU(
+                cmsolve.ChargeDeflation(
+                    host, pre, far=False,
+                    max_memory_gb=cmsolve.DEFAULT_COARSE_MEMORY if coarse_memory is None else coarse_memory),
+                self.metric)
+            description += ', ' + space.describe()
+            self.block_condition = space.block_condition
+            if space.ok:
+                self.coarse = space
+            if self.block_condition is not None and self.block_condition > cmsolve.ILL_CONDITIONED:
+                description += (
+                    '. WARNING: the metric of a block has the condition number '
+                    + format(self.block_condition, '.1e') + ', beyond what the iterative fit handles reliably ('
+                    + format(cmsolve.ILL_CONDITIONED, '.0e') + '); use spherical auxiliary functions (sao) or the '
+                    'dense fit')
+        # the host copies of the two large arrays are not needed any more
+        host.data = None
+        host.indices = None
+        pre.W = None
+        self.solver = cmsolve.MetricSolver(
+            self.metric.matvec, self.precond.apply, self.metric.n,
+            tol=cmsolve.DEFAULT_TOLERANCE if tol is None else tol, max_directions=max_directions, xp=cp,
+            coarse=self.coarse,
+            max_iterations=cmsolve.DEFAULT_MAX_ITERATIONS if max_iterations is None else int(max_iterations))
+        stream.synchronize()
+        self.timings['cholesky'] = timer() - t0
+        self._correction = 0.0
+        if verbose:
+            print('Density fitting (iterative, GPU): ' + description + ', ' + format(self.timings['cholesky'], '.2f')
+                  + ' s.', flush=True)
+
+    @property
+    def memory_gb(self):
+        return (self.metric.memory_gb + self.precond.memory_gb
+                + (0.0 if self.coarse is None else self.coarse.device_memory_gb))
+
+    def make_plan(self, basis, sqrt_ints4c2e_diag=None, shell_groups=None, verbose=True, blocks=False):
+        from .Integrals import df_algo12_helpers_cupy as df12g
+        t0 = timer()
+        if sqrt_ints4c2e_diag is None:
+            if blocks:
+                raise ValueError('blocks=True needs the Schwarz factors of the blocks.')
+            sqrt_ints4c2e_diag = EH.schwarz_factors(basis)
+        plan = df12g.build_plan_cupy(basis, self.auxbasis, sqrt_ints4c2e_diag, self.sqrt_diag, self.threshold_schwarz,
+                                     self.strict_schwarz, sao=self.sao, max_memory_gb=self.max_memory_ints3c2e,
+                                     options=self.multipole_options, shell_groups=shell_groups, blocks=blocks)
+        self.timings['plans'] += timer() - t0
+        if verbose:
+            print(plan.summary(), flush=True)
+        return plan
+
+    def gamma(self, plan, dmat):
+        from .Integrals import df_algo12_helpers_cupy as df12g
+        t0 = timer()
+        g = df12g.gamma_from_plan_cupy(plan, dmat)
+        self.timings['gamma'] += timer() - t0
+        return g
+
+    def solve(self, gamma):
+        t0 = timer()
+        g = self.metric.to_work(gamma)
+        x, r = self.solver.solve(g)
+        self._correction = 0.5 * float(cp.dot(x, r))
+        c = self.metric.to_cart(x)
+        cp.cuda.get_current_stream().synchronize()
+        self.timings['solve'] += timer() - t0
+        return c
+
+    def energy(self, gamma, coeff):
+        """The robust fitted Coulomb energy of the coefficients of the last :meth:`solve` (see
+        :meth:`pyfock.Embedding_Helper.DensityFitSparse.energy`)."""
+        return 0.5 * inner_product(gamma, coeff) + self._correction
+
+    def J(self, plan, coeff):
+        from .Integrals import df_algo12_helpers_cupy as df12g
+        t0 = timer()
+        J = df12g.J_from_plan_cupy(plan, coeff)
+        self.timings['J'] += timer() - t0
+        return J
+
+    def solver_summary(self):
+        if self.solver is None:
+            return self._summary
+        s = self.solver
+        m = self.metric
+        return ('Fitting equations: ' + str(sum(s.iterations)) + ' iterations in ' + str(len(s.iterations))
+                + ' solves (' + ', '.join(str(i) for i in s.iterations) + '), ' + str(s.n_matvec)
+                + ' applications of the metric (near field ' + format(m.timings['matvec_near'], '.2f')
+                + ' s, multipoles ' + format(m.timings['matvec_far'], '.2f') + ' s), preconditioner '
+                + format(self.precond.timings['apply'], '.2f') + ' s, '
+                + ('' if self.coarse is None else 'coarse space ' + format(self.coarse.timings['apply'], '.2f')
+                   + ' s, ')
+                + 'orthogonalization '
+                + format(s.timings['orthogonalization'] + s.timings['projection'], '.2f') + ' s; '
+                + str(s.m) + ' directions kept')
+
+    def release(self):
+        """Free the device memory of the metric, the preconditioner, the coarse space and the stored
+        directions."""
+        if self.solver is None:
+            return
+        self._summary = self.solver_summary()
+        self.metric = None
+        self.precond = None
+        self.coarse = None
+        self.solver = None
 
 
 # ---------------------------------------------------------------------------------------
@@ -569,7 +733,7 @@ def harris_energy_cupy(mol, basis, dmat, coords, weights, xc, auxbasis=None, df=
         gamma = df.gamma(dfplan, D)
         coeff = df.solve(gamma)
         J = df.J(dfplan, coeff)
-        EJ = 0.5 * inner_product(gamma, coeff)
+        EJ = df.energy(gamma, coeff)
         dfplan = None
         if own_timings is not None:
             df.timings.update(own_timings)

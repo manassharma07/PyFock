@@ -46,10 +46,10 @@ except ImportError:
     cp = None
 
 from .df_algo10_helpers import EXP_ARG_CUTOFF
-from .df_algo11_cuda_core import project_items, gamma_items
+from .df_algo11_cuda_core import project_items
 from .df_algo11_helpers_cupy import _Batch, _group_items, _host
 from .df_algo12_helpers import DFAlgo12Plan, _plan_metadata, _pair_columns, _near_field_column_map
-from .df_algo12_cuda_core import (row_coefficients, branch_moments, row_far_field,
+from .df_algo12_cuda_core import (row_coefficients, gamma_items_rows, branch_moments, row_far_field,
                                   branches_to_atoms, atoms_to_branches, shell_moments,
                                   gamma_far_field, j_pairs_ff, count_columns_ff)
 from .df_algo12_plan_cuda import (pair_columns, column_map, batch_items, item_keys, batch_rows,
@@ -416,8 +416,7 @@ def _device_columns(plan, sig, npp_arr, pp_group, stream, debug):
     nprim_pairs[sig] = plan.bfs_nprim[a0] * plan.bfs_nprim[b0]
     plan.pp_off = np.zeros(npairs + 1, dtype=np.int64)
     plan.pp_off[1:] = np.cumsum(nprim_pairs)
-    plan.ff_gpu = np.ascontiguousarray(
-        np.vstack([plan.ff_eff, np.ones((1, plan.ff_eff.shape[1]), dtype=np.bool_)]))
+    plan.ff_gpu = plan.ff_all          # the mask with its all-near and all-far rows (no copy)
     plan.pp_branch = _pp_branch_dense(sig, plan.pair_I, plan.pair_J, plan.shell_off,
                                       plan.bfs_nprim, plan.bfs_expnts, plan.bfs_coords,
                                       pp_group, plan.grp_branch_eff, plan.pp_off,
@@ -526,7 +525,7 @@ def _build_batch(plan, batch, offsets, values):
 # ----------------------------------------------------------------------------
 def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold,
                     strict_schwarz, sao=False, max_memory_gb=None, options=None,
-                    cp_stream=None, *, batch_memory_gb=None, debug=False, shell_groups=None):
+                    cp_stream=None, *, batch_memory_gb=None, debug=False, shell_groups=None, blocks=False):
     """Build CPU-identical metadata and evaluate the cached near-field blocks on the GPU.
 
     ``batch_memory_gb`` optionally limits extra direct workspace (default: at most 1 GB and one
@@ -536,7 +535,10 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
     ``shell_groups`` restricts the plan to the shell pairs within groups, as in the CPU builder
     (:func:`~pyfock.Integrals.df_algo12_helpers._plan_metadata`; subsystem DFT in the
     monomolecular basis expansion): ``gamma`` and ``J`` are then those of a density matrix that
-    is block-diagonal in the groups.
+    is block-diagonal in the groups. With ``blocks`` the matrices are the flat arrays of the blocks of the
+    groups (``sqrt_ints4c2e_diag`` given, the density matrix taken and the Coulomb matrix returned in that
+    form; :func:`~pyfock.Integrals.df_algo12_helpers._flat_layout`), and no array of the size of the basis
+    squared exists on the host or on the device.
     """
     if cp is None:
         raise ImportError('DF_algo=12 on the GPU requires CuPy')
@@ -560,7 +562,8 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
 
     host = _plan_metadata(basis, auxbasis, _host(sqrt_ints4c2e_diag), _host(sqrt_diag_ints2c2e),
                           threshold, strict_schwarz, sao, max_memory_gb, options=options,
-                          shell_groups=shell_groups, columns_fn=columns_fn, translate_fn=translate_fn)
+                          shell_groups=shell_groups, columns_fn=columns_fn, translate_fn=translate_fn,
+                          blocks=blocks)
     if max(host.shell_l.max(), host.aux_l.max()) > 6:
         raise ValueError('DF_algo=12 CUDA supports orbital and auxiliary shells through l=6')
     if max(host.n_pairs_total, host.naux, host.aux_off.size) > np.iinfo(np.int32).max:
@@ -597,7 +600,7 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
                  'aux_coords', 'aux_lmn', 'aux_nprim', 'aux_expnts', 'aux_coef',
                  'shell_off', 'shell_nbf', 'shell_l', 'aux_off', 'aux_nbf', 'aux_l',
                  'pair_I', 'pair_J', 'pair_nrows', 'pair_ncols', 'pair_offset',
-                 'Q_pair', 'Q_aux', 'sqrt_ints4c2e_diag', 'projectors',
+                 'Q_pair', 'Q_aux', 'sqrt_flat', 'projectors',
                  # algorithm 12: the far-field mask of the near-field kernels ...
                  'pp_off', 'pp_branch', 'ff_gpu',
                  # ... the near-field column map ...
@@ -605,10 +608,12 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
                  # ... and the far field itself
                  'Mtil', 'entry_pair', 'entry_branch', 'entry_moff', 'branch_center',
                  'atom_coords', 'atom_shell_off', 'atom_shells', 'atom_lmax', 'aux_mom',
-                 'aux_bf_shell', 'ff', 'any_ff', 'sign_big',
-                 'branch_entries', 'branch_entry_off')
+                 'aux_bf_shell', 'any_ff', 'sign_big',
+                 'branch_entries', 'branch_entry_off', 'fbase', 'fn')
         plan.device = {name: early[name] if name in early else cp.asarray(getattr(plan, name))
                        for name in names}
+        # the mask of the coupling kernels: the rows of the branches of the mask already on the device
+        plan.device['ff'] = plan.device['ff_gpu'][:plan.n_branches]
         for name in ('pair_nshells', 'aux_nprim_shell', 'pair_nprim'):
             plan.device[name] = early[name]
         plan.device['entry_pair'] = plan.device['entry_pair'].astype(cp.int64)
@@ -714,13 +719,14 @@ def _near_field(plan, source, gamma, out, rowff=None):
         nb_offsets = cuda.as_cuda_array(offsets, sync=False)
         nb_values = cuda.as_cuda_array(values, sync=False)
         if gamma and batch.items.shape[0]:
-            gamma_items[(batch.items.shape[0] * 8 + 127) // 128, 128, plan.nb_stream](
-                batch.nb_items, plan.pairs, plan.shells, plan.aux_shells, nb_offsets, nb_values,
-                plan.nb['sqrt_ints4c2e_diag'], plan.strict_schwarz, source, out)
+            # source: the density weights of the rows (row_coefficients)
+            gamma_items_rows[(batch.items.shape[0] * 8 + 127) // 128, 128, plan.nb_stream](
+                batch.nb_items, plan.pairs, plan.aux_shells, nb_offsets, nb_values, source,
+                plan.nb['row_off'], out)
         elif not gamma and batch.work.size:
             j_pairs_ff[(batch.rows.shape[0] * 32 + 127) // 128, 128, plan.nb_stream](
                 batch.nb_rows, plan.pairs, plan.shells, plan.aux_shells, nb_offsets, nb_values,
-                plan.nb['sqrt_ints4c2e_diag'], plan.strict_schwarz,
+                plan.nb['sqrt_flat'], plan.nb['fbase'], plan.nb['fn'], plan.strict_schwarz,
                 plan.nb['col_off'], plan.nb['cols'], source, plan.nb['row_off'], rowff, out)
 
     contract(plan.cached, plan.device['pair_offset'], plan.values)
@@ -739,13 +745,21 @@ def _sample_pool(plan):
     plan.peak_pool_reserved_bytes = max(plan.peak_pool_reserved_bytes, pool.total_bytes())
 
 
+def _matrix_shape(plan):
+    """Shape of the density and Coulomb matrices of the plan: the flat array of the blocks of the groups for
+    a blocked plan, else ``(nao, nao)``."""
+    return (plan.flat_size,) if plan.blocks else (plan.nao, plan.nao)
+
+
 def gamma_from_plan_cupy(plan, dmat_cp):
-    """Return CuPy ``gamma_P = sum_ij D_ij (ij|P)``: near-field blocks plus the far-field multipoles."""
+    """Return CuPy ``gamma_P = sum_ij D_ij (ij|P)``: near-field blocks plus the far-field multipoles.
+    ``dmat_cp``: the ``(nao, nao)`` density matrix, or its blocks for a plan built with ``blocks=True``."""
     cp.cuda.get_current_stream().synchronize()
     with cp.cuda.Device(plan.device_id), plan.stream:
         dmat = cp.ascontiguousarray(cp.asarray(dmat_cp, dtype=cp.float64))
-        if dmat.shape != (plan.nao, plan.nao):
-            raise ValueError(f'Expected input shape {(plan.nao, plan.nao)}, got {dmat.shape}')
+        if dmat.shape != _matrix_shape(plan):
+            raise ValueError(f'Expected input shape {_matrix_shape(plan)}, got {dmat.shape}')
+        dmat = dmat.reshape(-1)
         gamma = cp.zeros(plan.naux, dtype=cp.float64)
         rowcoef = cp.zeros(max(plan.n_rows_total, 1), dtype=cp.float64)
         nb_dmat = cuda.as_cuda_array(dmat, sync=False)
@@ -753,9 +767,9 @@ def gamma_from_plan_cupy(plan, dmat_cp):
         nb_rowcoef = cuda.as_cuda_array(rowcoef, sync=False)
         if plan.n_rows_total:
             row_coefficients[(plan.n_rows_total + 127) // 128, 128, plan.nb_stream](
-                plan.nb['rows_all'], plan.pairs, plan.shells, plan.nb['sqrt_ints4c2e_diag'],
-                plan.strict_schwarz, nb_dmat, plan.nb['row_off'], nb_rowcoef)
-        _near_field(plan, nb_dmat, True, nb_gamma)
+                plan.nb['rows_all'], plan.pairs, plan.shells, plan.nb['sqrt_flat'], plan.nb['fbase'],
+                plan.nb['fn'], plan.strict_schwarz, nb_dmat, plan.nb['row_off'], nb_rowcoef)
+        _near_field(plan, nb_rowcoef, True, nb_gamma)
         if plan.n_entries and plan.n_branches:
             branch_mom = cp.zeros((plan.n_branches, plan.n_big), dtype=cp.float64)
             nb_branch_mom = cuda.as_cuda_array(branch_mom, sync=False)
@@ -781,7 +795,8 @@ def gamma_from_plan_cupy(plan, dmat_cp):
 
 
 def J_from_plan_cupy(plan, coeff_cp):
-    """Return the full symmetric CuPy Coulomb matrix: near-field blocks plus the far-field multipoles."""
+    """Return the full symmetric CuPy Coulomb matrix: near-field blocks plus the far-field multipoles
+    (for a plan built with ``blocks=True``: the flat array of the blocks of the groups)."""
     cp.cuda.get_current_stream().synchronize()
     with cp.cuda.Device(plan.device_id), plan.stream:
         coeff = cp.ascontiguousarray(cp.asarray(coeff_cp, dtype=cp.float64))
@@ -808,8 +823,8 @@ def J_from_plan_cupy(plan, coeff_cp):
                 plan.nb['entry_pair'], plan.nb['entry_branch'], plan.nb['entry_moff'],
                 plan.nb['pair_nrows'], plan.nb['row_off'], plan.nb['Mtil'],
                 cuda.as_cuda_array(branch_local, sync=False), plan.n_big, nb_rowff)
-        J = cp.zeros((plan.nao, plan.nao), dtype=cp.float64)
-        _near_field(plan, nb_coeff, False, cuda.as_cuda_array(J, sync=False), nb_rowff)
+        J = cp.zeros(_matrix_shape(plan), dtype=cp.float64)
+        _near_field(plan, nb_coeff, False, cuda.as_cuda_array(J.reshape(-1), sync=False), nb_rowff)
         plan.stream.synchronize()
         _sample_pool(plan)
     return J

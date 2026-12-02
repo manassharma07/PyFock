@@ -1,6 +1,6 @@
 __all__ = ["gpu_available", "atomic_grids_cupy", "becke_partition_weights_cupy",
-           "box_grouping_order_cupy", "build_treutler_grid_cupy", "MAX_GPU_ATOMS",
-           "THREADS_PER_BLOCK", "GridsGPUError"]
+           "becke_partition_weights_local_cupy", "box_grouping_order_cupy", "build_treutler_grid_cupy",
+           "MAX_GPU_ATOMS", "MAX_LOCAL_ATOMS", "THREADS_PER_BLOCK", "GridsGPUError"]
 # Grids_cupy.py
 # Author: Manas Sharma (manassharma07@live.com)
 # This is a part of CrysX (https://bragitoff.com/crysx)
@@ -50,7 +50,7 @@ except Exception:
     # Handle the case when Cupy is not installed
     cp = None
 
-from .Grids import single_atom_grid, size_adjustment_table
+from .Grids import single_atom_grid, size_adjustment_table, size_adjustment_types, atom_cells
 
 
 class GridsGPUError(RuntimeError):
@@ -448,6 +448,222 @@ def _becke_screened_cupy(d_coords, atom_idx, atm_coords, a_table, cp_stream, npr
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# Becke partitioning with the atoms around the grid point only (pyfock.Grids.becke_partition_weights_local)
+# ---------------------------------------------------------------------------------------------------------------
+@cuda.jit(device=True, inline=True)
+def _cell_local(c, m, loc, d, atm_coords, atom_type, a_type):
+    # Becke cell function of the local atom c over the m local atoms of a point (their indices loc and their
+    # distances d from the point); the distances between the atoms are computed here, as on the CPU.
+    kc = loc[c]
+    dc = d[c]
+    xc = atm_coords[kc, 0]
+    yc = atm_coords[kc, 1]
+    zc = atm_coords[kc, 2]
+    tc = atom_type[kc]
+    p = 1.0
+    for b in range(m):
+        kb = loc[b]
+        ex = xc - atm_coords[kb, 0]
+        ey = yc - atm_coords[kb, 1]
+        ez = zc - atm_coords[kb, 2]
+        rr = ex * ex + ey * ey + ez * ez
+        if rr > 0.0:
+            g = (dc - d[b]) / math.sqrt(rr)
+            g += a_type[tc, atom_type[kb]] * (1.0 - g * g)
+            g = (3.0 - g * g) * g * 0.5
+            g = (3.0 - g * g) * g * 0.5
+            g = (3.0 - g * g) * g * 0.5
+            p *= 0.5 * (1.0 - g)
+    return p
+
+
+@cuda.jit(device=True, inline=True)
+def _becke_local_point(p, coords, atom_idx, atm_coords, atom_type, a_type, origin, inv_h, ncell, cell_ptr,
+                       cell_atoms, nreach, r2, nprobe, tol, loc, d, probe, pdist, out):
+    # The local Becke factor of one point, as pyfock.Grids._becke_weight_local. ``loc`` and ``d`` are the
+    # thread's arrays for the local atoms (the launch guarantees that they are large enough).
+    x = coords[p, 0]
+    y = coords[p, 1]
+    z = coords[p, 2]
+    A = atom_idx[p]
+    ix = int(math.floor((x - origin[0]) * inv_h))
+    iy = int(math.floor((y - origin[1]) * inv_h))
+    iz = int(math.floor((z - origin[2]) * inv_h))
+    ix = min(max(ix, 0), ncell[0] - 1)
+    iy = min(max(iy, 0), ncell[1] - 1)
+    iz = min(max(iz, 0), ncell[2] - 1)
+    m = 0
+    iA = -1
+    for cx in range(max(ix - nreach, 0), min(ix + nreach + 1, ncell[0])):
+        for cy in range(max(iy - nreach, 0), min(iy + nreach + 1, ncell[1])):
+            for cz in range(max(iz - nreach, 0), min(iz + nreach + 1, ncell[2])):
+                c = (cx * ncell[1] + cy) * ncell[2] + cz
+                for s in range(cell_ptr[c], cell_ptr[c + 1]):
+                    k = cell_atoms[s]
+                    dx = x - atm_coords[k, 0]
+                    dy = y - atm_coords[k, 1]
+                    dz = z - atm_coords[k, 2]
+                    dd = dx * dx + dy * dy + dz * dz
+                    if dd <= r2:
+                        if k == A:
+                            iA = m
+                        loc[m] = k
+                        d[m] = math.sqrt(dd)
+                        m += 1
+    if iA < 0:
+        out[p] = 0.0
+        return
+    if m == 1:
+        out[p] = 1.0
+        return
+    npr = min(nprobe, m)
+    for k in range(npr):
+        pdist[k] = 1.0e300
+        probe[k] = -1
+    for k in range(m):
+        dk = d[k]
+        if dk < pdist[npr - 1]:
+            j = npr - 1
+            while j > 0 and pdist[j - 1] > dk:
+                pdist[j] = pdist[j - 1]
+                probe[j] = probe[j - 1]
+                j -= 1
+            pdist[j] = dk
+            probe[j] = k
+    PA = _cell_local(iA, m, loc, d, atm_coords, atom_type, a_type)
+    N = probe[0]
+    Z = PA
+    if N != iA:
+        Z += _cell_local(N, m, loc, d, atm_coords, atom_type, a_type)
+        if PA <= tol * Z:
+            out[p] = PA / Z
+            return
+    for ip in range(1, npr):
+        c = probe[ip]
+        if c != iA:
+            Z += _cell_local(c, m, loc, d, atm_coords, atom_type, a_type)
+    threshold = tol / m * Z
+    for c in range(m):
+        if c == iA:
+            continue
+        is_probe = False
+        for ip in range(npr):
+            if probe[ip] == c:
+                is_probe = True
+        if is_probe:
+            continue
+        kc = loc[c]
+        dc = d[c]
+        tc = atom_type[kc]
+        q = 1.0
+        for ip in range(npr):
+            kb = loc[probe[ip]]
+            ex = atm_coords[kc, 0] - atm_coords[kb, 0]
+            ey = atm_coords[kc, 1] - atm_coords[kb, 1]
+            ez = atm_coords[kc, 2] - atm_coords[kb, 2]
+            rr = ex * ex + ey * ey + ez * ez
+            if rr > 0.0:
+                q *= _probe_factor(dc, pdist[ip], 1.0 / math.sqrt(rr), a_type[tc, atom_type[kb]])
+        if q >= threshold:
+            Z += _cell_local(c, m, loc, d, atm_coords, atom_type, a_type)
+    out[p] = PA / Z
+
+
+def _make_local_kernel(max_local):
+    @cuda.jit(cache=True)
+    def kernel(coords, atom_idx, atm_coords, atom_type, a_type, origin, inv_h, ncell, cell_ptr, cell_atoms, nreach,
+               r2, nprobe, tol, out):
+        p = cuda.grid(1)
+        loc = cuda.local.array(max_local, numba.int32)
+        d = cuda.local.array(max_local, numba.float64)
+        probe = cuda.local.array(_MAX_PROBES, numba.int64)
+        pdist = cuda.local.array(_MAX_PROBES, numba.float64)
+        if p < coords.shape[0]:
+            _becke_local_point(p, coords, atom_idx, atm_coords, atom_type, a_type, origin, inv_h, ncell, cell_ptr,
+                               cell_atoms, nreach, r2, nprobe, tol, loc, d, probe, pdist, out)
+    return kernel
+
+
+# (largest number of local atoms the kernel has room for, kernel), smallest first
+_LOCAL_VARIANTS = tuple((n, _make_local_kernel(n)) for n in (256, 1024, 4096))
+MAX_LOCAL_ATOMS = _LOCAL_VARIANTS[-1][0]
+
+
+def becke_partition_weights_local_cupy(coords, atom_idx, atm_coords, charges, radius, size_adjustment='treutler',
+                                       cp_stream=None, nprobe=None, tol=None):
+    """Becke partitioning factors from the atoms within ``radius`` (Bohr) of every grid point: the GPU
+    counterpart of :func:`pyfock.Grids.becke_partition_weights_local` (the same cells of half the radius, the
+    same local evaluation), one thread per point. Returns a CuPy array.
+
+    The local atoms of a point are kept in per-thread memory; the kernel is chosen for the largest number of
+    atoms in any block of cells a point can see (a bound on the number of atoms within the radius).
+
+    Raises
+    ------
+    GridsGPUError
+        When that number exceeds :data:`MAX_LOCAL_ATOMS` (use a smaller radius, or the CPU).
+    """
+    if cp is None:
+        raise GridsGPUError('CuPy is not installed; the XC grids cannot be built on the GPU.')
+    from .Grids import PARTITION_SCREENING_PROBES, PARTITION_SCREENING_TOL
+    atm_coords = np.ascontiguousarray(np.asarray(atm_coords, dtype=np.float64).reshape(-1, 3))
+    natm = atm_coords.shape[0]
+    d_coords = cp.ascontiguousarray(cp.asarray(coords, dtype=cp.float64)).reshape(-1, 3)
+    npts = int(d_coords.shape[0])
+    out = cp.ones(npts, dtype=cp.float64)
+    if natm < 2 or npts == 0:
+        return out
+    radius = float(radius)
+    if not radius > 0.0:
+        raise ValueError('partition_radius must be positive.')
+    atom_type, a_type = size_adjustment_types(charges, size_adjustment)
+    origin, inv_h, ncell, cell_ptr, cell_atoms = atom_cells(atm_coords, 0.5 * radius)
+    nreach = int(np.ceil(radius * inv_h - 1e-12))
+    # the largest number of atoms in the (2 nreach + 1)^3 cells around any cell, plus the point's own atom
+    counts = np.diff(cell_ptr).reshape(tuple(int(n) for n in ncell))
+    box = counts.astype(np.int64)
+    for axis in range(3):
+        csum = np.cumsum(box, axis=axis)
+        n = box.shape[axis]
+        hi = np.minimum(np.arange(n) + nreach, n - 1)
+        lo = np.arange(n) - nreach - 1
+        upper = np.take(csum, hi, axis=axis)
+        lower = np.where(np.expand_dims(lo >= 0, tuple(a for a in range(3) if a != axis)),
+                         np.take(csum, np.maximum(lo, 0), axis=axis), 0)
+        box = upper - lower
+    max_local = int(box.max()) + 1
+    kernel = None
+    for limit, candidate in _LOCAL_VARIANTS:
+        if max_local <= limit:
+            kernel = candidate
+            break
+    if kernel is None:
+        raise GridsGPUError('The GPU kernels of the local partitioning have room for ' + str(MAX_LOCAL_ATOMS)
+                            + ' atoms around a grid point; partition_radius = ' + format(radius, 'g')
+                            + ' bohr may need ' + str(max_local) + '.')
+    nprobe = int(max(1, min(int(PARTITION_SCREENING_PROBES if nprobe is None else nprobe), natm, _MAX_PROBES)))
+    tol = float(PARTITION_SCREENING_TOL if tol is None else tol)
+    upload_stream = cp.cuda.get_current_stream()
+    cp_stream, nb_stream = _stream_pair(cp_stream)
+    if cp_stream.ptr != upload_stream.ptr:
+        cp_stream.wait_event(upload_stream.record())
+    with cp_stream:
+        arrays = [cp.ascontiguousarray(cp.asarray(atom_idx, dtype=cp.int64)), cp.asarray(atm_coords),
+                  cp.asarray(atom_type), cp.asarray(a_type), cp.asarray(origin),
+                  cp.asarray(np.ascontiguousarray(ncell, dtype=np.int64)), cp.asarray(cell_ptr), cp.asarray(cell_atoms)]
+    views = [cuda.as_cuda_array(a, sync=False) for a in arrays]
+    threads = THREADS_PER_BLOCK
+    blocks = (npts + threads - 1) // threads
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', NumbaPerformanceWarning)
+        kernel[blocks, threads, nb_stream](cuda.as_cuda_array(d_coords, sync=False), views[0], views[1], views[2],
+                                           views[3], views[4], float(inv_h), views[5], views[6], views[7], nreach,
+                                           radius * radius, nprobe, tol, cuda.as_cuda_array(out, sync=False))
+    cp_stream.synchronize()
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # Assembly of the single-atom grids
 # ---------------------------------------------------------------------------------------------------------------
 def atomic_grids_cupy(atm_coords, charges, level=3, pruning='regions', overrides=None):
@@ -535,7 +751,7 @@ def box_grouping_order_cupy(atm_coords, coords, box_size=1.2, boundary_penalty=4
 # ---------------------------------------------------------------------------------------------------------------
 def build_treutler_grid_cupy(atm_coords, charges, level=3, pruning='regions', size_adjustment='treutler',
                              overrides=None, sort=True, box_size=1.2, cp_stream=None, to_host=True,
-                             return_atomic_weights=False, screening=True):
+                             return_atomic_weights=False, screening=True, partition_radius=None):
     """Build a complete native ('treutler') molecular grid on the GPU.
 
     Parameters are those of the CPU path (:meth:`pyfock.Grids.Grids._build_treutler`): ``overrides`` is
@@ -543,6 +759,8 @@ def build_treutler_grid_cupy(atm_coords, charges, level=3, pruning='regions', si
     Returns ``(coords, weights, atom_idx)`` as NumPy arrays, or as CuPy arrays for ``to_host=False``.
     With ``return_atomic_weights`` the unpartitioned single-atom weights are appended as a fourth array.
     ``screening`` selects the screened Becke partitioning (default, any number of atoms) or the all-pairs one.
+    With ``partition_radius`` (Bohr) a point is partitioned among the atoms within that distance of it
+    (:func:`becke_partition_weights_local_cupy`).
 
     Raises
     ------
@@ -560,9 +778,13 @@ def build_treutler_grid_cupy(atm_coords, charges, level=3, pruning='regions', si
                             + ' atoms, this molecule has ' + str(charges.shape[0]) + '.')
     coords, vol, atom_idx = atomic_grids_cupy(atm_coords, charges, level=level, pruning=pruning,
                                               overrides=overrides)
-    a_table = size_adjustment_table(charges, size_adjustment)
-    weights = vol * becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table, cp_stream=cp_stream,
-                                                 screening=screening)
+    if partition_radius is not None:
+        weights = vol * becke_partition_weights_local_cupy(coords, atom_idx, atm_coords, charges, partition_radius,
+                                                           size_adjustment=size_adjustment, cp_stream=cp_stream)
+    else:
+        a_table = size_adjustment_table(charges, size_adjustment)
+        weights = vol * becke_partition_weights_cupy(coords, atom_idx, atm_coords, a_table, cp_stream=cp_stream,
+                                                     screening=screening)
     if sort and coords.shape[0] > 0:
         perm = box_grouping_order_cupy(atm_coords, coords, box_size=box_size)
         coords = coords[perm]
