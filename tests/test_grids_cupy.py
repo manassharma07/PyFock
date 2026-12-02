@@ -249,3 +249,40 @@ def test_screened_gpu_partition_beyond_the_largest_stored_variant():
     grids_gpu = Grids(mol, level=0, ncores=2, verbose=False, use_gpu=True)
     grids_cpu = Grids(mol, level=0, ncores=2, verbose=False)
     _assert_same_grid(grids_cpu, grids_gpu)
+
+
+# Partitioning among the atoms within a radius (partition_radius)
+# ---------------------------------------------------------------------------------------------------------------
+def test_local_gpu_partition_matches_the_cpu_kernel():
+    """The GPU kernel of the local partitioning gives the factors of the CPU kernel, for radii that hold a few
+    atoms, many atoms and the whole molecule, and the grid built with it is the grid of the CPU."""
+    mol = _molecule(DECANE_XYZ)
+    atm_coords, charges, coords, atom_idx = _atomic_points(mol, level=2)
+    coords_host = cp.asnumpy(coords)
+    idx_host = cp.asnumpy(atom_idx)
+    for radius in (5.0, 11.0, 400.0):
+        for scheme in ('treutler', None):
+            ref = GridsMod.becke_partition_weights_local(coords_host, idx_host, atm_coords, charges, radius,
+                                                         size_adjustment=scheme)
+            got = cp.asnumpy(GC.becke_partition_weights_local_cupy(coords, atom_idx, atm_coords, charges, radius,
+                                                                   size_adjustment=scheme))
+            np.testing.assert_allclose(got, ref, atol=1e-12, rtol=0)
+    cpu = Grids(mol, level=2, ncores=2, verbose=False, partition_radius=10.0)
+    with contextlib.redirect_stdout(io.StringIO()):
+        gpu = Grids(mol, level=2, ncores=2, verbose=False, use_gpu=True, partition_radius=10.0)
+    _assert_same_grid(cpu, gpu)
+    exact = Grids(mol, level=2, ncores=2, verbose=False)
+    assert np.abs(cpu.weights - exact.weights).max() > 0.0
+
+
+def test_local_gpu_partition_with_more_atoms_than_the_kernels_hold():
+    """More atoms within the radius of a point than the largest kernel variant has room for: an error that
+    names the radius (the grid object then falls back to the CPU)."""
+    rng = np.random.default_rng(2)
+    natm = GC.MAX_LOCAL_ATOMS + 200
+    atm_coords = rng.uniform(0.0, 30.0, size=(natm, 3))
+    charges = np.ones(natm, dtype=np.int64)
+    coords = atm_coords[:50] + 0.3
+    atom_idx = np.arange(50, dtype=np.int64)
+    with pytest.raises(GC.GridsGPUError, match='partition_radius'):
+        GC.becke_partition_weights_local_cupy(coords, atom_idx, atm_coords, charges, 200.0)

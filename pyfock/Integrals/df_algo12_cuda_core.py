@@ -46,7 +46,7 @@ from numba import cuda, float64
 from .df_algo10_helpers import STRICT_PAIR_CUTOFF
 from .multipole_helpers_cuda import irregular_harmonics_warp, irregular_harmonics_block
 
-__all__ = ['row_coefficients', 'branch_moments', 'row_far_field', 'branches_to_atoms',
+__all__ = ['row_coefficients', 'gamma_items_rows', 'branch_moments', 'row_far_field', 'branches_to_atoms',
            'atoms_to_branches', 'shell_moments', 'gamma_far_field', 'j_pairs_ff',
            'count_columns_ff']
 
@@ -65,17 +65,49 @@ def _row_to_functions(p, row, pairs, shells):
 
 
 @cuda.jit(cache=True)
-def row_coefficients(rows, pairs, shells, sqrt4, strict, dmat, row_off, rowcoef):
-    """``rowcoef[row_off[p] + r] = D_ij`` (``i == j``) or ``D_ij + D_ji``, 0 if strict-screened."""
+def row_coefficients(rows, pairs, shells, sqrt4, fbase, fn, strict, dmat, row_off, rowcoef):
+    """``rowcoef[row_off[p] + r] = D_ij`` (``i == j``) or ``D_ij + D_ji``, 0 if strict-screened.
+
+    ``sqrt4`` and ``dmat`` are flat: element ``(i, j)`` of a pair whose first shell is ``I`` is at
+    ``fbase[I] + i * fn[I] + j`` (the whole matrix row-major, or the blocks of the groups of a blocked plan;
+    :func:`pyfock.Integrals.df_algo12_helpers._flat_layout`)."""
     idx = cuda.grid(1)
     if idx >= rows.shape[0]:
         return
     p, row = rows[idx, 0], rows[idx, 1]
     i, j = _row_to_functions(p, row, pairs, shells)
+    I = pairs[0][p]
+    kij = fbase[I] + i * fn[I] + j
     value = 0.0
-    if not (strict and sqrt4[i, j] * sqrt4[i, j] < STRICT_PAIR_CUTOFF):
-        value = dmat[i, j] if i == j else dmat[i, j] + dmat[j, i]
+    if not (strict and sqrt4[kij] * sqrt4[kij] < STRICT_PAIR_CUTOFF):
+        value = dmat[kij] if i == j else dmat[kij] + dmat[fbase[I] + j * fn[I] + i]
     rowcoef[row_off[p] + row] = value
+
+
+@cuda.jit(cache=True)
+def gamma_items_rows(items, pairs, aux_shells, offsets, values, rowcoef, row_off, gamma):
+    """
+    Near-field ``gamma``: ``gamma_P += sum_r rowcoef[r] (r|P)`` over the rows of the shell pair of every item
+    ``(pair, auxiliary shell, column)``. Algorithm 11's ``gamma_items`` with the density weights of
+    :func:`row_coefficients` (which carry the factor two of the off-diagonal pairs and the strict screening)
+    instead of the density matrix, so that no matrix of the basis is read here.
+    """
+    item = cuda.grid(1) // 8
+    lane = cuda.threadIdx.x % 8
+    if item >= items.shape[0]:
+        return
+    p, K, col = items[item, 0], items[item, 1], items[item, 2]
+    nrows = pairs[2][p]
+    ncols = pairs[3][p]
+    ro = row_off[p]
+    start = offsets[p] + col
+    for c in range(lane, aux_shells[1][K], 8):
+        acc = 0.0
+        for row in range(nrows):
+            w = rowcoef[ro + row]
+            if w != 0.0:
+                acc += w * values[start + row * ncols + c]
+        cuda.atomic.add(gamma, aux_shells[0][K] + c, acc)
 
 
 @cuda.jit(cache=True)
@@ -290,16 +322,19 @@ def gamma_far_field(L_K, aux_mom, bf_shell, aux_l, gamma):
 
 
 @cuda.jit(cache=True)
-def j_pairs_ff(work, pairs, shells, aux_shells, offsets, values, sqrt4, strict,
+def j_pairs_ff(work, pairs, shells, aux_shells, offsets, values, sqrt4, fbase, fn, strict,
                column_offsets, column_map, coeff, row_off, rowff, out):
-    """Algorithm 11's ``j_pairs`` with the far-field row value added; one warp per row."""
+    """Algorithm 11's ``j_pairs`` with the far-field row value added; one warp per row. ``sqrt4`` and ``out``
+    are flat (see :func:`row_coefficients`)."""
     idx = cuda.grid(1) // 32
     lane = cuda.threadIdx.x % 32
     if idx >= work.shape[0]:
         return
     p, row = work[idx, 0], work[idx, 1]
     i, j = _row_to_functions(p, row, pairs, shells)
-    if strict and sqrt4[i, j] * sqrt4[i, j] < STRICT_PAIR_CUTOFF:
+    I = pairs[0][p]
+    kij = fbase[I] + i * fn[I] + j
+    if strict and sqrt4[kij] * sqrt4[kij] < STRICT_PAIR_CUTOFF:
         return
     acc = 0.0
     start = offsets[p] + row * pairs[3][p]
@@ -310,8 +345,8 @@ def j_pairs_ff(work, pairs, shells, aux_shells, offsets, values, sqrt4, strict,
         acc += cuda.shfl_down_sync(0xffffffff, acc, shift)
     if lane == 0:
         acc += rowff[row_off[p] + row]
-        out[i, j] = acc
-        out[j, i] = acc
+        out[kij] = acc
+        out[fbase[I] + j * fn[I] + i] = acc
 
 
 @cuda.jit(cache=True)

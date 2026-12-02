@@ -206,6 +206,10 @@ far field), with the orbital pairs restricted to what a block-diagonal density n
 * `sDFT`: one plan with the shell pairs within subsystems only (`shell_groups` of
   `df_algo12_helpers.build_plan`): 7 800 instead of 720 000 shell pairs for 100 water molecules.
 
+For large systems the dense metric is replaced by a sparse representation and an iterative solution of
+the fitting equations (`fit_solver`, section 9); what follows describes the dense fit, which is used up to
+about 120 water molecules.
+
 The fitting coefficients of every iteration come from two triangular substitutions with the
 Cholesky factor of the metric. They read the whole factor (0.56 GB for each of the two for 139
 water molecules) and are limited by the memory bandwidth. With several threads the metric is
@@ -355,7 +359,8 @@ the energy of the subsystem functional of all fragments (when `xc_nadd` is the f
 subsystems). The embedding potential and energy differences of the active subsystem are unaffected.
 
 `sDFT`: `subsystems`, `charges`, `max_cycles`, `diis_space`, `auxbasis_exchange`, `ao_cutoff`,
-`rho_cutoff`, `rho_cutoff_xc`, `dmats_guess`. Results: `Total_energy`, `energies`, `dmats`,
+`rho_cutoff`, `rho_cutoff_xc`, `dmats_guess`, and `fit_solver`, `fit_direct_max`, `fit_options` (the fit of
+the total density with the dense metric or without it, section 9). Results: `Total_energy`, `energies`, `dmats`,
 `mo_energies`, `mo_coefficients`, `bfs_of_subsystem`, `total_density_matrix()`. With a hybrid
 functional `energies['exact_exchange']` is the sum of `energies['exact_exchange_of_subsystems']`,
 and `xc` is the semilocal part plus the non-additive term.
@@ -1022,9 +1027,316 @@ step 0.44, 0.45 and 0.47 mHa per molecule below it. The CPU and the A100 agree t
 * Meta-GGAs: the CuPy implementations of TPSS and r2SCAN dominate (4.2 s per evaluation for TPSS on the
   32 million pairs of 139 molecules on the RTX 5070, of 5.0 s); `rho_cutoff_xc` reduces the pairs.
 * Hybrids (exact exchange) and four-center integrals run on the host (the CPU code), the rest on the GPU.
-* Memory: the dense metric (`8 naux^2` bytes) and two dense matrices of the whole basis on the device; a
+* Memory (dense fit, `fit_solver = 'direct'`; the numbers of this section): the dense metric
+  (`8 naux^2` bytes) and, before the work of section 9, two dense matrices of the whole basis on the device; a
   12 GB card runs about 150 to 200 water molecules with def2-SVP without paging (300 need 12.8 GB),
   (H2O)800 runs on an 80 GB card (80.7 GB in use at the peak), (H2O)1000 does not (the metric alone is
   57.8 GB). The Harris step builds the DF_algo=12 plan of all pairs of the whole system: 300 molecules fit
   on the 80 GB card, 500 on a CPU node with 125 GB.
 * Setup steps that grow quadratically or run on the host dominate the largest systems (section 8.6).
+
+## 9. Large systems: the fit of the total density without the dense metric
+
+The fit of section 2.2 is global on purpose: the total density in the auxiliary functions of the whole
+system. With the dense metric its cost is global too, and beyond about 500 water molecules the calculations
+of sections 7 and 8 stopped: on the CPU at the factorization of the metric, on the GPU at its size. This
+section describes what failed, the fit that replaces the dense metric for large systems
+(`fit_solver = 'iterative'`), and what else was changed so that an `sDFT` calculation needs memory
+proportional to the size of the system. Both fits are available; `fit_solver = 'auto'` (default) takes the
+dense one up to `fit_direct_max` auxiliary functions and the iterative one beyond.
+
+### 9.1 What limited the dense fit
+
+**Memory.** The metric `(P|Q)` of all auxiliary functions takes `8 naux^2` bytes: 14.5 GB for 500 water
+molecules with def2-universal-jfit (85 Cartesian functions per molecule), 57.8 GB for 1000, 520 GB for 3000.
+The DF_algo=12 driver additionally took the density and returned the Coulomb matrices as matrices of the whole
+orbital basis (with a Schwarz table of the same size, and two more on the GPU), although only the blocks of
+the subsystems are non-zero: 1.25 GB each for 500 molecules, 45 GB each for 3000.
+
+**Spherical auxiliary functions.** With `sao` the fit space is spanned by the spherical functions, and the fit
+was done with its Cartesian representation, the projected metric `P V P`. That matrix is singular (one null
+direction per d shell, three per f and six per g: 14 per water molecule), and was made factorizable by adding
+1e-12 to its diagonal. The pivots of the null directions are then 1e-12 next to rounding errors of the
+elimination that reach 1e-13 for 139 molecules, a margin of one digit, and the shift lowers the fitted Coulomb
+energy by `1e-12 |c|^2 / 2`: 3.7e-11 Hartree per water molecule (the difference between the SAO energies of
+this section and those of section 8). The dense fit now fills the null space with the identity instead,
+`P V P + (1 - P)` (`Basis.spherical_complement_add_inplace`, in place and block by block like the projection):
+positive definite with the smallest eigenvalue of the spherical metric (9.5e-4 for 139 molecules; the
+Cartesian metric has 5.8e-6) and the same fit, since right-hand sides and coefficients lie in the range of `P`.
+
+**The factorization.** The failures that were reported as a metric that is "not positive definite" are
+failures of the factorization routine, not properties of the matrix. On a 32-core node (OpenBLAS 0.3.27, 32
+threads) LAPACK's `potrf` returns a non-positive pivot for the metric of 800 molecules (68 000 functions) at
+pivot 51 073 and for 1000 molecules (85 000) at pivot 63 809: both a few dozen rows after three quarters of
+the matrix, for Cartesian and for spherical functions alike, and a direct call of the routine on the
+800-molecule metric ends in a segmentation fault. The same 800-molecule calculation runs on another machine
+with 24 threads (section 8.6), where 1000 molecules fail in turn. From 32 768
+auxiliary functions on, the dense fit therefore factors the metric with
+`Integrals.cholesky_helpers.cho_factor_rows_blocked`: a right-looking blocked Cholesky written out with BLAS
+calls on parts of the matrix (LAPACK only for diagonal blocks of 1024 rows, one triangular solve for the rows
+below them, matrix products for the rest, all in place in the memory of the metric), which does the same work
+(1.95 s instead of 1.61 s for the 11 815 functions of 139 molecules on 16 threads, with the same factor)
+without handing the library a problem of that size. On the cluster it factors the metrics of 800 and 1000 molecules (68 000 and 85 000 functions), which the library routine does not, and a factorization of the 800-molecule matrix block by block finds all pivots positive (smallest 5.5e-4).
+
+### 9.2 The Coulomb metric as an operator
+
+`pyfock.Integrals.coulomb_metric_sparse.SparseCoulombMetric` represents the metric as `V = N + F`:
+
+* `F` is the interaction of the multipole moments of the auxiliary functions about their own atoms (a
+  Gaussian shell on one centre has a finite multipole expansion about it, so this is exact for charge
+  distributions that do not overlap): for every pair of atoms further apart than the sum of their multipole
+  radii, the bipolar expansion with irregular solid harmonics up to `l_A + l_B`. Applying `F` to a vector is
+  one pass over the pairs of atoms, with 25 moments per oxygen atom.
+* `N` is what the multipoles miss, stored as a sparse matrix (CSR): the integrals of the shell pairs of atoms
+  closer than that, and, for pairs of atoms that are treated by multipoles but whose diffuse shells still
+  overlap, the difference between the integral and its multipole value. A shell pair is stored when its
+  penetration error (an `erfc` of the distance in units of the widths of the two shells) exceeds `precision`
+  (1e-13). For liquid water this is about 1000 elements (13 kB) per function, within 18 bohr.
+
+With spherical functions (`sao`) the operator is the metric of the spherical functions themselves, `C V C^T`,
+which is positive definite: no projector and no null space. Against the dense matrix of 139 molecules the
+product with a vector differs by 8.5e-14 of its norm; `dense()`, the diagonal and the blocks that the
+preconditioner needs are exact. Memory: 0.9 GB per 1000 water molecules instead of 57.8 GB; it is built in
+0.9 s for 1000 molecules on 32 threads (the dense metric of 500 molecules and its factorization: 28.6 s).
+
+### 9.3 Solving the fitting equations
+
+`pyfock.Integrals.coulomb_metric_solver` solves `V c = gamma` in every SCF cycle:
+
+* **Solver.** Generalized conjugate residuals (the iterates of GMRES) with right preconditioning. The search
+  directions and their images are kept from cycle to cycle: a solve starts from the solution of the previous
+  cycle and first projects the new residual on the stored images, so that later cycles pay for the change of
+  the density only (29, 24, 23, 19, 18, 16, 14, 12, 10, 9, 7 iterations in the eleven cycles of 500
+  molecules). Before a solve ends, the residual is evaluated with the operator (the residual of the
+  recurrence drifts from the true one when the metric is ill-conditioned) and the iterations continue from it
+  if necessary. A direction that is numerically contained in the stored ones is replaced by the next vector
+  of the Krylov space (generalized conjugate residuals stagnate where a step leaves the residual unchanged);
+  a solve that would end more than ten times above its tolerance drops the stored directions once and goes
+  on with new ones, and stops with `FitNotConverged` if that does not help.
+* **Preconditioner.** Restricted additive Schwarz with one block per subsystem: the domain of a block is its
+  own functions plus the s and p functions of the atoms within 8 bohr, the local problem is the inverse of
+  the metric on the domain, of which the rows of the block itself are kept. The overlap is what makes it
+  work: every hydrogen bond contributes one nearly dependent combination of diffuse s functions of its two
+  molecules (canonical correlation 0.99), which a block-diagonal preconditioner does not see (1957 instead
+  of 157 iterations for the SCF of 139 molecules; 462 with an overlap of 4 bohr, 122 with 12 bohr).
+* **Coarse space.** The preconditioner is local, but the metric couples the charges of all subsystems at any
+  distance: the collective charge modes are eigenvectors of the preconditioned operator whose number and
+  eigenvalues grow with the system, and with them the iterations of the first solve (67 for 139 molecules,
+  186 for 500, 308 for 800, 360 for 1000). They are removed by deflation with one vector per subsystem, the
+  coefficients on the subsystem whose potential on it is that of its charge (`ChargeDeflation`). Each vector
+  lives on one subsystem, so the far fields of all of them cost one pass over the pairs of atoms and are
+  stored (subsystems x atoms x 25 numbers: 5.4 GB for 3000 molecules); the coarse matrix has one row per
+  subsystem and is factored directly. With it the first solve takes 26 to 31 iterations for 139 to 2000
+  molecules (9.7), and a whole SCF about 200 applications of the metric whatever the size.
+* **Energy.** The Coulomb energy is evaluated as the robust functional `c . gamma - c . V c / 2`, i.e.
+  `gamma . c / 2` plus half the overlap of `c` with the residual, which is of second order in the error of
+  `c`. With the default tolerance (norm of the residual below 1e-6) the energy of 139 molecules is within
+  7e-11 Hartree of the dense fit; with 1e-4 it is within 2e-10.
+
+Cartesian auxiliary functions work with def2-universal-jfit as well, at about twice the number of iterations
+(first solve: 49 for 139 molecules, 62 for 1000): their metric has 14 nearly dependent combinations per water
+molecule (the s-type parts of the d, f and g shells against the s shells). These combinations carry charge,
+which is why the coarse vectors are built from the eigenvectors of the metric of a subsystem above 1e-4 of its
+largest eigenvalue: with the exact inverse the coarse space slows the first solve of 139 molecules down to
+323 iterations (106 without it).
+
+On the GPU (`Embedding_Helper_cupy.DensityFitSparseGPU`) the stored near field and the local inverses are
+built on the host and uploaded; the products with the metric (cuSPARSE for the near field, one block of
+threads per target atom for the multipoles), the preconditioner, the coarse space (its far fields are
+evaluated on the device) and the solver itself run on the device.
+
+### 9.4 Options, and where the iterative fit does not apply
+
+* `fit_solver`: `'direct'` (the dense metric and its Cholesky factor), `'iterative'` (this section), or
+  `'auto'` (default): the dense fit up to `fit_direct_max` auxiliary functions (10 000, about 120 water
+  molecules), the iterative one beyond.
+* `fit_options` (iterative fit): `tol` (1e-6), `precision` (1e-13), `overlap_radius` (8 bohr), `overlap_lmax`
+  (1), `coarse` (True), `coarse_memory` (16 GB), `max_directions` (600), `max_iterations` (600 per solve),
+  `direct_below` (0: up to this number of functions one block, i.e. a direct solution inside the iterative
+  class).
+
+Where the two fits meet (PBE/LC94/def2-SVP, spherical functions, 16 threads of a Core i9-12900K, whole
+calculation and the parts of the fit):
+
+| molecules | auxiliary functions | dense: total / setup / solves (s) | iterative: total / setup / solves (s) |
+|---|---|---|---|
+| 32 | 2 720 | 2.81 / 0.10 / 0.02 | 3.12 / 0.08 / 0.37 |
+| 50 | 4 250 | 4.96 / 0.24 / 0.05 | 5.40 / 0.15 / 0.59 |
+| 70 | 5 950 | 7.94 / 0.54 / 0.10 | 8.41 / 0.20 / 0.87 |
+| 100 | 8 500 | 13.17 / 1.23 / 0.21 | 13.23 / 0.30 / 1.26 |
+| 139 | 11 815 | 21.27 / 2.75 / 0.36 | 20.36 / 0.41 / 1.91 |
+| 200 | 17 000 | 36.63 / 6.81 / 0.73 | 33.20 / 0.60 / 3.17 |
+
+The energies of the two columns agree in all digits printed (1e-9 Hartree). On a GPU the iterative fit is
+ahead earlier (RTX 5070 with 4 host threads: 5.2 s for both at 70 molecules, 8.7 s against 9.3 s at 100,
+14.1 s against 16.0 s at 139), since the factorization of the dense metric is not what a GeForce card is
+fast at; `fit_direct_max` is a compromise between the two.
+
+The iterative fit is made for compact fitting sets in spherical functions. Two things take a fit out of its
+range, and `fit_solver = 'auto'` then uses the dense fit as long as the dense metric fits into the memory
+(`'iterative'` prints a warning in the first case and stops with `FitNotConverged` when the solver gives up):
+
+* **An ill-conditioned metric.** The stored pairs of directions and images, and the local inverses of the
+  preconditioner, agree with the operator to about the condition number times the machine precision. The
+  condition number of the metric of one water molecule is the indicator (it is computed with the coarse space):
+
+  | fitting set | spherical | Cartesian |
+  |---|---|---|
+  | def2-universal-jfit | 1.1e5 | 3.4e7 |
+  | def2-universal-jkfit | 2.5e7 | 4.6e11 |
+  | cc-pVTZ-RIFIT | 5.7e5 | 8.5e10 |
+  | aug-cc-pVTZ-RIFIT | 7.5e6 | 1.9e12 |
+
+  Up to 1e8 the fit behaves as described (first solve of 20 molecules: 19 iterations with def2-universal-jfit,
+  29 with cc-pVTZ-RIFIT, 134 with def2-universal-jkfit, all spherical; 28 with Cartesian def2-universal-jfit).
+  Beyond 1e10 (`ILL_CONDITIONED`) it is erratic: Cartesian cc-pVTZ-RIFIT still converges (38 iterations),
+  Cartesian def2-universal-jkfit stops with `FitNotConverged` in the second cycle, and whether it does
+  depends on rounding (without the coarse space it converges on 16 threads and stops on 8). `'auto'` takes
+  the dense fit from the start for such sets.
+* **Diffuse auxiliary functions.** With aug-cc-pVTZ-RIFIT the metric is long-ranged: the stored near field
+  holds half of the matrix of 20 water molecules, the default preconditioner needs more than 500 iterations
+  for the first solve and later solves stop with `FitNotConverged`; domains of all functions within 12 bohr
+  bring the first solve to 76 iterations, with domains that are most of the system. `'auto'` continues with
+  the dense fit when the solver gives up.
+
+The dense fit remains usable for large systems as far as its memory allows: from 32 768 auxiliary functions
+on it is factored by `cholesky_helpers.cho_factor_rows_blocked` (9.1).
+
+### 9.5 The other steps
+
+* **Three-center passes.** The DF_algo=12 plan of the pairs within subsystems takes the density and returns
+  the Coulomb matrices as the blocks of the subsystems (`build_plan(..., blocks=True)`: one flat array, the
+  block of a shell group addressed through its offset), on the CPU and on the GPU; the Schwarz factors, the
+  starting density (`atomic_guess_blocks`), the orthogonalization (per block) and the nuclear attraction on
+  the GPU (`nuc_blocks_cupy`) are evaluated block by block as well. No array of the size of the square of the
+  basis is left in the monomolecular expansion with density fitting.
+* **Grid.** Becke's partitioning lets every atom act on every grid point (a cell function is a product of
+  factors with all other atoms, and the factor of a distant atom differs from 1 only by about the eighth power
+  of a distance ratio, but not by nothing): the grid costs the square of the number of atoms, a quarter of the
+  time of the calculation of 1000 molecules on 32 threads. `grids_options = {'partition_radius': 18.0}` partitions a point
+  among the atoms within that radius of it (`Grids.becke_partition_weights_local`; points further than the
+  radius from their own atom get no weight), which is a partition of unity as well, at a cost per point that
+  does not depend on the size of the system. The energy of 139 molecules changes by 3.6e-9 Hartree per
+  molecule at 15 bohr, 3.0e-9 at 18 and 4e-10 at 22. On 16 threads the level-3 grid of 1000 molecules takes
+  58.8 s instead of 158.6 s (37.4 s with 15 bohr); the two meet at about 300 molecules (`xc_grids.md`). It is
+  not the default: the weights are not Becke's.
+
+### 9.6 Validation
+
+`tests/test_sdft_sparse_fit.py` (the operator against the dense matrix, the solver and its coarse space
+against direct solutions, the blocked plan against the plan of the whole basis, complete calculations with
+both fits on the CPU and the GPU), with additions to `test_embedding_kernels.py` (blocked Cholesky),
+`test_grids.py` and `test_grids_cupy.py` (local partitioning).
+
+Total energies (Hartree; PBE/LC94/def2-SVP, def2-universal-jfit, level-3 grid):
+
+| system | functions | commit a37ed97 | dense fit | iterative fit |
+|---|---|---|---|---|
+| 32 molecules | Cartesian | -2441.0056941238 | | -2441.0056941238 |
+| 32 molecules | spherical | -2440.9521194481 | -2440.9521194469 | -2440.9521194469 |
+| 139 molecules | Cartesian | -10603.4289363009 | | -10603.4289363008 |
+| 139 molecules | spherical | -10603.1934182336 | -10603.1934182285 | -10603.1934182285 |
+| 139 molecules, GPU | spherical | -10603.1934182337 | | -10603.1934182286 |
+| 500 molecules | spherical | -38142.0606586110 | | -38142.0606585920 |
+
+In Cartesian functions the new code reproduces the old energies; in spherical functions the difference is
+the removed shift of the projected metric (3.7e-11 Hartree per molecule: 5.1e-9 for 139 molecules, 1.9e-8 for
+500), which the dense fit of the new code shows as well.
+
+Edge cases (`D:/pyfock_sdft_large_scale/edge_cases`, each with the dense fit as the reference): ions in water
+(Na+ and Cl-, also with a net charge of the system), iodide with its ECP, decane (one subsystem of 32 atoms)
+in 67 water molecules, a chain of 80 molecules, molecules 15 and 60 Angstrom apart, a single molecule and a
+dimer, a cluster compressed to O-O distances of 1.8 Angstrom, def2-TZVP, def2-universal-jkfit and
+cc-pVTZ-RIFIT, PBE0 and B3LYP, the Harris step, and three of them on the GPU. With default settings the
+energies of the two fits agree to 6e-11 Hartree or better in every case (139 molecules: 5.6e-11; all smaller
+systems: below 2e-11), in the same number of SCF cycles. The fits that are out of the range of the
+iterative solver are those of section 9.4.
+
+### 9.7 Timings and memory
+
+One node of the CPU cluster draco (2 x Xeon Platinum 8360Y, 32 threads, 251 GB), spherical functions, a
+32-molecule warm-up calculation in the same process; wall time of `scf()` and peak memory
+(`D:/pyfock_sdft_large_scale/runs`).
+
+| molecules | a37ed97 | dense fit | iterative fit | iterative fit, `partition_radius = 18` |
+|---|---|---|---|---|
+| 139 | 10.4 s, 5.5 GB | 10.3 s, 5.0 GB | 9.0 s, 4.3 GB |  |
+| 500 | 72.8 s, 25.9 GB | 70.9 s, 22.8 GB | 50.3 s, 9.5 GB |  |
+| 800 | fails (`potrf`, 9.1) | 174.5 s, 49.9 GB | 109.2 s, 15.1 GB |  |
+| 1000 | fails (`potrf`, 9.1) | 330.2 s, 73.8 GB | 164.6 s, 19.3 GB | 123.3 s, 19.4 GB |
+| 1500 |  |  | 332.0 s, 30.3 GB |  |
+| 2000 |  |  | 586.6 s, 43.4 GB | 353.1 s, 43.4 GB |
+| 2500 |  |  | 889.1 s, 53.7 GB |  |
+| 3000 |  |  | 1222.1 s, 70.6 GB | 662.8 s, 68.4 GB |
+
+The dense and the iterative fit give the same energies (800 molecules: -61027.79915761 and -61027.79915761 Hartree;
+1000: -76284.86595037 and -76284.86595036), in the same number of cycles; the dense fit of 800 and 1000 molecules
+is factored by the blocked Cholesky of 9.1. The local grid changes the energy of 3000 molecules by 7.4e-10 Hartree
+per molecule. Steps of the 3000-molecule calculation with Becke's grid (1222 s): grid 640 s, one-electron
+integrals 95 s, Coulomb setup 28 s, Coulomb cycles 322 s (gamma 107, fit 107, J 107),
+exchange-correlation and kinetic terms 121 s. The fit takes 208 iterations in the 12 cycles (31, 26, 25, 21, 20, 18, 16, 14, 12, 10, 9, 6).
+
+A workstation (Core i9-12900K, 16 threads, 13 GB of free memory) runs 800 molecules in 304.4 s with 8.8 GB and
+1000 molecules in 443.5 s with 11.5 GB (`partition_radius = 18`, the stored three-center integrals limited with
+`max_memory_ints3c2e`), with the energy of the cluster run of 1000 molecules with the same grid
+(-76284.86595101 Hartree).
+
+One A100 80 GB of draco (`gpu-test`, 4 host cores), the same settings; wall time, peak memory of the host / of
+CuPy's pool on the device, and the difference of the energy from the CPU run with the iterative fit (Hartree):
+
+| molecules | a37ed97 | dense fit | iterative fit | iterative fit, `partition_radius = 18` | energy against the CPU |
+|---|---|---|---|---|---|
+| 139 | 6.3 s, 4.8 / 9.9 GB | 5.6 s, 4.0 / 9.8 GB | 7.3 s, 5.4 / 11.1 GB |  | 1.6e-11 |
+| 500 | 47.8 s, 13.3 / 45.2 GB | 43.9 s, 8.2 / 43.8 GB | 45.3 s, 8.8 / 30.0 GB |  | 5.9e-10 |
+| 800 | fails (`potrf`) | fails (`potrf`) | 98.7 s, 11.3 / 42.6 GB |  | 2.6e-10 |
+| 1000 | fails (`potrf`) |  | 155.4 s, 14.9 / 37.7 GB | 126.7 s, 14.6 / 37.7 GB | 7.1e-10 |
+| 1500 |  |  | 309.9 s, 19.9 / 61.7 GB |  | 1.3e-09 |
+| 2000 |  |  | 542.8 s, 27.7 / 71.3 GB | 367.7 s, 27.1 / 67.3 GB | 2.3e-09 |
+| 2500 |  |  | 817.8 s, 31.9 / 65.8 GB |  | 2.5e-09 |
+| 3000 |  |  | 1169.1 s, 38.3 / 53.9 GB | 704.4 s, 38.1 / 53.8 GB | 5.2e-09 |
+
+All sizes give the energy of the CPU node within 5e-09 Hartree in the same number of cycles (3000 molecules:
+-228856.32853976 against -228856.32853977 Hartree). With four host cores the card is as fast as the 32-thread node. Steps of the
+3000-molecule calculation with Becke's grid (1169 s): grid 571 s (108 s with `partition_radius = 18`), grid
+partition and pruning 64 s, one-electron integrals 44 s, Coulomb setup 57 s, Coulomb cycles 371 s (gamma
+155, fit 60, J 156), exchange-correlation and kinetic terms 62 s. The dense fit on the device stops at 800
+molecules in a37ed97 and in the new code (cuSOLVER `potrf` reports a pivot near 4400 of 54 400; the metric then has
+more than 2^31 elements, the blocked factorization of 9.1 is used on the host only): beyond about 46 000 auxiliary
+functions the device needs the iterative fit, which `fit_solver = 'auto'` selects from 10 000 on. The first
+attempt at 3000 molecules ran out of device memory in the exchange-correlation pass of the first cycle (a
+4.6 GB array of basis-function values with 77 GB in use, the chunks of the grid having been sized from the
+memory that was free before); `eval_subsystems_cupy` now repeats the pass with halved chunks when that happens,
+and the two 3000-molecule results are from the repeated runs with that change (the other A100 runs are from
+the code before it).
+
+The solver alone, with the right-hand sides of an SCF (the fitting coefficients of the ten cycles of 139
+molecules assigned to the molecules of the larger spheres; spherical functions, 16 threads of a Core
+i9-12900K):
+
+| molecules | auxiliary functions | iterations: first solve / ten solves | time of the ten solves | memory |
+|---|---|---|---|---|
+| 139 | 9 869 | 26 / 150 | 1.7 s | 0.8 GB |
+| 500 | 35 500 | 29 / 177 | 11.0 s | 1.5 GB |
+| 1000 | 71 000 | 30 / 188 | 39.3 s | 2.8 GB |
+| 2000 | 142 000 | 31 / 200 | 135.8 s | 6.3 GB |
+
+The number of iterations is independent of the size; the time per iteration is not: 68 % of the time of the
+2000-molecule solves is the multipole far field, a pass over all pairs of atoms (36 million pairs, 0.44 s per
+application of the metric). The same holds for the far field of the three-center passes (branches of orbital
+pairs against all atoms, twice per cycle), for the nuclear attraction of the subsystem blocks (all nuclei),
+and for Becke's partitioning unless `partition_radius` is set. These are the steps that a hierarchical
+multipole scheme would make linear.
+
+### 9.8 Related work
+
+Iterative solutions of the density-fitting equations are not new. L. Grajciar, *Low-memory iterative density
+fitting*, J. Comput. Chem. 36, 1521 (2015), implemented in the `riper` module of TURBOMOLE, solves them with
+preconditioned conjugate gradients, the products with the metric by a continuous fast multipole method and
+preconditioners from blocks of the metric; V. D. Dominguez-Soria, G. Geudtner, J. L. Morales, P. Calaminici
+and A. M. Koster, *Robust and efficient density fitting*, J. Chem. Phys. 131, 124102 (2009), use a
+conjugate-gradient variant with quasi-Newton preconditioners; an incomplete LU factorization as
+preconditioner is studied in Lecture Notes in Computer Science 4705 (ICCSA 2007),
+doi:10.1007/978-3-540-74472-6_21. What is specific here follows from the subsystem structure: the blocks of
+the preconditioner are the subsystems with a small overlap, the coarse space is their charges, the multipoles
+are atom-centred and exact (no hierarchy of boxes, at the price of a cost that grows with the square of the
+number of atoms), and the search directions are kept across the SCF cycles.

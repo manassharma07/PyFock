@@ -66,6 +66,7 @@ from .Integrals.eval_xc_3 import build_xc_plan
 from .Integrals.eval_xc_3_helpers import pruning_mask
 from .Integrals.block_one_electron import block_one_electron
 from . import Embedding_Helper as EH
+from .Integrals.coulomb_metric_solver import FitNotConverged, ILL_CONDITIONED
 
 __all__ = ['sDFT']
 
@@ -234,6 +235,37 @@ class sDFT:
         """ Far-field parameters of DF_algo=12 (see `DFT.multipole_options`). """
         self.max_memory_ints3c2e = None
         """ Memory budget (GB) of the stored near-field three-center integrals (see `DFT.max_memory_ints3c2e`). """
+        self.fit_solver = 'auto'
+        """ Monomolecular expansion, density fitting: how the fitting equations `V c = gamma` of the total
+        density are solved. 'iterative': the Coulomb metric as a sparse near field plus exact multipoles and a
+        preconditioned iterative solver (`pyfock.Embedding_Helper.DensityFitSparse`); memory and time
+        proportional to the number of auxiliary functions, the same coefficients to the tolerance of the
+        solver. 'direct': the dense metric and its Cholesky factorization
+        (`pyfock.Embedding_Helper.DensityFit`): 8 naux^2 bytes and naux^3/3 operations. 'auto' (default):
+        'direct' up to `fit_direct_max` auxiliary functions, where the factorization is cheaper than the
+        iterations, and 'iterative' beyond; the dense fit is also taken, as long as its metric fits into the
+        memory, when the iterative one is out of its range: a metric of a subsystem with a condition number
+        above 1e10 (Cartesian functions with a large fitting set), or a solver that does not converge
+        (diffuse auxiliary functions). """
+        self.fit_direct_max = 10000
+        """ Number of (Cartesian) auxiliary functions up to which `fit_solver='auto'` uses the dense metric
+        (10000: about 120 water molecules with def2-universal-jfit, 0.8 GB). On 16 threads the two fits
+        take the same time there: the dense one is up to 0.5 s ahead for 32 to 100 molecules (its
+        factorization costs less than the iterations of ten cycles), the iterative one 1 s ahead for 139
+        and 3 to 4 s for 200 (docs/fde_sdft.md, section 9.4). """
+        self.fit_options = {}
+        """ Options of the iterative solver (`fit_solver='iterative'`): `precision` (penetration error allowed
+        for a pair of auxiliary shells without a stored block, 1e-13), `overlap_radius` (8 bohr) and
+        `overlap_lmax` (1) of the domains of the preconditioner, `tol` (norm of the residual at which a solve
+        stops, 1e-6), `max_directions` (search directions kept from cycle to cycle, 600), `direct_below`
+        (up to this number of auxiliary functions the preconditioner is one block, the inverse of the whole
+        metric; 0), `coarse` (the coarse space of the subsystem charges, which keeps the number of iterations
+        from growing with the size of the system; True), `coarse_memory` (GB allowed for it, 16; the far
+        fields of the coarse vectors take subsystems x atoms x 25 numbers, 5.4 GB for 3000 water molecules)
+        and `max_iterations` (iterations allowed for one solve, 600). The iterative fit is meant for compact
+        fitting sets; with diffuse auxiliary functions (aug-cc-pVXZ-RIFIT) it needs hundreds of iterations or
+        does not converge: `fit_solver = 'auto'` then continues with the dense fit if its metric fits into
+        the memory, `'iterative'` stops with `pyfock.Integrals.coulomb_metric_solver.FitNotConverged`. """
         self.sao = False
         """ Spherical (True) or Cartesian (False, default) basis functions. """
         self.grids = None
@@ -417,6 +449,78 @@ class sDFT:
         self.timings['harris'] = timer() - t0
 
     # ------------------------------------------------------------------------------------
+    def _fit_arguments(self):
+        return dict(sao=self.sao, threshold_schwarz=self.threshold_schwarz, strict_schwarz=self.strict_schwarz,
+                    multipole_options=self.multipole_options, max_memory_ints3c2e=self.max_memory_ints3c2e,
+                    verbose=self.verbose)
+
+    def _dense_metric_fits(self):
+        """(bytes of the dense metric, bytes that are free, whether it fits) on the host or the device."""
+        naux = int(self.auxbasis.bfs_nao)
+        need = 8.0 * naux * naux
+        if self.use_gpu:
+            import cupy as cp
+            available = cp.cuda.Device().mem_info[0] + cp.get_default_memory_pool().free_bytes()
+        else:
+            import psutil
+            available = psutil.virtual_memory().available
+        return need, available, need <= 0.6 * available
+
+    def _dense_fit_instead(self, df, direct_class, error):
+        """`fit_solver = 'auto'`: the iterative fit `df` did not converge (`error`), or (`error` None) the
+        metric is too ill-conditioned for it; the dense fit takes over when its metric fits into the memory.
+        With `fit_solver = 'iterative'` the error is passed on."""
+        if str(self.fit_solver).lower() != 'auto':
+            raise error
+        need, available, fits = self._dense_metric_fits()
+        if not fits:
+            if error is None:
+                return df
+            raise type(error)(str(error) + ' The dense fit would need ' + format(need / 1e9, '.1f') + ' GB for the '
+                              'metric (' + format(available / 1e9, '.1f') + ' GB are free).') from error
+        if error is None:
+            self._print('The Coulomb metric of the auxiliary basis is ill-conditioned (condition number of a '
+                        'subsystem block ' + format(df.block_condition, '.1e') + '): the dense metric and its '
+                        'Cholesky factorization are used (fit_solver = "direct"). Spherical auxiliary functions '
+                        '(sao = True) are far better conditioned.')
+        else:
+            self._print('The iterative fit did not converge (' + str(error).split('.')[0] + '): continuing with '
+                        'the dense metric and its Cholesky factorization (fit_solver = "direct").')
+        spent = dict(df.timings)
+        if hasattr(df, 'release'):
+            df.release()
+        dense = direct_class(self.auxbasis, **self._fit_arguments())
+        for key, value in spent.items():
+            dense.timings[key] = dense.timings.get(key, 0.0) + value
+        self._df = dense
+        return dense
+
+    def _density_fit(self, direct_class, iterative_class):
+        """The density-fitting object of the monomolecular expansion (`fit_solver`)."""
+        solver = str(self.fit_solver).lower()
+        common = self._fit_arguments()
+        if solver not in ('auto', 'iterative', 'direct'):
+            raise ValueError("fit_solver must be 'auto', 'iterative' or 'direct'.")
+        if solver == 'auto':
+            solver = 'direct' if int(self.auxbasis.bfs_nao) <= int(self.fit_direct_max) else 'iterative'
+        if solver == 'direct':
+            return direct_class(self.auxbasis, **common)
+        unknown = set(self.fit_options) - {'precision', 'overlap_radius', 'overlap_lmax', 'tol', 'max_directions',
+                                           'direct_below', 'coarse', 'coarse_memory', 'max_iterations'}
+        if unknown:
+            raise ValueError('unknown fit_options ' + str(sorted(unknown)))
+        # the subsystem of every atom of the molecule: the blocks of the preconditioner
+        atom_groups = np.empty(int(self.mol.natoms), dtype=np.int64)
+        for I, atoms in enumerate(self.subsystems):
+            atom_groups[np.asarray(atoms, dtype=np.int64)] = I
+        df = iterative_class(self.auxbasis, atom_groups, **common, **self.fit_options)
+        condition = getattr(df, 'block_condition', None)
+        if str(self.fit_solver).lower() == 'auto' and condition is not None and condition > ILL_CONDITIONED:
+            # beyond what the iterative fit handles reliably (Cartesian functions with a large fitting set)
+            df = self._dense_fit_instead(df, direct_class, None)
+        return df
+
+    # ------------------------------------------------------------------------------------
     def _make_grid(self, mol):
         t0 = timer()
         grids = self.grids
@@ -481,10 +585,6 @@ class sDFT:
                                                     ncores=ncores)
         blk = np.zeros(nsub + 1, dtype=np.int64)
         blk[1:] = np.cumsum(sub_n ** 2)
-        sqrt_diag = np.zeros((nao, nao))
-        for I in range(nsub):
-            a, b = int(b0[I]), int(b0[I + 1])
-            sqrt_diag[a:b, a:b] = Q_1e[blk[I]:blk[I + 1]].reshape(b - a, b - a)
         S_blk = [S_1e[blk[I]:blk[I + 1]].reshape(int(sub_n[I]), int(sub_n[I])) for I in range(nsub)]
         H_1e = T_1e + V_1e
         if getattr(basis, 'has_ecp', False):
@@ -492,18 +592,18 @@ class sDFT:
             for I in range(nsub):
                 a, b = int(b0[I]), int(b0[I + 1])
                 H_1e[blk[I]:blk[I + 1]] += Vecp[a:b, a:b].ravel()
+            del Vecp
         Enn = EH.nuclear_repulsion(mol)
         tm['one_electron'] = timer() - t0
 
-        # ---- Coulomb
+        # ---- Coulomb: the fit of the total density; all matrices as the blocks of the subsystems (Q_1e, the
+        # density and the Coulomb matrices: nothing of the size of the whole basis squared)
         t0 = timer()
         if self.isDF:
             if self.auxbasis is None:
                 self.auxbasis = Basis(self.mol, {'all': Basis.load(mol=self.mol, basis_name='def2-universal-jfit')})
-            df = EH.DensityFit(self.auxbasis, sao=self.sao, threshold_schwarz=self.threshold_schwarz,
-                               strict_schwarz=self.strict_schwarz, multipole_options=self.multipole_options,
-                               max_memory_ints3c2e=self.max_memory_ints3c2e, verbose=self.verbose)
-            dfplan = df.make_plan(basis, sqrt_diag, shell_groups=sh_sub, verbose=self.verbose)
+            df = self._density_fit(EH.DensityFit, EH.DensityFitSparse)
+            dfplan = df.make_plan(basis, Q_1e, shell_groups=sh_sub, verbose=self.verbose, blocks=True)
             self._df = df
         else:
             fc = EH.FourCenterCoulomb(basis, sh_sub, threshold=self.threshold_4c2e, rys=self.rys, verbose=self.verbose)
@@ -529,7 +629,8 @@ class sDFT:
                 a, b = int(b0[I]), int(b0[I + 1])
                 if int(basis_I.bfs_nao) != b - a:
                     raise RuntimeError('The basis of subsystem ' + str(I) + ' does not match its block.')
-                xk.append(EH.FittedExchange(basis_I, aux_I, np.ascontiguousarray(sqrt_diag[a:b, a:b]), sao=self.sao,
+                Qb = np.ascontiguousarray(Q_1e[blk[I]:blk[I + 1]].reshape(b - a, b - a))
+                xk.append(EH.FittedExchange(basis_I, aux_I, Qb, sao=self.sao,
                                             threshold_schwarz=self.threshold_schwarz,
                                             strict_schwarz=self.strict_schwarz, verbose=False))
             tm['exchange_setup'] = timer() - t0
@@ -543,8 +644,7 @@ class sDFT:
         if self.dmats_guess is not None:
             D_blk = [np.array(D, dtype=np.float64) for D in self.dmats_guess]
         else:
-            D0 = EH.atomic_guess(mol, basis)
-            D_blk = [np.ascontiguousarray(D0[b0[I]:b0[I + 1], b0[I]:b0[I + 1]]) for I in range(nsub)]
+            D_blk = EH.atomic_guess_blocks(mol, basis, b0)
         tm['guess'] = timer() - t0
 
         # ---- grid, partition, subsystem layout
@@ -573,11 +673,14 @@ class sDFT:
         H_flat = H_1e
         D_flat = sgrid.pack(D_blk)
         Dw = spaces.density_to_work(spaces.gather(D_flat, ptr))
-        # position of every element of the flat blocks in a matrix of the whole basis (row-major)
-        flat_idx = np.concatenate([(np.arange(b0[I], b0[I + 1])[:, None] * nao + np.arange(b0[I], b0[I + 1])[None, :]).ravel()
-                                   for I in range(nsub)])
-        D_full = np.zeros((nao, nao))
-        J_full = np.zeros((nao, nao)) if self.isDF else None
+        if self.isDF:
+            J_buf = np.zeros(int(D_flat.shape[0]))
+        else:
+            # four-center integrals work on matrices of the whole basis: the position of every element of the
+            # flat blocks in such a matrix (row-major)
+            flat_idx = np.concatenate([(np.arange(b0[I], b0[I + 1])[:, None] * nao
+                                        + np.arange(b0[I], b0[I + 1])[None, :]).ravel() for I in range(nsub)])
+            D_full = np.zeros((nao, nao))
         tm['setup_linear_algebra'] = timer() - t0
 
         rho_xc = float(self.rho_cutoff if self.rho_cutoff_xc is None else self.rho_cutoff_xc)
@@ -595,17 +698,19 @@ class sDFT:
             t_it = timer()
             # ---- Coulomb matrices of all subsystems (potential of the total density)
             t0 = timer()
-            np.put(D_full, flat_idx, D_flat)
             if self.isDF:
-                gamma = df.gamma(dfplan, D_full)
-                coeff = df.solve(gamma)
-                J_flat = np.take(df.J(dfplan, coeff, out=J_full), flat_idx)
-                EJ = 0.5 * float(np.dot(gamma, coeff))
+                gamma = df.gamma(dfplan, D_flat)
+                try:
+                    coeff = df.solve(gamma)
+                except FitNotConverged as error:
+                    df = self._dense_fit_instead(df, EH.DensityFit, error)
+                    coeff = df.solve(gamma)
+                J_flat = df.J(dfplan, coeff, out=J_buf)
+                EJ = df.energy(gamma, coeff)
             else:
                 # the four-center matrices are updated with the change of the density; with a hybrid
                 # functional the same pass gives the exchange within the subsystems
-                if J_flat is not None:
-                    np.put(D_full, flat_idx, D_flat - D_last)
+                np.put(D_full, flat_idx, D_flat if J_flat is None else D_flat - D_last)
                 if exx != 0.0:
                     dJ, dK = fc.JK(D_full)
                     K_flat = np.take(dK, flat_idx) if K_flat is None else K_flat + np.take(dK, flat_idx)
@@ -917,10 +1022,6 @@ class sDFT:
                                                                   ncores=ncores)
         blk = np.zeros(nsub + 1, dtype=np.int64)
         blk[1:] = np.cumsum(sub_n ** 2)
-        sqrt_diag = np.zeros((nao, nao))
-        for I in range(nsub):
-            a, b = int(b0[I]), int(b0[I + 1])
-            sqrt_diag[a:b, a:b] = Q_1e[blk[I]:blk[I + 1]].reshape(b - a, b - a)
         S_blk = [S_1e[blk[I]:blk[I + 1]].reshape(int(sub_n[I]), int(sub_n[I])) for I in range(nsub)]
         T_flat = cp.asarray(T_1e)
         H_flat = T_flat + V_flat_1e
@@ -930,23 +1031,22 @@ class sDFT:
             Vecp_flat = np.concatenate([Vecp[int(b0[I]):int(b0[I + 1]), int(b0[I]):int(b0[I + 1])].ravel()
                                         for I in range(nsub)])
             H_flat += cp.asarray(Vecp_flat)
+            del Vecp
         Enn = EH.nuclear_repulsion(mol)
         sync()
         tm['one_electron'] = timer() - t0
 
-        # ---- Coulomb: the fit on the device; four-center integrals on the host
+        # ---- Coulomb: the fit on the device (all matrices as the blocks of the subsystems); four-center
+        # integrals on the host
         t0 = timer()
         if self.isDF:
             if self.auxbasis is None:
                 self.auxbasis = Basis(self.mol, {'all': Basis.load(mol=self.mol, basis_name='def2-universal-jfit')})
-            df = EHG.DensityFitGPU(self.auxbasis, sao=self.sao, threshold_schwarz=self.threshold_schwarz,
-                                   strict_schwarz=self.strict_schwarz, multipole_options=self.multipole_options,
-                                   max_memory_ints3c2e=self.max_memory_ints3c2e, verbose=self.verbose)
-            dfplan = df.make_plan(basis, sqrt_diag, shell_groups=sh_sub, verbose=self.verbose)
+            df = self._density_fit(EHG.DensityFitGPU, EHG.DensityFitSparseGPU)
+            dfplan = df.make_plan(basis, Q_1e, shell_groups=sh_sub, verbose=self.verbose, blocks=True)
             self._df = df
         else:
             fc = EH.FourCenterCoulomb(basis, sh_sub, threshold=self.threshold_4c2e, rys=self.rys, verbose=self.verbose)
-        del sqrt_diag
         sync()
         tm['coulomb_setup'] = timer() - t0
 
@@ -983,8 +1083,7 @@ class sDFT:
         if self.dmats_guess is not None:
             D_blk = [np.array(D, dtype=np.float64) for D in self.dmats_guess]
         else:
-            D0 = EH.atomic_guess(mol, basis)
-            D_blk = [np.ascontiguousarray(D0[b0[I]:b0[I + 1], b0[I]:b0[I + 1]]) for I in range(nsub)]
+            D_blk = EH.atomic_guess_blocks(mol, basis, b0)
         tm['guess'] = timer() - t0
 
         # ---- grid (on the device), partition (host), pruning with the starting density (device)
@@ -1026,11 +1125,11 @@ class sDFT:
         size = int(sgrid.size)
         D_flat = cp.asarray(sgrid.pack(D_blk))
         Dw = spaces.density_to_work(spaces.gather(D_flat))
-        flat_idx_h = np.concatenate(
-            [(np.arange(b0[I], b0[I + 1])[:, None] * nao + np.arange(b0[I], b0[I + 1])[None, :]).ravel()
-             for I in range(nsub)])
-        flat_idx = cp.asarray(flat_idx_h)
-        D_full = cp.zeros((nao, nao)) if self.isDF else None
+        if not self.isDF:
+            # four-center integrals (host) work on matrices of the whole basis
+            flat_idx_h = np.concatenate(
+                [(np.arange(b0[I], b0[I + 1])[:, None] * nao + np.arange(b0[I], b0[I + 1])[None, :]).ravel()
+                 for I in range(nsub)])
         sync()
         tm['setup_linear_algebra'] = timer() - t0
 
@@ -1051,11 +1150,14 @@ class sDFT:
             # ---- Coulomb matrices of all subsystems (potential of the total density)
             t0 = timer()
             if self.isDF:
-                D_full.ravel()[flat_idx] = D_flat
-                gamma = df.gamma(dfplan, D_full)
-                coeff = df.solve(gamma)
-                J_flat = df.J(dfplan, coeff).ravel()[flat_idx]
-                EJ = 0.5 * EHG.inner_product(gamma, coeff)
+                gamma = df.gamma(dfplan, D_flat)
+                try:
+                    coeff = df.solve(gamma)
+                except FitNotConverged as error:
+                    df = self._dense_fit_instead(df, EHG.DensityFitGPU, error)
+                    coeff = df.solve(gamma)
+                J_flat = df.J(dfplan, coeff)
+                EJ = df.energy(gamma, coeff)
             else:
                 # four-center integrals on the host, updated with the change of the density; with a hybrid
                 # functional the same pass gives the exchange within the subsystems
@@ -1419,8 +1521,12 @@ class sDFT:
                 self._print(f'{name:<48}{tm[key]:>12.2f}')
         if self.isDF and hasattr(self, '_df'):
             d = self._df.timings
-            self._print('Density fitting: two-center %.2f, Cholesky %.2f, plan %.2f, gamma %.2f, solve %.2f, J %.2f'
-                        % (d['metric'], d['cholesky'], d['plans'], d['gamma'], d['solve'], d['J']))
+            iterative = hasattr(self._df, 'solver_summary')
+            self._print('Density fitting: two-center %.2f, %s %.2f, plan %.2f, gamma %.2f, solve %.2f, J %.2f'
+                        % (d['metric'], 'preconditioner' if iterative else 'Cholesky', d['cholesky'], d['plans'],
+                           d['gamma'], d['solve'], d['J']))
+            if iterative:
+                self._print(self._df.solver_summary())
 
 
 @numba.njit(parallel=True, cache=True)
@@ -1479,11 +1585,12 @@ class _BlockSpaces:
         self.sao = bool(sao)
         nsub = len(S_blocks)
         self.nsub = nsub
-        c2s_full = basis.cart2sph_basis() if self.sao else None
         if self.sao:
+            import scipy.linalg
             l = np.asarray(basis.shells, dtype=np.int64) - 1
             sh_first = np.asarray(basis.shell_bfs_offset, dtype=np.int64)
-            sph_off = np.concatenate(([0], np.cumsum(2 * l + 1)))
+            T_l = {}
+            T_blocks = {}                      # C and C^+ of a block, by the angular momenta of its shells
         keys = {}
         data = []
         for I in range(nsub):
@@ -1492,9 +1599,17 @@ class _BlockSpaces:
                 a, b = int(b0[I]), int(b0[I + 1])
                 k0 = int(np.searchsorted(sh_first, a))
                 k1 = int(np.searchsorted(sh_first, b))
-                T = np.ascontiguousarray(c2s_full[sph_off[k0]:sph_off[k1], a:b])   # C of the block
+                # C of the block: the T_l of its shells on the diagonal (the rows and columns of
+                # basis.cart2sph_basis() of the block, without that matrix of the whole basis)
+                ls_blk = tuple(int(x) for x in l[k0:k1])
+                if ls_blk not in T_blocks:
+                    for lk in set(ls_blk):
+                        if lk not in T_l:
+                            T_l[lk] = np.asarray(Basis.cart2sph(lk), dtype=np.float64)
+                    Tb = np.ascontiguousarray(scipy.linalg.block_diag(*[T_l[lk] for lk in ls_blk]))
+                    T_blocks[ls_blk] = (Tb, np.linalg.pinv(Tb))
+                T, P = T_blocks[ls_blk]        # P: C^+ of the block (not the projector C^+ C of Basis)
                 Sw = T @ S @ T.T
-                P = np.linalg.pinv(T)          # C^+ of the block (not the projector C^+ C of Basis)
             else:
                 T = None
                 P = None

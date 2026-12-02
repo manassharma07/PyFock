@@ -571,7 +571,9 @@ def _erfcinv_approx(y):
 # ----------------------------------------------------------------------------
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True)
 def _pair_alive(pair_I, pair_J, shell_off, shell_nbf, bfs_nprim, bfs_expnts, bfs_coords,
-                sqrt_ints4c2e_diag, Q_aux, threshold, strict_schwarz):
+                sqrt_ints4c2e_diag, fbase, fn, Q_aux, threshold, strict_schwarz):
+    # sqrt_ints4c2e_diag is flat: element (i, j) of a pair whose first shell is I is at
+    # fbase[I] + i * fn[I] + j (the whole matrix row-major, or the blocks of the groups; see _flat_layout)
     npairs = pair_I.shape[0]
     nsh_aux = Q_aux.shape[0]
     Q_pair = np.zeros(npairs)
@@ -589,9 +591,11 @@ def _pair_alive(pair_I, pair_J, shell_off, shell_nbf, bfs_nprim, bfs_expnts, bfs
         nA = shell_nbf[I]
         nB = shell_nbf[J]
         Q = 0.0
+        fb = fbase[I]
+        fnI = fn[I]
         for ia in range(nA):
             for ib in range(nB):
-                v = sqrt_ints4c2e_diag[a0 + ia, b0 + ib]
+                v = sqrt_ints4c2e_diag[fb + (a0 + ia) * fnI + b0 + ib]
                 if v > Q:
                     Q = v
         Q_pair[p] = Q
@@ -1091,7 +1095,7 @@ def _build_cached(items, counter, nthreads, pair_I, pair_J, pair_offset, pair_nr
 # ----------------------------------------------------------------------------
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
 def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_ncols, values, dmat,
-                sqrt_ints4c2e_diag, strict_schwarz, naux,
+                sqrt_ints4c2e_diag, fbase, fn, strict_schwarz, naux,
                 bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
                 aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
                 Q_pair, Q_aux, threshold, sao, projectors, pp_group, grp_branch, ff, dims, max_nrows,
@@ -1104,6 +1108,8 @@ def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pai
     entry go to ``ent_acc[e, LM]`` and are summed per branch (in the order of the entries,
     ``branch_ent_ptr/branch_ent``) into ``branch_mom[b, LM]``; with ``low_memory`` (no stored
     branch-centred moments) they accumulate per thread instead.  Returns ``(gamma_nf, branch_mom)``.
+    ``dmat`` and ``sqrt_ints4c2e_diag`` are flat: element ``(i, j)`` of a pair whose first shell is
+    ``I`` is at ``fbase[I] + i * fn[I] + j`` (see :func:`_flat_layout`).
     """
     nthreads = bin_off.shape[0] - 1
     maxA, maxC, lmaxA, lmaxC, maxpp = dims[0], dims[1], dims[2], dims[3], dims[4]
@@ -1168,15 +1174,18 @@ def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pai
         nA = shell_nbf[I]
         nB = shell_nbf[J]
         diag_pair = (I == J)
+        fb = fbase[I]
+        fnI = fn[I]
         for ia in range(nA):
             i = a0 + ia
             ibmax = ia + 1 if diag_pair else nB
             for ib in range(ibmax):
                 j = b0 + ib
-                sij = sqrt_ints4c2e_diag[i, j]
+                kij = fb + i * fnI + j
+                sij = sqrt_ints4c2e_diag[kij]
                 if strict_schwarz and sij * sij < STRICT_PAIR_CUTOFF:
                     continue
-                coef = dmat[i, j] if i == j else dmat[i, j] + dmat[j, i]
+                coef = dmat[kij] if i == j else dmat[kij] + dmat[fb + j * fnI + i]
                 r = (ia * (ia + 1)) // 2 + ib if diag_pair else ia * nB + ib
                 row = rows[r]
                 if ff_mode != 2:
@@ -1263,7 +1272,7 @@ def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pai
 
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
 def _J_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_ncols, values, coeff,
-            sqrt_ints4c2e_diag, strict_schwarz, nao,
+            sqrt_ints4c2e_diag, fbase, fn, strict_schwarz, nao,
             bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
             aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
             Q_pair, Q_aux, threshold, sao, projectors, pp_group, grp_branch, ff, dims, max_nrows,
@@ -1271,8 +1280,9 @@ def _J_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_nc
             max_nrows_all, store_translated, mom_off, moments, grp_center, branch_center, lmax,
             pair_off_tab, ent_LM, ent_coef, lpair_max, ff_mode, J):
     """``J_ij = sum_P (ij|P) c_P`` (near field from the blocks, far field from the branch local
-    expansions), written to the elements of ``J (nao, nao)`` that belong to the pairs of the plan
-    (the others are not touched)."""
+    expansions), written to the elements of the flat ``J`` that belong to the pairs of the plan
+    (the others are not touched); element ``(i, j)`` of a pair whose first shell is ``I`` is at
+    ``fbase[I] + i * fn[I] + j``, as in ``sqrt_ints4c2e_diag`` (see :func:`_flat_layout`)."""
     nthreads = bin_off.shape[0] - 1
     maxA, maxC, lmaxA, lmaxC, maxpp = dims[0], dims[1], dims[2], dims[3], dims[4]
     naux = coeff.shape[0]
@@ -1365,12 +1375,15 @@ def _J_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_nc
         nA = shell_nbf[I]
         nB = shell_nbf[J_]
         diag_pair = (I == J_)
+        fb = fbase[I]
+        fnI = fn[I]
         for ia in range(nA):
             i = a0 + ia
             ibmax = ia + 1 if diag_pair else nB
             for ib in range(ibmax):
                 j = b0 + ib
-                sij = sqrt_ints4c2e_diag[i, j]
+                kij = fb + i * fnI + j
+                sij = sqrt_ints4c2e_diag[kij]
                 if strict_schwarz and sij * sij < STRICT_PAIR_CUTOFF:
                     continue
                 r = (ia * (ia + 1)) // 2 + ib if diag_pair else ia * nB + ib
@@ -1379,8 +1392,8 @@ def _J_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_nc
                 if ff_mode != 2:
                     for c in range(ncol):
                         val += row[c] * cl[c]
-                J[i, j] = val
-                J[j, i] = val
+                J[kij] = val
+                J[fb + j * fnI + i] = val
     return J
 
 
@@ -1672,9 +1685,9 @@ def _branch_geometry(order, bounds, gcen, gpm, gqm, branch_center, branch_radius
 
 @njit(parallel=True, cache=True, error_model="numpy", nogil=True)
 def _classify_far_field(branch_center, branch_radius, atom_coords, aux_atom, t_u, inv_Q, width_u, inv_q, separation,
-                        atom_shell_off, atom_shells, R_overlap, ff, any_ff):
-    """Branch x auxiliary shell: overlap radius ``R_overlap = r_b + t w`` and the far-field test
-    ``R >= R_overlap and R >= separation r_b`` (``R`` the distance between the branch centre and the
+                        atom_shell_off, atom_shells, ff, any_ff):
+    """Branch x auxiliary shell: the far-field test ``R >= R_overlap and R >= separation r_b`` with the
+    overlap radius ``R_overlap = r_b + t w`` (``R`` the distance between the branch centre and the
     shell's atom; ``t``/``w`` tabulated per distinct shell charge and exponent), and per atom
     whether any of its shells is in the far field."""
     natoms = atom_coords.shape[0]
@@ -1689,7 +1702,6 @@ def _classify_far_field(branch_center, branch_radius, atom_coords, aux_atom, t_u
         sep = separation * rb
         for K in range(aux_atom.shape[0]):
             ro = rb + t_u[b, inv_Q[K]] * width_u[b, inv_q[K]]
-            R_overlap[b, K] = ro
             R = dist[aux_atom[K]]
             ff[b, K] = (R >= ro) and (R >= sep)
         for A in range(natoms):
@@ -1704,8 +1716,45 @@ def _classify_far_field(branch_center, branch_radius, atom_coords, aux_atom, t_u
 # ----------------------------------------------------------------------------
 # Python drivers
 # ----------------------------------------------------------------------------
+def _flat_layout(shell_off, shell_nbf, shell_groups):
+    """
+    Storage of matrices that are block-diagonal in groups of shells (the subsystems of subsystem DFT) as
+    their blocks alone: the block of every group, ``n_g x n_g`` row-major, one after the other in the order
+    of the groups' first functions (the layout of
+    :func:`pyfock.Integrals.block_one_electron.block_one_electron`). The functions of a group must be
+    consecutive.
+
+    Returns ``(fbase, fn, size)``: element ``(i, j)`` (indices in the whole basis) of the block of the group
+    of shell ``I`` is at ``fbase[I] + i * fn[I] + j`` of the flat array of ``size`` elements. A dense
+    ``(nao, nao)`` matrix read row-major has the same form with ``fbase = 0`` and ``fn = nao``, which is
+    what the kernels are given when the plan is not blocked.
+    """
+    groups = np.asarray(shell_groups, dtype=np.int64).reshape(-1)
+    first = np.asarray(shell_off, dtype=np.int64)
+    last = first + np.asarray(shell_nbf, dtype=np.int64)
+    _, inv = np.unique(groups, return_inverse=True)
+    inv = np.asarray(inv).reshape(-1)
+    ng = int(inv.max()) + 1 if inv.size else 0
+    g0 = np.full(ng, np.iinfo(np.int64).max, dtype=np.int64)
+    g1 = np.zeros(ng, dtype=np.int64)
+    count = np.zeros(ng, dtype=np.int64)
+    np.minimum.at(g0, inv, first)
+    np.maximum.at(g1, inv, last)
+    np.add.at(count, inv, np.asarray(shell_nbf, dtype=np.int64))
+    n_g = g1 - g0
+    if np.any(count != n_g):
+        raise ValueError('blocks=True: the basis functions of every group of shells must be consecutive.')
+    order = np.argsort(g0, kind='stable')
+    blk = np.zeros(ng, dtype=np.int64)
+    if ng:
+        blk[order] = np.concatenate(([0], np.cumsum(n_g[order] ** 2)[:-1]))
+    fbase = np.ascontiguousarray(blk[inv] - g0[inv] * n_g[inv] - g0[inv], dtype=np.int64)
+    fn = np.ascontiguousarray(n_g[inv], dtype=np.int64)
+    return fbase, fn, int(np.sum(n_g ** 2))
+
+
 def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold, strict_schwarz,
-               sao=False, max_memory_gb=None, ncores=None, options=None, shell_groups=None):
+               sao=False, max_memory_gb=None, ncores=None, options=None, shell_groups=None, blocks=False):
     """
     Screen, classify (near/far field), evaluate the near-field row blocks (within the
     memory budget) and the far-field moments.  Arguments as in :func:`_plan_metadata`.
@@ -1715,7 +1764,7 @@ def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshol
     DFAlgo12Plan
     """
     plan = _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold,
-                          strict_schwarz, sao, max_memory_gb, ncores, options, shell_groups)
+                          strict_schwarz, sao, max_memory_gb, ncores, options, shell_groups, blocks=blocks)
     t0 = timer()
     plan.values = np.zeros(plan.n_elements_cached, dtype=np.float64)
     if plan.work_build.size:
@@ -1730,7 +1779,7 @@ def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshol
 
 def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold, strict_schwarz,
                    sao=False, max_memory_gb=None, ncores=None, options=None, shell_groups=None,
-                   columns_fn=None, translate_fn=None):
+                   columns_fn=None, translate_fn=None, blocks=False):
     """
     Everything except the near-field integral values: screening, the branch geometry and the
     near/far classification, the profitability rule, the near-field column map, the far-field
@@ -1755,6 +1804,11 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
         are part of the plan: ``gamma`` and ``J`` are then those of a density matrix that is
         block-diagonal in the groups (subsystem DFT in the monomolecular basis expansion,
         :mod:`pyfock.sDFT`), and every per-pair array of the plan has one entry per such pair.
+    blocks : bool
+        With ``shell_groups``: the matrices are stored as the blocks of the groups alone
+        (:func:`_flat_layout`). ``sqrt_ints4c2e_diag`` is then the flat array of these blocks, ``gamma``
+        takes the density matrix and ``J`` returns the Coulomb matrix in the same form, and nothing of the
+        size ``nao x nao`` exists (5 GB per matrix for 1000 water molecules, 45 GB for 3000).
     columns_fn : callable or None
         Replaces the near-field column step (``_pair_columns`` and ``_near_field_column_map``):
         ``columns_fn(plan, sig, npp_arr, pp_group)`` returns ``(pair_ncols, ncols_all, cost,
@@ -1809,7 +1863,24 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     lmaxA = int(plan.shell_l.max())
     lmaxC = int(plan.aux_l.max())
     plan.projectors = sao_aux_projectors(lmaxC) if sao else sao_aux_projectors(1)
-    plan.sqrt_ints4c2e_diag = np.ascontiguousarray(sqrt_ints4c2e_diag, dtype=np.float64)
+    plan.blocks = bool(blocks)
+    if plan.blocks:
+        if shell_groups is None:
+            raise ValueError('blocks=True needs shell_groups (the groups whose blocks are stored).')
+        plan.fbase, plan.fn, plan.flat_size = _flat_layout(plan.shell_off, plan.shell_nbf, shell_groups)
+        plan.sqrt_flat = np.ascontiguousarray(sqrt_ints4c2e_diag, dtype=np.float64).reshape(-1)
+        if plan.sqrt_flat.shape[0] != plan.flat_size:
+            raise ValueError('blocks=True: sqrt_ints4c2e_diag must hold the %d elements of the blocks of the '
+                             'groups, got %d.' % (plan.flat_size, plan.sqrt_flat.shape[0]))
+        plan.sqrt_ints4c2e_diag = None
+    else:
+        plan.sqrt_ints4c2e_diag = np.ascontiguousarray(sqrt_ints4c2e_diag, dtype=np.float64)
+        if plan.sqrt_ints4c2e_diag.shape != (plan.nao, plan.nao):
+            raise ValueError('sqrt_ints4c2e_diag must have the shape (nao, nao).')
+        plan.sqrt_flat = plan.sqrt_ints4c2e_diag.reshape(-1)
+        plan.fbase = np.zeros(plan.shell_off.shape[0], dtype=np.int64)
+        plan.fn = np.full(plan.shell_off.shape[0], plan.nao, dtype=np.int64)
+        plan.flat_size = int(plan.nao) * int(plan.nao)
     sq2 = np.asarray(sqrt_diag_ints2c2e, dtype=np.float64)
     plan.Q_aux = np.array([sq2[k0:k0 + nk].max() for k0, nk in zip(plan.aux_off, plan.aux_nbf)], dtype=np.float64)
 
@@ -1849,7 +1920,7 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     t0 = timer()
     plan.Q_pair, alive, plan.pair_nrows = _pair_alive(
         plan.pair_I, plan.pair_J, plan.shell_off, plan.shell_nbf, plan.bfs_nprim, plan.bfs_expnts, plan.bfs_coords,
-        plan.sqrt_ints4c2e_diag, plan.Q_aux, plan.threshold, plan.strict_schwarz)
+        plan.sqrt_flat, plan.fbase, plan.fn, plan.Q_aux, plan.threshold, plan.strict_schwarz)
     sig = np.nonzero(alive)[0].astype(np.int64)
     plan.n_pairs_total = int(npairs)
     plan.n_pairs_significant = int(sig.size)
@@ -1945,14 +2016,20 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
         t_u = np.ascontiguousarray(np.minimum(t_u, tcap))
         width_u = np.ascontiguousarray(np.sqrt(1.0 / branch_pmin[:, None] + 1.0 / uq[None, :]))
     nsh_aux = aux_atom.shape[0]
-    plan.R_overlap = np.empty((n_branches, nsh_aux))
-    plan.ff = np.empty((n_branches, nsh_aux), dtype=np.bool_)
+    # One array holds the mask and two more rows, so that the variants the kernels read are views of it and
+    # not copies (the mask is the largest array of a big plan: branches x auxiliary shells): row n_branches
+    # is near field everywhere (the groups the profitability rule leaves in the near field point at it),
+    # row n_branches + 1 far field everywhere (the primitive pairs the CUDA driver drops).
+    plan.ff_all = np.empty((n_branches + 2, nsh_aux), dtype=np.bool_)
+    plan.ff_all[n_branches] = False
+    plan.ff_all[n_branches + 1] = True
+    plan.ff = plan.ff_all[:n_branches]
     plan.any_ff = np.empty((n_branches, natoms), dtype=np.bool_)
     _classify_far_field(branch_center, branch_radius, np.ascontiguousarray(atom_coords, dtype=np.float64),
                         np.ascontiguousarray(aux_atom, dtype=np.int64), t_u,
                         np.ascontiguousarray(inv_Q.reshape(-1), dtype=np.int64), width_u,
                         np.ascontiguousarray(inv_q.reshape(-1), dtype=np.int64), float(plan.separation),
-                        atom_shell_off, atom_shells, plan.R_overlap, plan.ff, plan.any_ff)
+                        atom_shell_off, atom_shells, plan.ff, plan.any_ff)
     timings['classification'] = timer() - t0
 
     # --- profitability: which groups actually use the multipole path -------------------
@@ -1966,7 +2043,7 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
                                      ngroups, grp_branch, plan.ff, plan.n_big, plan.break_even, maxpp)
     # Groups that do not use multipoles are pointed at an all-near-field row of the mask, so
     # every kernel keeps a single branch-indexed test and needs no extra argument.
-    plan.ff_eff = np.ascontiguousarray(np.vstack([plan.ff, np.zeros((1, plan.ff.shape[1]), dtype=np.bool_)]))
+    plan.ff_eff = plan.ff_all[:n_branches + 1]
     # (rows of the significant pairs only: nothing reads the others)
     plan.grp_branch_eff = np.zeros((npairs, maxpp), dtype=np.int64)
     _effective_branches(sig, ngroups, grp_branch, grp_ff, n_branches, plan.grp_branch_eff)
@@ -2131,7 +2208,7 @@ def _far_field_work(plan):
         order = np.ascontiguousarray(np.argsort(eb, kind='stable'), dtype=np.int64)
         nent = 1 if plan.low_memory else max(1, int(plan.n_entries))
         work['entries'] = (ptr, order, np.empty((nent, plan.n_big)))
-        work['cost'] = 4.0 + np.asarray(plan.any_ff, dtype=np.float64).sum(axis=1)
+        work['cost'] = 4.0 + np.asarray(plan.any_ff).sum(axis=1).astype(np.float64)
     if nthreads not in work:
         bins = _lpt_bins(np.arange(plan.n_branches, dtype=np.int64), work['cost'], nthreads)
         n_small = (plan.l_aux_max + 1) ** 2
@@ -2139,16 +2216,32 @@ def _far_field_work(plan):
     return work['entries'], work[nthreads]
 
 
+def _flat_matrix(plan, A, name):
+    """``A`` as the flat array the kernels read: the blocks of the groups for a blocked plan, else the
+    ``(nao, nao)`` matrix row-major (a view when ``A`` is C-contiguous float64)."""
+    A = np.ascontiguousarray(A, dtype=np.float64)
+    if plan.blocks:
+        A = A.reshape(-1)
+        if A.shape[0] != plan.flat_size:
+            raise ValueError('%s must hold the %d elements of the blocks of the groups (blocks=True), got %d.'
+                             % (name, plan.flat_size, A.shape[0]))
+        return A
+    if A.shape != (plan.nao, plan.nao):
+        raise ValueError('%s must have the shape (nao, nao) = (%d, %d).' % (name, plan.nao, plan.nao))
+    return A.reshape(-1)
+
+
 def gamma_from_plan(plan, dmat, timings=None, ff_mode=0):
-    """``gamma_P = sum_ij D_ij (ij|P)`` (near field from the blocks, far field through the multipole expansions)."""
-    dmat = np.ascontiguousarray(dmat, dtype=np.float64)
+    """``gamma_P = sum_ij D_ij (ij|P)`` (near field from the blocks, far field through the multipole expansions).
+    ``dmat``: the ``(nao, nao)`` density matrix, or its blocks for a plan built with ``blocks=True``."""
+    dmat = _flat_matrix(plan, dmat, 'dmat')
     bin_off, bin_items = _iteration_bins(plan)
     pair_off_tab, ent_LM, ent_coef = plan.table
     (ent_ptr, ent_order, ent_acc), ((ff_off, ff_items), L_thr) = _far_field_work(plan)
     t0 = timer()
     gamma, branch_mom = _gamma_pass(
         bin_off, bin_items, plan.pair_I, plan.pair_J, plan.pair_offset, plan.pair_nrows, plan.pair_ncols,
-        plan.values, dmat, plan.sqrt_ints4c2e_diag, plan.strict_schwarz, plan.naux,
+        plan.values, dmat, plan.sqrt_flat, plan.fbase, plan.fn, plan.strict_schwarz, plan.naux,
         *_kernel_args(plan), plan.pp_group, plan.grp_branch_eff, plan.ff_eff, plan.dims, plan.max_nrows,
         plan.ngroups, plan.col_off, plan.cols, plan.entry_off, plan.entry_branch, plan.entry_moff, plan.Mtil,
         plan.n_branches, plan.n_big, plan.max_nrows_all, not plan.low_memory, plan.mom_off, plan.moments,
@@ -2171,18 +2264,23 @@ def J_from_plan(plan, coeff, timings=None, ff_mode=0, out=None):
 
     ``out``: an ``(nao, nao)`` array to write into instead of a new zero matrix. Only the elements
     of the pairs of the plan are written, so an array that was filled by an earlier call with the
-    same plan (or that is zero) gives the same result as a new zero matrix."""
+    same plan (or that is zero) gives the same result as a new zero matrix.
+
+    For a plan built with ``blocks=True`` the result (and ``out``) is the flat array of the blocks of the
+    groups instead (:func:`_flat_layout`)."""
     coeff = np.ascontiguousarray(coeff, dtype=np.float64)
     bin_off, bin_items = _iteration_bins(plan)
     pair_off_tab, ent_LM, ent_coef = plan.table
     _, ((ff_off, ff_items), _) = _far_field_work(plan)
     n_small = (plan.l_aux_max + 1) ** 2
+    shape = (plan.flat_size,) if plan.blocks else (plan.nao, plan.nao)
     if out is None:
-        J = np.zeros((plan.nao, plan.nao))
+        J = np.zeros(shape)
     else:
         J = out
-        if J.shape != (plan.nao, plan.nao) or J.dtype != np.float64 or not J.flags.c_contiguous:
-            raise ValueError('out must be a C-contiguous float64 array of shape (nao, nao).')
+        if J.shape != shape or J.dtype != np.float64 or not J.flags.c_contiguous:
+            raise ValueError('out must be a C-contiguous float64 array of shape ' + str(shape) + '.')
+    J_flat = J.reshape(-1)
     t0 = timer()
     shell_mom = _shell_moments(coeff, plan.aux_mom, plan.aux_off, plan.aux_nbf, plan.aux_l, n_small)
     branch_local = _atoms_to_branches_binned(ff_off, ff_items, shell_mom, plan.branch_center, plan.atom_coords,
@@ -2192,12 +2290,12 @@ def J_from_plan(plan, coeff, timings=None, ff_mode=0, out=None):
     t1 = timer()
     _J_pass(
         bin_off, bin_items, plan.pair_I, plan.pair_J, plan.pair_offset, plan.pair_nrows, plan.pair_ncols,
-        plan.values, coeff, plan.sqrt_ints4c2e_diag, plan.strict_schwarz, plan.nao,
+        plan.values, coeff, plan.sqrt_flat, plan.fbase, plan.fn, plan.strict_schwarz, plan.nao,
         *_kernel_args(plan), plan.pp_group, plan.grp_branch_eff, plan.ff_eff, plan.dims, plan.max_nrows,
         plan.ngroups, plan.col_off, plan.cols, plan.entry_off, plan.entry_branch, plan.entry_moff, plan.Mtil,
         branch_local, plan.n_branches, plan.n_big, plan.max_nrows_all, not plan.low_memory, plan.mom_off,
         plan.moments, plan.grp_center, plan.branch_center, plan.lmax, pair_off_tab, ent_LM, ent_coef,
-        plan.lpair_max, ff_mode, J)
+        plan.lpair_max, ff_mode, J_flat)
     if timings is not None:
         timings['J_coupling'] = timings.get('J_coupling', 0.0) + (t1 - t0)
         timings['J_pairs'] = timings.get('J_pairs', 0.0) + (timer() - t1)

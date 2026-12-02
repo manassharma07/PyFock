@@ -62,6 +62,12 @@ density are used where it exceeds this value."""
 _RHO_FLOOR = 1.0e-30
 
 
+MIN_BATCH_BYTES = 64 * 1024 ** 2
+"""Smallest cap of the work arrays of one chunk of the grid."""
+MAX_OOM_RETRIES = 8
+"""Number of times :func:`eval_subsystems_cupy` halves the chunks after running out of device memory."""
+
+
 def _nb(a):
     return cuda.as_cuda_array(a, sync=False)
 
@@ -382,7 +388,7 @@ class SubsystemGridGPU:
         plan = self.plan
         free, _total = cp.cuda.runtime.memGetInfo()
         avail = free + cp.get_default_memory_pool().free_bytes()
-        budget = max(64 * 1024 ** 2, min(self.max_batch_bytes, int(0.3 * avail)))
+        budget = max(MIN_BATCH_BYTES, min(self.max_batch_bytes, int(0.3 * avail)))
         n = np.asarray(plan.leaf_nbf, dtype=np.int64)
         k = self.leaf_k
         use = np.flatnonzero((n > 0) & (k > 0))
@@ -487,6 +493,33 @@ def subsystem_density_cupy(sg, D_flat, precision=None, cp_stream=None):
 
 def eval_subsystems_cupy(sg, D_flat, funcs, rho_sub=1e-13, rho_xc=None, precision=None, cp_stream=None,
                          timings=None, background=None):
+    """
+    :func:`_eval_subsystems_pass` (see there for the arguments and the results), repeated with smaller chunks
+    of the grid when the work arrays of a chunk do not fit into the device memory. The chunks are sized from
+    the free memory when they are first needed; in a large calculation the stored three-center integrals and
+    the fragments of CuPy's pool can leave less than that for a single array. Every repetition halves the cap
+    of the work arrays (``sg.max_batch_bytes``, kept for the following calls) down to 64 MB; the results do
+    not depend on the chunks beyond the order of the sums.
+    """
+    attempt = 0
+    while True:
+        try:
+            return _eval_subsystems_pass(sg, D_flat, funcs, rho_sub=rho_sub, rho_xc=rho_xc, precision=precision,
+                                         cp_stream=cp_stream, timings=timings, background=background)
+        except cp.cuda.memory.OutOfMemoryError:
+            largest = max(sg._chunk_bytes.values()) if sg._chunk_bytes else sg.max_batch_bytes
+            smaller = max(MIN_BATCH_BYTES, min(sg.max_batch_bytes, largest) // 2)
+            attempt += 1
+            if attempt > MAX_OOM_RETRIES or smaller >= min(sg.max_batch_bytes, largest):
+                raise
+            sg.release()
+            sg.max_batch_bytes = smaller
+            sg.oom_retries = getattr(sg, 'oom_retries', 0) + 1
+            cp.get_default_memory_pool().free_all_blocks()
+
+
+def _eval_subsystems_pass(sg, D_flat, funcs, rho_sub=1e-13, rho_xc=None, precision=None, cp_stream=None,
+                          timings=None, background=None):
     """
     Exchange-correlation and non-additive kinetic terms of subsystem DFT in the monomolecular basis expansion
     on the GPU: all subsystems in one pass over the grid (see the module documentation), the counterpart of

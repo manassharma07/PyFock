@@ -32,7 +32,7 @@ except Exception:                       # pragma: no cover - CPU-only install
     cp = None
 
 __all__ = ['spherical_projection_inplace_cupy', 'spherical_projection_diagonal_cupy', 'cart2sph_operator_cupy',
-           'sph2cart_dmat_cupy']
+           'sph2cart_dmat_cupy', 'spherical_complement_add_inplace_cupy']
 
 MAX_CHUNK_BYTES = 256 * 2**20
 
@@ -108,6 +108,18 @@ def spherical_projection_inplace_cupy(A, basis, rows=True, columns=True, max_chu
     if columns:
         for P, first in groups:
             _cols(A, A, P, first, first, max_chunk_bytes)
+    return A
+
+
+def spherical_complement_add_inplace_cupy(A, basis):
+    """``A <- A + (1 - P)`` in place on the device (:meth:`pyfock.Basis.Basis.spherical_complement_add_inplace`):
+    the null space of a projected matrix ``P V P^T`` filled with the identity, which makes the projected
+    Coulomb metric of spherical auxiliary functions positive definite without changing the fit."""
+    for P, first in _projector_groups(basis):
+        n = int(P.shape[0])
+        Q = cp.eye(n) - cp.asarray(P)
+        idx = cp.asarray(first)[:, None] + cp.arange(n)[None, :]
+        A[idx[:, :, None], idx[:, None, :]] += Q[None, :, :]
     return A
 
 
