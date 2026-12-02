@@ -472,6 +472,28 @@ def test_parallel_cholesky_solve():
             assert all(np.array_equal(xs[0], x) for x in xs[1:])
 
 
+def test_blocked_cholesky_factorization():
+    """The factorization written out with BLAS calls on blocks (large fitting metrics, where the threaded
+    potrf of OpenBLAS fails): LAPACK's factor, by rows in the memory of the matrix, without reading the upper
+    triangle, and the index of the first pivot that is not positive."""
+    from pyfock.Integrals.cholesky_helpers import cho_factor_rows_blocked, cho_solve_rows
+    rng = np.random.default_rng(9)
+    for n, block, chunk in ((1, 4, 4), (7, 3, 2), (50, 8, 16), (301, 64, 100), (400, 1024, 2048)):
+        R = rng.standard_normal((n, n))
+        V = R @ R.T + n * np.eye(n)
+        A = V.copy()
+        A[np.triu_indices(n, 1)] = np.nan
+        assert cho_factor_rows_blocked(A, block=block, chunk=chunk) == 0
+        np.testing.assert_allclose(np.tril(A), np.linalg.cholesky(V), atol=1e-12 * n, rtol=0)
+        b = rng.standard_normal(n)
+        np.testing.assert_allclose(V @ cho_solve_rows(A, b), b, atol=1e-11, rtol=0)
+    V = np.diag(np.arange(1.0, 41.0))
+    V[25, 25] = -1.0
+    assert cho_factor_rows_blocked(V.copy(), block=8, chunk=8) == 26
+    with pytest.raises(ValueError):
+        cho_factor_rows_blocked(np.asfortranarray(np.ones((3, 4))))
+
+
 def test_longest_processing_time_assignment():
     """The compiled assignment of work items to threads is the one of the heap-of-tuples formulation."""
     import heapq

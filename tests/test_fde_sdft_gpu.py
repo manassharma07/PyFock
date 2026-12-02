@@ -137,6 +137,34 @@ def test_subsystem_grid_terms_in_many_small_chunks_and_single_precision():
     assert np.abs(rho_g - rho_c).max() < 1e-12 * max(1.0, np.abs(rho_c).max())
 
 
+def test_subsystem_grid_terms_are_repeated_with_smaller_chunks_when_out_of_device_memory(monkeypatch):
+    _mol, _basis, plan, sh_sub, _sgc, Df = _subsystem_setup(THREE_WATERS)
+    funcs = emb.EmbeddingFunctionals('PBE', None, 'LC94')
+    en_r, V_r = embg.eval_subsystems_cupy(embg.SubsystemGridGPU(plan, sh_sub), Df, funcs, rho_sub=1e-10)
+    sgg = embg.SubsystemGridGPU(plan, sh_sub)
+    nchunks = len(sgg.chunks(4, 8, fam=2))
+    limit = max(sgg._chunk_bytes.values()) // 3            # work arrays that "fit": two halvings are needed
+    calls = []
+    original = embg._eval_ao_fm
+
+    def failing(gp, ch, dtype, nd, out, nb_stream):
+        calls.append(out.nbytes)
+        if len(calls) == 2 or max(sgg._chunk_bytes.values()) > limit:        # also in the middle of a pass
+            raise cp.cuda.memory.OutOfMemoryError(out.nbytes, 0)
+        return original(gp, ch, dtype, nd, out, nb_stream)
+
+    monkeypatch.setattr(embg, '_eval_ao_fm', failing)
+    monkeypatch.setattr(embg, 'MIN_BATCH_BYTES', 1024)
+    en_g, V_g = embg.eval_subsystems_cupy(sgg, Df, funcs, rho_sub=1e-10)
+    assert sgg.oom_retries >= 2 and len(sgg.chunks(4, 8, fam=2)) > nchunks
+    assert abs(en_g['Exc'] - en_r['Exc']) < 1e-11 and abs(en_g['T_nadd'] - en_r['T_nadd']) < 1e-11
+    assert float(cp.abs(V_g - V_r).max()) < 1e-13
+    # without smaller chunks to go to, the error is passed on
+    monkeypatch.setattr(embg, '_eval_ao_fm', lambda *args: (_ for _ in ()).throw(cp.cuda.memory.OutOfMemoryError(1, 0)))
+    with pytest.raises(cp.cuda.memory.OutOfMemoryError):
+        embg.eval_subsystems_cupy(sgg, Df, funcs, rho_sub=1e-10)
+
+
 @pytest.mark.parametrize("xc,kedf,pot_sub", [("PBE", "LC94", True), ("PBE", "LC94", False), ("TPSS", "LC94", True),
                                              ("LDA", "TF", True), ("BLYP", "APBEK", True)])
 def test_embedded_grid_terms_match_the_cpu(xc, kedf, pot_sub):

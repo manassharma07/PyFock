@@ -132,6 +132,49 @@ save, 8.6 s), the tolerance hardly matters for the time (1e-13: 5.9 s, 1e-17: 7.
 size not at all. The two numbers are the module constants `PARTITION_SCREENING_PROBES` and
 `PARTITION_SCREENING_TOL`, and arguments of `becke_partition_weights`.
 
+### Local partitioning (`partition_radius`)
+
+Screening removes the cell functions that cannot matter, but every cell function that is evaluated remains a
+product over all atoms, and the bounds of the screening are computed for all atoms as well: the cost of a
+point is proportional to the number of atoms. That cannot be avoided with Becke's weights. The factor of a
+distant atom `B` in the cell function of atom `A` differs from 1 by about `8.5 [d (1 + cos) / R_AB]^8`
+(`d`: distance of the point from `A`), which is small but never zero in double precision for the distances
+inside a molecule, so no finite neighbourhood reproduces the weights exactly.
+
+`Grids(..., partition_radius=R)` (`becke_partition_weights_local`, on the GPU
+`Grids_cupy.becke_partition_weights_local_cupy`) partitions a point among the atoms within `R` (bohr) of
+it: these are the cells whose functions are summed and the atoms whose factors enter every cell function,
+and a point further than `R` from its own atom gets no weight. The factors of the atoms at a position still
+add up to 1 wherever it is within `R` of an atom, so this is a partition of unity like Becke's, and space
+further than `R` from every atom is not integrated (the density of a bound system is negligible there). The
+atoms around a point are found through a cell list, the evaluation on them is the screened one, and the
+result does not depend on the number of threads. The weights differ from Becke's by the neglected factors:
+
+| radius (bohr) | largest change of a partition factor within 2 bohr of its nucleus | change of the integral of a diffuse Gaussian | energy per molecule, sDFT of 139 water molecules (Ha) |
+|---|---|---|---|
+| 12 | 8.5e-4 | 3.4e-6 | 2.8e-8 |
+| 15 | 1.0e-4 | 1.3e-7 | 3.6e-9 |
+| 18 | 1.1e-5 | 1.5e-8 | 3.0e-9 |
+| 22 | | | 4.1e-10 |
+
+(The Gaussian is `exp(-0.05 r^2)` at the centre of a cluster of 20 water molecules, whose quadrature error on
+the level-2 grid is 4e-4; the factors are those of the same cluster.) The cost per point is proportional to
+the number of atoms within the radius, about 360 in liquid water at 18 bohr, whatever the size of the system:
+
+(level 3, 16 threads of a Core i9-12900K, spheres of liquid water)
+
+| molecules | atoms | points | Becke (s) | within 18 bohr (s) | within 15 bohr (s) | points without weight (18 / 15 bohr) |
+|---|---|---|---|---|---|---|
+| 139 | 417 | 4,684,022 | 2.6 | 4.7 | 3.4 | 0.0 % / 0.8 % |
+| 300 | 900 | 10,109,400 | 13.1 | 13.6 | 9.2 | 0.0 % / 0.8 % |
+| 500 | 1500 | 16,849,000 | 38.6 | 25.6 | 16.9 | 0.0 % / 0.8 % |
+| 1000 | 3000 | 33,698,000 | 158.6 | 58.8 | 37.4 | 0.0 % / 0.8 % |
+
+Becke's partitioning grows with the square of the number of atoms, the local one linearly; they meet at
+about 300 water molecules. The option is meant for systems of a thousand atoms and more
+(`sDFT.grids_options = {'partition_radius': 18.0}`, section 9 of `fde_sdft.md`); it is off by default because
+the weights are not Becke's.
+
 ### Building the grid on the GPU
 
 `Grids(mol, level=3, use_gpu=True)` builds the same grid on the device (`pyfock/Grids_cupy.py`), and

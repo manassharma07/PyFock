@@ -1211,6 +1211,29 @@ class Basis:
                 _spherical_projection_cols(A, offsets, sizes, index, projectors)
         return A
 
+    def spherical_complement_add_inplace(self, A):
+        """
+        ``A <- A + (1 - P)`` in place (``P`` the projector of :meth:`spherical_projection_inplace`; ``1 - P``
+        is block diagonal, non-zero only in the diagonal blocks of the d and higher shells).
+
+        For a projected matrix ``A = P V P^T`` this fills its null space, the Cartesian combinations with no
+        spherical counterpart (for a d shell, xx + yy + zz), with the identity: the result is positive
+        definite when ``C V C^T`` is, and ``(P V P^T + 1 - P)^-1 P x = (P V P^T)^+ P x`` exactly, because the
+        two parts act on orthogonal subspaces. This is how the projected Coulomb metric of spherical auxiliary
+        functions is made factorizable; a small shift of the whole diagonal (1e-12) leaves pivots of that size
+        which the rounding errors of the factorization (``~ eps * lambda_max * n``) reach in large systems,
+        and it changes the fitted energy by ``-shift |c|^2 / 2``.
+        GPU: ``pyfock.Basis_cupy.spherical_complement_add_inplace_cupy``.
+        """
+        offsets, sizes, index, projectors = self.spherical_projector_tables()
+        for p in np.unique(index) if offsets.size else ():
+            sel = offsets[index == p]
+            n = int(sizes[index == p][0])
+            Q = np.eye(n) - projectors[p, :n, :n]
+            idx = sel[:, None] + np.arange(n)[None, :]
+            A[idx[:, :, None], idx[:, None, :]] += Q[None, :, :]
+        return A
+
     def spherical_projection_diagonal(self, A):
         """
         ``diag(P A P^T)`` (see :meth:`spherical_projection_inplace`) without forming the matrix: only the

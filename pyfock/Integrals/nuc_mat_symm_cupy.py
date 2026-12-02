@@ -565,3 +565,241 @@ def symmetrize(start_row, end_row, start_col, end_col, out):
     if i>=start_row and i<end_row and j>=start_col and j<end_col:
         if j>i:
             out[i-start_row, j-start_col] = out[j-start_col, i-start_row]
+
+# ----------------------------------------------------------------------------------------------------------
+# Nuclear attraction of a list of matrix elements (the diagonal blocks of a basis whose functions are grouped
+# into blocks: the subsystems of subsystem DFT), without a matrix of the whole basis
+# ----------------------------------------------------------------------------------------------------------
+def nuc_blocks_cupy(basis, mol, item_i, item_j, pos_ij, pos_ji, size, Q=None, cp_stream=None):
+    """
+    Attraction by all nuclei of ``mol`` of the function pairs ``(item_i[w], item_j[w])`` of ``basis``, written
+    to the positions ``pos_ij[w]`` and ``pos_ji[w]`` of a flat device array of ``size`` elements (the layout
+    of :func:`pyfock.Integrals.block_one_electron.block_one_electron`: the caller lists the lower triangles of
+    the blocks and where both orders of every pair are stored). The element is that of
+    :func:`nuc_mat_symm_cupy` (the same arithmetic), which evaluates a rectangle of the matrix of the whole
+    basis and needs two arrays of its size; here the memory is that of the list.
+
+    ``Q``: flat array of ``sqrt|(ij|ij)|`` in the same layout; pairs with ``(ij|ij) < 1e-13`` are left out
+    (as with ``sqrt_ints4c2e_diag`` there). Returns the flat device array.
+    """
+    upload_stream = cp.cuda.get_current_stream()
+    boys_table = cp.asarray(TABLE)
+    boys_coef = cp.asarray(_taylor_coefficients())
+    vlri_table = cp.asarray(_vlri_coefficients())
+    bfs_coords = cp.asarray(np.ascontiguousarray(basis.bfs_coords, dtype=np.float64))
+    bfs_contr_prim_norms = cp.asarray(np.ascontiguousarray(basis.bfs_contr_prim_norms, dtype=np.float64))
+    bfs_lmn = cp.asarray(np.ascontiguousarray(basis.bfs_lmn))
+    bfs_nprim = cp.asarray(np.ascontiguousarray(basis.bfs_nprim))
+    coordsBohrs = cp.asarray(np.ascontiguousarray(mol.coordsBohrs, dtype=np.float64).reshape(-1, 3))
+    Z = cp.asarray(np.ascontiguousarray(mol.Zcharges))
+    natoms = int(mol.natoms)
+    nbf = int(basis.bfs_nao)
+    maxnprim = max(basis.bfs_nprim)
+    nprim = np.asarray(basis.bfs_nprim, dtype=np.int64)
+    coeffs = np.zeros((nbf, maxnprim))
+    expnts = np.zeros((nbf, maxnprim))
+    prim_norms = np.zeros((nbf, maxnprim))
+    for i in range(nbf):
+        k = int(nprim[i])
+        coeffs[i, :k] = basis.bfs_coeffs[i]
+        expnts[i, :k] = basis.bfs_expnts[i]
+        prim_norms[i, :k] = basis.bfs_prim_norms[i]
+    bfs_coeffs = cp.asarray(coeffs)
+    bfs_expnts = cp.asarray(expnts)
+    bfs_prim_norms = cp.asarray(prim_norms)
+    item_i = cp.asarray(np.ascontiguousarray(item_i, dtype=np.int64))
+    item_j = cp.asarray(np.ascontiguousarray(item_j, dtype=np.int64))
+    pos_ij = cp.asarray(np.ascontiguousarray(pos_ij, dtype=np.int64))
+    pos_ji = cp.asarray(np.ascontiguousarray(pos_ji, dtype=np.int64))
+    V = cp.zeros(int(size))
+    if Q is None:
+        Q = cp.zeros(1, dtype=cp.float64)
+        isSchwarz = False
+    else:
+        Q = cp.asarray(Q, dtype=cp.float64)
+        isSchwarz = True
+    if cp_stream is None:
+        cp_stream = cp.cuda.get_current_stream()
+    nb_stream = cuda.external_stream(cp_stream.ptr)
+    cp_stream.use()
+    if cp_stream.ptr != upload_stream.ptr:
+        cp_stream.wait_event(upload_stream.record())
+    nitems = int(item_i.shape[0])
+    if nitems:
+        threads = 64
+        nuc_blocks_internal_cuda[(nitems + threads - 1) // threads, threads, nb_stream](
+            bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms, bfs_expnts,
+            item_i, item_j, pos_ij, pos_ji, Z, coordsBohrs, natoms, Q, isSchwarz, boys_table, boys_coef,
+            vlri_table, V)
+    cp_stream.synchronize()
+    return V
+
+
+@cuda.jit(fastmath=True, cache=True, max_registers=50)
+def nuc_blocks_internal_cuda(bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim, bfs_coeffs, bfs_prim_norms,
+                             bfs_expnts, item_i, item_j, pos_ij, pos_ji, Z, coordsMol, natoms, Q, isSchwarz,
+                             boys_table, boys_coef, vtab, out):
+    # The element of nuc_mat_symm_internal_cuda for the pair (item_i[w], item_j[w]), stored at pos_ij[w] and
+    # pos_ji[w] of the flat array ``out`` (zero where the pair is screened out).
+    PIx2 = 6.283185307179586 #2*PI
+    TAYLOR_THRESHOLD = -25.0
+    w = cuda.grid(1)
+    if w >= item_i.shape[0]:
+        return
+    pa = pos_ij[w]
+    if isSchwarz and Q[pa] * Q[pa] < 1e-13:
+        return
+    i = item_i[w]
+    j = item_j[w]
+    I = bfs_coords[i]
+    Ni = bfs_contr_prim_norms[i]
+    lmni = bfs_lmn[i]
+    la, ma, na = lmni
+    J = bfs_coords[j]
+    # IJ = I - J  
+    IJ = cuda.local.array((3), numba.float64) 
+    P = cuda.local.array((3), numba.float64) 
+    PI = cuda.local.array((3), numba.float64) 
+    PJ = cuda.local.array((3), numba.float64) 
+    PC = cuda.local.array((3), numba.float64) 
+    IJ[0] = I[0] - J[0]
+    IJ[1] = I[1] - J[1]
+    IJ[2] = I[2] - J[2]
+    IJsq = IJ[0]**2 + IJ[1]**2 + IJ[2]**2
+    result = 0.0
+    
+    Nj = bfs_contr_prim_norms[j]
+
+    temp_NiNj = Ni*Nj
+    
+    lmnj = bfs_lmn[j]
+    
+    lb, mb, nb = lmnj
+
+    facl = cuda.local.array((15), numba.float64) # Good for upto j shells; j orbitals have an angular momentum of 7; 7(la) + 7(lb) + 1 =15
+    facm = cuda.local.array((15), numba.float64) # Good for upto j shells; j orbitals have an angular momentum of 7; 7 + 7 + 1= 15
+    facn = cuda.local.array((15), numba.float64) # Good for upto j shells; j orbitals have an angular momentum of 7; 7 + 7 + 1= 15 
+    F_ = cuda.local.array((45), numba.float64)  # Good for upto j shells; j orbitals have an angular momentum of 7; 7*2*3+1=43 
+    epsilonl = cuda.local.array((8), numba.float64) # Good for upto j shells; j orbitals have an angular momentum of 7;
+    vntk = cuda.local.array((15, 8, 8), numba.float64) # Good for upto j shells; j orbitals have an angular momentum of 7;
+    vmsj = cuda.local.array((15, 8, 8), numba.float64) # Good for upto j shells; j orbitals have an angular momentum of 7;
+
+    #Loop over primitives
+    for ik in range(bfs_nprim[i]):     #Parallelising over primitives doesn't seem to make a difference
+        alphaik = bfs_expnts[i,ik]
+        dik = bfs_coeffs[i,ik]
+        Nik = bfs_prim_norms[i,ik]
+        temp_alphaikIjsq = alphaik*IJsq
+        temp_NiNjNikdik = temp_NiNj*Nik*dik
+        for jk in range(bfs_nprim[j]):
+            
+            alphajk = bfs_expnts[j,jk]
+            gamma = alphaik + alphajk
+            gamma_inv = 1/gamma
+            # screenfactor = np.exp(-alphaik*alphajk*gamma_inv*IJsq)
+            screenfactor = math.exp(-temp_alphaikIjsq*alphajk*gamma_inv)
+            if abs(screenfactor)<1.0e-8:   
+            # Going lower than E-8 doesn't change the max erroor. There could still be some effects from error compounding but the max error doesnt budge.
+            #TODO: This is quite low. But since this is the slowest part.
+            #But I had to do this because this is a very slow part of the program.
+            #Will have to check how the accuracy is affected and if the screening factor
+            #can be reduced further.
+                continue
+            
+
+            
+            djk = bfs_coeffs[j,jk] 
+            
+            Njk = bfs_prim_norms[j,jk]
+
+            # screenfactor_2 = djk*Njk*temp_NiNjNikdik*screenfactor*gamma_inv*np.sqrt(gamma_inv)*15.5031383401
+            # if abs(screenfactor_2)<1.0e-10: # The threshold used here should be the same as Schwarz screening threshold (for 4c2e and 3c2e ERIs)
+            #     continue 
+            
+            epsilon = 0.25*gamma_inv
+            # P = (alphaik*I + alphajk*J)/gamma
+            P[0] = (alphaik*I[0] + alphajk*J[0])/gamma
+            P[1] = (alphaik*I[1] + alphajk*J[1])/gamma
+            P[2] = (alphaik*I[2] + alphajk*J[2])/gamma
+            
+            # PI = P - I
+            PI[0] = P[0] - I[0]
+            PI[1] = P[1] - I[1]
+            PI[2] = P[2] - I[2]
+            # PJ = P - J
+            PJ[0] = P[0] - J[0]
+            PJ[1] = P[1] - J[1]
+            PJ[2] = P[2] - J[2]
+            tempfac = (PIx2*gamma_inv)*screenfactor
+
+            for l in range(0, la+lb+1):
+                facl[l] = c2k(l,la,lb,PI[0],PJ[0])
+            for m in range(0, ma+mb+1):
+                facm[m] = c2k(m,ma,mb,PI[1],PJ[1])
+            for n in range(0, na+nb+1):
+                facn[n] = c2k(n,na,nb,PI[2],PJ[2])
+            for li in range(imax3(la+lb, ma+mb, na+nb)//2+1):
+                epsilonl[li] = epsilon**(li)
+
+            Vc = 0.0
+            #Loop over nuclei
+            for iatom in range(natoms): 
+                Rc = coordsMol[iatom]
+                Zc = Z[iatom]
+                # PC = P - Rc
+                PC[0] = P[0] - Rc[0]
+                PC[1] = P[1] - Rc[1]
+                PC[2] = P[2] - Rc[2]
+                temp_gamma_sum_PCsq = gamma*(PC[0]**2 + PC[1]**2 + PC[2]**2)
+
+                if -temp_gamma_sum_PCsq < TAYLOR_THRESHOLD:
+                    hyp0minus_ = hyp0minus(-temp_gamma_sum_PCsq)
+                else:
+                    hyp0minus_ = 0.0
+
+                fac1 = -Zc*tempfac
+                #print(fac1)
+                sum_Vl = 0.0
+
+                # orders 0..la+lb+ma+mb+na+nb: the largest index the sums below read
+                _boys_orders(temp_gamma_sum_PCsq, hyp0minus_, la+lb+ma+mb+na+nb, boys_table, boys_coef, F_)
+                
+                for m in range(0,ma+mb+1):
+                    for s in range(0, int(m/2)+1):
+                        for j1 in range(0, int((m-2*s)/2)+1):
+                            vmsj[m,s,j1] = _vlri(PC[1],m,s,j1,vtab)*epsilonl[s+j1]*facm[m]
+                for n in range(0,na+nb+1):
+                    for t in range(0, int(n/2)+1):
+                        for k in range(0, int((n-2*t)/2)+1):
+                            vntk[n,t,k] = _vlri(PC[2],n,t,k,vtab)*epsilonl[t+k]*facn[n]
+                
+                for l in range(0,la+lb+1):
+                    for r in range(0, int(l/2)+1):
+                        for i1 in range(0, int((l-2*r)/2)+1):
+                            # v_lri = vlriPartial(PC[0],l,r,i1)*epsilon**(r+i1)*facl[l]
+                            v_lri = _vlri(PC[0],l,r,i1,vtab)*epsilonl[r+i1]*facl[l]
+                            sum_Vm = 0.0
+                            for m in range(0,ma+mb+1):
+                                for s in range(0, int(m/2)+1):
+                                    for j1 in range(0, int((m-2*s)/2)+1):
+                                        # v_msj = vlriPartial(PC[1],m,s,j1)*epsilon**(s+j1)*facm[m]
+                                        # v_msj = vlriPartial(PC[1],m,s,j1)*epsilonl[s+j1]*facm[m]
+                                        v_msj = vmsj[m,s,j1]
+                                        sum_Vn = 0.0
+                                        for n in range(0,na+nb+1):
+                                            for t in range(0, int(n/2)+1):
+                                                for k in range(0, int((n-2*t)/2)+1):
+                                                    # v_ntk = vlriPartial(PC[2],n,t,k)*epsilon**(t+k)*facn[n]
+                                                    # v_ntk = vlriPartial(PC[2],n,t,k)*epsilonl[t+k]*facn[n]
+                                                    v_ntk = vntk[n,t,k]
+                                                    # F = Fboys(l+m+n-2*(r+s+t)-(i1+j1+k),temp_gamma_sum_PCsq, hyp0minus_) 
+                                                    F = F_[l+m+n-2*(r+s+t)-(i1+j1+k)]
+                                                    
+                                                    sum_Vn += v_ntk*F
+                                        sum_Vm += v_msj*sum_Vn
+                            sum_Vl += v_lri*sum_Vm
+                    
+                Vc += sum_Vl*fac1
+            result += Vc*djk*Njk*temp_NiNjNikdik
+    out[pa] = result
+    out[pos_ji[w]] = result

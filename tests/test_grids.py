@@ -342,3 +342,65 @@ def test_screened_partitioning_matches_the_all_pairs_kernel(name, natoms):
     assert np.abs(w1 - w_exact).max() < 1e-13
     assert np.abs(w_all - w_exact).max() < 1e-13
     assert np.array_equal(raw.weights, w2 * raw.atomic_weights)
+
+
+def test_local_partitioning_among_the_atoms_within_a_radius():
+    """``partition_radius``: a grid point is partitioned among the atoms within that distance of it, and gets
+    no weight beyond that distance from its own atom. With a radius that holds the whole molecule this is
+    Becke's partitioning; with a smaller one the factors of the atoms around a point still add up to one, and
+    the grid integrates as well as Becke's."""
+    mol = Mol(coordfile=str(WATER_CLUSTERS / "water_cluster_20.xyz"))
+    exact = Grids(mol, level=2, ncores=2, verbose=False)
+    whole = Grids(mol, level=2, ncores=2, verbose=False, partition_radius=500.0)
+    assert whole.partition_radius == 500.0 and exact.partition_radius is None
+    assert np.array_equal(exact.coords, whole.coords) and np.array_equal(exact.atom_idx, whole.atom_idx)
+    np.testing.assert_allclose(whole.weights / whole.atomic_weights, exact.weights / exact.atomic_weights,
+                               atol=1e-12, rtol=0)
+    local = Grids(mol, level=2, ncores=2, verbose=False, partition_radius=12.0)
+    assert np.array_equal(exact.coords, local.coords)
+    assert "within 12 bohr" in local.describe()
+    centres = np.asarray(mol.coordsBohrs, dtype=np.float64).reshape(-1, 3)
+    d_own = np.linalg.norm(exact.coords - centres[exact.atom_idx], axis=1)
+    change = np.abs(local.weights / local.atomic_weights - exact.weights / exact.atomic_weights)
+    assert 0.0 < change[d_own < 2.0].max() < 5e-3              # near the nuclei the neglected factors are small
+    assert not local.weights[d_own > 12.0].any() and exact.weights[d_own > 12.0].any()
+    # a function as diffuse as the tail of the density: the two grids integrate it alike, and a wider
+    # radius brings the local grid closer to Becke's (the quadrature error itself is 4e-4 here)
+    f = np.exp(-0.05 * ((exact.coords - centres.mean(axis=0)) ** 2).sum(axis=1))
+    reference = exact.weights @ f
+    assert abs(reference - (np.pi / 0.05) ** 1.5) < 1e-3 * (np.pi / 0.05) ** 1.5
+    error_12 = abs(local.weights @ f - reference) / reference
+    wider = Grids(mol, level=2, ncores=2, verbose=False, partition_radius=18.0)
+    error_18 = abs(wider.weights @ f - reference) / reference
+    assert error_18 < 1e-7 and error_18 < error_12 < 2e-5
+
+    # a partition of unity: the factors of all atoms within the radius of a point add up to one
+    atm = np.asarray(mol.coordsBohrs, dtype=np.float64).reshape(-1, 3)
+    charges = GridsMod.grid_charges(mol)
+    rng = np.random.default_rng(3)
+    npts = 60
+    points = atm[rng.integers(0, atm.shape[0], npts)] + rng.normal(scale=1.5, size=(npts, 3))
+    radius = 9.0
+    for scheme in ("treutler", "becke", None):
+        total = np.zeros(npts)
+        for a in range(atm.shape[0]):
+            inside = np.linalg.norm(points - atm[a], axis=1) < radius
+            factors = GridsMod.becke_partition_weights_local(points, np.full(npts, a, dtype=np.int64), atm, charges,
+                                                             radius, size_adjustment=scheme)
+            total += np.where(inside, factors, 0.0)
+        np.testing.assert_allclose(total, 1.0, atol=1e-12, rtol=0)
+
+    # the result does not depend on the number of threads; options are validated
+    import numba
+    before = numba.get_num_threads()
+    idx = rng.integers(0, atm.shape[0], npts).astype(np.int64)
+    try:
+        numba.set_num_threads(1)
+        w1 = GridsMod.becke_partition_weights_local(points, idx, atm, charges, radius)
+    finally:
+        numba.set_num_threads(before)
+    assert np.array_equal(w1, GridsMod.becke_partition_weights_local(points, idx, atm, charges, radius))
+    with pytest.raises(ValueError):
+        Grids(mol, level=2, ncores=2, verbose=False, partition_radius=-1.0)
+    with pytest.raises(ValueError):
+        GridsMod.becke_partition_weights_local(points, idx, atm, charges, 0.0)

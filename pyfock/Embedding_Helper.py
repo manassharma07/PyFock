@@ -22,11 +22,14 @@ from .Integrals import df_algo11_exchange as df11x
 from .Integrals import df_algo11_helpers as df11
 from .Integrals import df_algo12_helpers as df12
 from .Integrals import jk_4c2e
-from .Integrals.cholesky_helpers import cho_solve_rows
+from .Integrals.cholesky_helpers import cho_solve_rows, cho_factor_rows_blocked
+from .Integrals import coulomb_metric_sparse as cms
+from .Integrals import coulomb_metric_solver as cmsolve
 
-__all__ = ['detect_subsystems', 'basis_blocks', 'submolecule', 'atomic_guess', 'nuclear_repulsion',
-           'nuclear_repulsion_between', 'OrbitalSpace', 'DIIS', 'schwarz_factors', 'DensityFit', 'FourCenterCoulomb',
-           'harris_energy', 'ao_transformation', 'convert_ao_matrix', 'write_turbomole_matrix']
+__all__ = ['detect_subsystems', 'basis_blocks', 'submolecule', 'atomic_guess', 'atomic_guess_blocks',
+           'nuclear_repulsion', 'nuclear_repulsion_between', 'OrbitalSpace', 'DIIS', 'schwarz_factors', 'DensityFit',
+           'DensityFitSparse', 'FourCenterCoulomb', 'harris_energy', 'ao_transformation', 'convert_ao_matrix',
+           'write_turbomole_matrix']
 
 
 # ---------------------------------------------------------------------------------------
@@ -184,27 +187,20 @@ def nuclear_repulsion_between(mol_a, mol_b):
 _ATOM_GUESS_CACHE = {}
 
 
-def atomic_guess(mol, basis, basis_string=None):
-    """
-    Superposition of spherically averaged atomic densities: every atom gets the density of its
-    free atom (:func:`pyfock.Guess.sano_dmat` of the single atom in its own basis functions),
-    so the matrix is block-diagonal in the atoms and costs one small calculation per element.
-    Ghost atoms get no density.
-
-    Returns the density matrix in the CAO representation; falls back to an empty block for
-    elements without tabulated atomic orbitals (the first diagonalization then fills them).
-    """
+def _atomic_guess_atoms(mol, basis, basis_string=None):
+    """Per atom: the first and last (exclusive) basis function and the density matrix of the free atom in
+    them (None for ghost atoms and for elements without tabulated atomic orbitals)."""
     if basis_string is None:
         basis_string = basis.basisSet
-    nbf = basis.bfs_nao
-    dmat = np.zeros((nbf, nbf))
     bf_atoms = np.asarray(basis.bfs_atoms, dtype=np.int64)
     first = np.searchsorted(bf_atoms, np.arange(mol.natoms), side='left')
     last = np.searchsorted(bf_atoms, np.arange(mol.natoms), side='right')
     blocks = {}
     ecp_core = getattr(mol, 'ecp_core_electrons', [0] * mol.natoms)
+    out = []
     for i in range(mol.natoms):
         if str(mol.atomicSpecies[i]).lower() == 'ghost' or mol.Zcharges[i] == 0:
+            out.append(None)
             continue
         sp = str(mol.basisSpecies[i])
         n = int(last[i] - first[i])
@@ -221,10 +217,50 @@ def atomic_guess(mol, basis, basis_string=None):
                     d = None
                 _ATOM_GUESS_CACHE[cache_key] = d
             blocks[key] = _ATOM_GUESS_CACHE[cache_key]
-        d = blocks[key]
+        out.append(blocks[key])
+    return first, last, out
+
+
+def atomic_guess(mol, basis, basis_string=None):
+    """
+    Superposition of spherically averaged atomic densities: every atom gets the density of its
+    free atom (:func:`pyfock.Guess.sano_dmat` of the single atom in its own basis functions),
+    so the matrix is block-diagonal in the atoms and costs one small calculation per element.
+    Ghost atoms get no density.
+
+    Returns the density matrix in the CAO representation; falls back to an empty block for
+    elements without tabulated atomic orbitals (the first diagonalization then fills them).
+    """
+    nbf = basis.bfs_nao
+    dmat = np.zeros((nbf, nbf))
+    first, last, atoms = _atomic_guess_atoms(mol, basis, basis_string)
+    for i, d in enumerate(atoms):
         if d is not None:
             dmat[first[i]:last[i], first[i]:last[i]] = d
     return dmat
+
+
+def atomic_guess_blocks(mol, basis, block_ptr, basis_string=None):
+    """
+    :func:`atomic_guess` for a basis whose functions are grouped into consecutive blocks (the subsystems):
+    the diagonal blocks of that density matrix, one array per block ``block_ptr[I]:block_ptr[I + 1]``, without
+    the matrix of the whole basis. Every atom must lie within one block.
+    """
+    block_ptr = np.asarray(block_ptr, dtype=np.int64)
+    nblk = block_ptr.shape[0] - 1
+    out = [np.zeros((int(block_ptr[I + 1] - block_ptr[I]),) * 2) for I in range(nblk)]
+    first, last, atoms = _atomic_guess_atoms(mol, basis, basis_string)
+    blk = np.searchsorted(block_ptr, first, side='right') - 1
+    for i, d in enumerate(atoms):
+        if d is None:
+            continue
+        I = int(blk[i])
+        a = int(first[i] - block_ptr[I])
+        b = int(last[i] - block_ptr[I])
+        if b > out[I].shape[0]:
+            raise ValueError('atomic_guess_blocks: the functions of an atom must lie within one block.')
+        out[I][a:b, a:b] = d
+    return out
 
 
 # ---------------------------------------------------------------------------------------
@@ -423,6 +459,11 @@ class DensityFit:
     near-field blocks, multipole expansions for the far field.
     """
 
+    blocked_cholesky_from = 32768
+    """Number of auxiliary functions from which the metric is factored with
+    :func:`pyfock.Integrals.cholesky_helpers.cho_factor_rows_blocked` instead of LAPACK's ``potrf`` (which
+    fails in OpenBLAS with several threads from about 65000 functions on)."""
+
     def __init__(self, auxbasis, sao=False, threshold_schwarz=1e-9, strict_schwarz=True,
                  multipole_options=None, max_memory_ints3c2e=None, verbose=True):
         self.auxbasis = auxbasis
@@ -437,16 +478,30 @@ class DensityFit:
         if self.sao:
             # spherical fit space, represented in the Cartesian auxiliary functions (as in DFT): the
             # metric projected onto the spherical functions of every shell in place (no dense
-            # transformation matrices, no second matrix) and its diagonal shifted for the factorization
+            # transformation matrices, no second matrix). The projected metric is singular (one null
+            # direction per d shell, three per f, six per g); its null space is filled with the identity
+            # (Basis.spherical_complement_add_inplace), which makes it positive definite with the smallest
+            # eigenvalue of the spherical fit and leaves the fit unchanged. (A shift of the diagonal by
+            # 1e-12, as before, leaves pivots of that size next to rounding errors that reach 1e-13 for 139
+            # water molecules, and lowers the fitted energy by 1e-12 |c|^2 / 2, 3.7e-11 Ha per molecule.)
             auxbasis.spherical_projection_inplace(V)
-            diag = np.arange(V.shape[0])
-            V[diag, diag] += 1e-12
+            self.sqrt_diag = np.sqrt(np.abs(np.diag(V) + 1e-12))      # the Schwarz bounds, as before
+            auxbasis.spherical_complement_add_inplace(V)
+        else:
+            self.sqrt_diag = np.sqrt(np.abs(np.diag(V)))
         self.naux = int(V.shape[0])
-        self.sqrt_diag = np.sqrt(np.abs(np.diag(V)))
         self.timings['metric'] = timer() - t0
         t0 = timer()
-        self._rows = numba.get_num_threads() > 1
-        if self._rows:
+        blocked = self.naux >= int(self.blocked_cholesky_from)
+        self._rows = blocked or numba.get_num_threads() > 1
+        if blocked:
+            V = np.ascontiguousarray(V)
+            info = cho_factor_rows_blocked(V)
+            if info != 0:
+                raise np.linalg.LinAlgError('The Coulomb metric is not positive definite (pivot ' + str(info)
+                                            + ' of the blocked Cholesky factorization).')
+            self._factor, self._lower = V, True
+        elif self._rows:
             # Several threads: the upper factor of the column-major view of V, which leaves the
             # lower factor stored by rows in V's memory (no copy); OpenBLAS factors the upper
             # triangle faster than the lower one on many threads (0.78 s instead of 0.87 s for
@@ -471,20 +526,25 @@ class DensityFit:
         if verbose:
             print('Density fitting: ' + str(self.naux) + ' auxiliary functions; two-center integrals '
                   + format(self.timings['metric'], '.2f') + ' s, Cholesky factorization '
-                  + format(self.timings['cholesky'], '.2f') + ' s.', flush=True)
+                  + ('(blocked) ' if blocked else '') + format(self.timings['cholesky'], '.2f') + ' s.', flush=True)
 
     def schwarz(self, basis):
         """``sqrt(|(ij|ij)|)`` of a basis."""
         return schwarz_factors(basis)
 
-    def make_plan(self, basis, sqrt_ints4c2e_diag=None, shell_groups=None, verbose=True):
-        """Three-center plan of the orbital basis ``basis`` with the auxiliary basis of the whole system."""
+    def make_plan(self, basis, sqrt_ints4c2e_diag=None, shell_groups=None, verbose=True, blocks=False):
+        """Three-center plan of the orbital basis ``basis`` with the auxiliary basis of the whole system; with
+        ``blocks`` (and ``shell_groups``) the Schwarz factors are given, and the matrices of :meth:`gamma` and
+        :meth:`J` taken and returned, as the flat array of the blocks of the groups
+        (:func:`pyfock.Integrals.df_algo12_helpers._flat_layout`)."""
         t0 = timer()
         if sqrt_ints4c2e_diag is None:
+            if blocks:
+                raise ValueError('blocks=True needs the Schwarz factors of the blocks.')
             sqrt_ints4c2e_diag = self.schwarz(basis)
         plan = df12.build_plan(basis, self.auxbasis, sqrt_ints4c2e_diag, self.sqrt_diag, self.threshold_schwarz,
                                self.strict_schwarz, sao=self.sao, max_memory_gb=self.max_memory_ints3c2e,
-                               options=self.multipole_options, shell_groups=shell_groups)
+                               options=self.multipole_options, shell_groups=shell_groups, blocks=blocks)
         self.timings['plans'] += timer() - t0
         if verbose:
             print(plan.summary(), flush=True)
@@ -518,6 +578,178 @@ class DensityFit:
         J = df12.J_from_plan(plan, coeff, out=out)
         self.timings['J'] += timer() - t0
         return J
+
+    def energy(self, gamma, coeff):
+        """Fitted Coulomb energy ``gamma . c / 2`` for the coefficients ``coeff = solve(gamma)``."""
+        return 0.5 * float(np.dot(gamma, coeff))
+
+
+class DensityFitSparse:
+    """
+    :class:`DensityFit` without the dense Coulomb metric: the same fit of the total density in the auxiliary
+    basis of the whole system (the same energy functional and Coulomb matrices), with the metric applied as
+    an operator and the fitting equations solved iteratively.
+
+    * The metric is a sparse near field plus exact multipoles
+      (:class:`pyfock.Integrals.coulomb_metric_sparse.SparseCoulombMetric`): memory proportional to the
+      number of auxiliary functions (about 1000 stored elements, 13 kB, per function for liquid water with
+      def2-universal-jfit: 2.7 GB for 3000 molecules) instead of ``8 naux^2`` bytes (520 GB), no Cholesky
+      factorization (``naux^3 / 3`` operations).
+    * ``c = V^-1 gamma`` by generalized conjugate residuals with a restricted-Schwarz preconditioner on the
+      domains of the subsystems and a coarse space of the subsystem charges, the search directions kept from
+      cycle to cycle (:mod:`pyfock.Integrals.coulomb_metric_solver`): about 30 iterations for the first
+      cycle and 200 for a whole SCF, whatever the size of the system.
+    * With ``sao`` the fit is done in the spherical auxiliary functions themselves (``C V C^T``, positive
+      definite) and not in their Cartesian representation ``P V P`` (singular: :class:`DensityFit` fills
+      its null space with the identity; it used to shift the diagonal by 1e-12, which left pivots of that
+      size next to rounding errors of 1e-13 for 139 water molecules).
+    * The Coulomb energy is the robust functional ``c . gamma - c . V . c / 2``, which is exact to second
+      order in the residual of the equations (:meth:`energy`).
+
+    ``atom_groups`` gives the subsystem of every atom of the molecule (the blocks of the preconditioner;
+    None: one block, which makes the preconditioner the inverse of the metric of the whole system, i.e. a
+    direct solution with the memory of the dense metric). Up to ``direct_below`` auxiliary functions one
+    block is used in any case: for a small system that inverse costs less than the iterations it saves.
+    ``coarse`` adds the coarse space of the charges of the blocks to the solver
+    (:class:`pyfock.Integrals.coulomb_metric_solver.ChargeDeflation`), which keeps the number of iterations
+    from growing with the size of the system; it is left out when its stored far fields would need more than
+    ``coarse_memory`` GB (blocks x atoms x moments; default 16).
+
+    Three-center plans are built with :meth:`make_plan`; with ``blocks=True`` (and ``shell_groups``) the
+    density and Coulomb matrices are the flat arrays of the subsystem blocks
+    (:func:`pyfock.Integrals.df_algo12_helpers._flat_layout`).
+
+    Meant for compact fitting sets (def2-universal-jfit and -jkfit, cc-pVXZ-RIFIT). With diffuse auxiliary
+    functions (aug-cc-pVXZ-RIFIT) the metric is long-ranged: the stored near field covers half of the matrix
+    of 20 water molecules, the solver needs hundreds of iterations or stops with
+    :class:`pyfock.Integrals.coulomb_metric_solver.FitNotConverged` after ``max_iterations`` (600) in one
+    solve; :class:`DensityFit` is the method there.
+    """
+
+    def __init__(self, auxbasis, atom_groups=None, sao=False, threshold_schwarz=1e-9, strict_schwarz=True,
+                 multipole_options=None, max_memory_ints3c2e=None, verbose=True, precision=None,
+                 overlap_radius=None, overlap_lmax=None, tol=None, max_directions=600, direct_below=None,
+                 coarse=True, coarse_memory=None, max_iterations=None):
+        self.auxbasis = auxbasis
+        self.sao = bool(sao)
+        self.threshold_schwarz = float(threshold_schwarz)
+        self.strict_schwarz = bool(strict_schwarz)
+        self.multipole_options = dict(multipole_options or {})
+        self.max_memory_ints3c2e = max_memory_ints3c2e
+        self.timings = {'metric': 0.0, 'cholesky': 0.0, 'plans': 0.0, 'gamma': 0.0, 'solve': 0.0, 'J': 0.0}
+        t0 = timer()
+        self.metric = cms.SparseCoulombMetric(auxbasis, sao=self.sao,
+                                              precision=cms.DEFAULT_PRECISION if precision is None else precision)
+        self.naux = int(self.metric.naux)
+        # the Schwarz bounds of the three-center plan, as DensityFit has them (its diagonal shift included)
+        self.sqrt_diag = np.sqrt(np.abs(self.metric.diag_cart + (1e-12 if self.sao else 0.0)))
+        self.timings['metric'] = timer() - t0
+        t0 = timer()
+        metric = self.metric
+        direct_below = cmsolve.DEFAULT_DIRECT_BELOW if direct_below is None else int(direct_below)
+        if atom_groups is None or metric.n <= direct_below:
+            blocks = np.zeros(metric.natoms, dtype=np.int64)
+        else:
+            # atom of the molecule of every atom of the auxiliary basis
+            atom_groups = np.asarray(atom_groups, dtype=np.int64)
+            first_shell = metric.atom_shells[metric.atom_shell_ptr[:-1]]
+            mol_atom = np.asarray(auxbasis.bfs_atoms, dtype=np.int64)[metric.off[first_shell]]
+            blocks = atom_groups[mol_atom]
+        self.precond = cmsolve.RestrictedSchwarz(
+            metric, blocks,
+            overlap_radius=cmsolve.DEFAULT_OVERLAP_RADIUS if overlap_radius is None else overlap_radius,
+            overlap_lmax=cmsolve.DEFAULT_OVERLAP_LMAX if overlap_lmax is None else overlap_lmax)
+        self.coarse = None
+        self.block_condition = None      # largest condition number of the metric of a block (with coarse)
+        coarse_description = ''
+        if coarse and self.precond.nblocks > 1:
+            space = cmsolve.ChargeDeflation(
+                metric, self.precond,
+                max_memory_gb=cmsolve.DEFAULT_COARSE_MEMORY if coarse_memory is None else coarse_memory)
+            coarse_description = ', ' + space.describe()
+            self.block_condition = space.block_condition
+            if space.ok:
+                self.coarse = space
+            if self.block_condition is not None and self.block_condition > cmsolve.ILL_CONDITIONED:
+                coarse_description += (
+                    '. WARNING: the metric of a block has the condition number '
+                    + format(self.block_condition, '.1e') + ', beyond what the iterative fit handles reliably ('
+                    + format(cmsolve.ILL_CONDITIONED, '.0e') + '); use spherical auxiliary functions (sao) or the '
+                    'dense fit')
+        self.solver = cmsolve.MetricSolver(
+            metric.matvec, self.precond.apply, metric.n, tol=cmsolve.DEFAULT_TOLERANCE if tol is None else tol,
+            max_directions=max_directions, coarse=self.coarse,
+            max_iterations=cmsolve.DEFAULT_MAX_ITERATIONS if max_iterations is None else int(max_iterations))
+        self.timings['cholesky'] = timer() - t0          # the setup of the preconditioner
+        self._correction = 0.0
+        if verbose:
+            print('Density fitting (iterative): ' + metric.describe() + ', ' + format(self.timings['metric'], '.2f')
+                  + ' s; ' + self.precond.describe() + coarse_description + ', '
+                  + format(self.timings['cholesky'], '.2f') + ' s.', flush=True)
+
+    def schwarz(self, basis):
+        """``sqrt(|(ij|ij)|)`` of a basis."""
+        return schwarz_factors(basis)
+
+    def make_plan(self, basis, sqrt_ints4c2e_diag=None, shell_groups=None, verbose=True, blocks=False):
+        """Three-center plan of the orbital basis ``basis`` with the auxiliary basis of the whole system (see
+        :func:`pyfock.Integrals.df_algo12_helpers.build_plan`); with ``blocks`` the Schwarz factors are given,
+        and the matrices of :meth:`gamma` and :meth:`J` taken and returned, as the blocks of ``shell_groups``."""
+        t0 = timer()
+        if sqrt_ints4c2e_diag is None:
+            if blocks:
+                raise ValueError('blocks=True needs the Schwarz factors of the blocks.')
+            sqrt_ints4c2e_diag = self.schwarz(basis)
+        plan = df12.build_plan(basis, self.auxbasis, sqrt_ints4c2e_diag, self.sqrt_diag, self.threshold_schwarz,
+                               self.strict_schwarz, sao=self.sao, max_memory_gb=self.max_memory_ints3c2e,
+                               options=self.multipole_options, shell_groups=shell_groups, blocks=blocks)
+        self.timings['plans'] += timer() - t0
+        if verbose:
+            print(plan.summary(), flush=True)
+        return plan
+
+    def gamma(self, plan, dmat):
+        t0 = timer()
+        g = df12.gamma_from_plan(plan, dmat)
+        self.timings['gamma'] += timer() - t0
+        return g
+
+    def solve(self, gamma):
+        """Fitting coefficients (over the Cartesian auxiliary functions, as the three-center passes use them)
+        with ``|gamma - V c|`` below the tolerance of the solver."""
+        t0 = timer()
+        g = self.metric.to_work(gamma)
+        x, r = self.solver.solve(g)
+        # c . gamma - c.V.c / 2 = c . gamma / 2 + c . r / 2 with the residual r = gamma - V c
+        self._correction = 0.5 * float(np.dot(x, r))
+        c = self.metric.to_cart(x)
+        self.timings['solve'] += timer() - t0
+        return c
+
+    def energy(self, gamma, coeff):
+        """Fitted Coulomb energy of the coefficients of the last :meth:`solve`: the robust functional
+        ``c . gamma - c . V . c / 2`` (``gamma . c / 2`` plus half the overlap of ``c`` with the residual)."""
+        return 0.5 * float(np.dot(gamma, coeff)) + self._correction
+
+    def J(self, plan, coeff, out=None):
+        t0 = timer()
+        J = df12.J_from_plan(plan, coeff, out=out)
+        self.timings['J'] += timer() - t0
+        return J
+
+    def solver_summary(self):
+        s = self.solver
+        m = self.metric
+        return ('Fitting equations: ' + str(sum(s.iterations)) + ' iterations in ' + str(len(s.iterations))
+                + ' solves (' + ', '.join(str(i) for i in s.iterations) + '), ' + str(s.n_matvec)
+                + ' applications of the metric (near field ' + format(m.timings['matvec_near'], '.2f')
+                + ' s, multipoles ' + format(m.timings['matvec_far'], '.2f') + ' s), preconditioner '
+                + format(self.precond.timings['apply'], '.2f') + ' s, '
+                + ('' if self.coarse is None else 'coarse space ' + format(self.coarse.timings['apply'], '.2f')
+                   + ' s, ')
+                + 'orthogonalization '
+                + format(s.timings['orthogonalization'] + s.timings['projection'], '.2f') + ' s; '
+                + str(s.m) + ' directions kept')
 
 
 # ---------------------------------------------------------------------------------------
@@ -659,7 +891,7 @@ def harris_energy(mol, basis, dmat, coords, weights, xc, auxbasis=None, df=None,
         gamma = df.gamma(dfplan, D)
         coeff = df.solve(gamma)
         J = df.J(dfplan, coeff)
-        EJ = 0.5 * float(np.dot(gamma, coeff))
+        EJ = df.energy(gamma, coeff)
         if own_timings is not None:
             df.timings.update(own_timings)
     else:
