@@ -571,7 +571,7 @@ PBE with LC94, def2-SVP (Cartesian functions) with def2-universal-jfit, level-3 
 cache; building `Mol` and `Basis` (the same for all methods) is not included. Kohn-Sham DFT is `DFT`
 with its defaults (DF_algo=12, XC_algo=3). Memory is the peak resident set size of the process.
 One calculation at a time; `benchmarks_tests/benchmark_FDE_sDFT.py` runs one such calculation
-(the water clusters are in `benchmarks_tests/FINAL_Benchmarks_for_paper/Structures`, the solvated
+(the water clusters are in `benchmarks_tests/structures`, the solvated
 caffeine in `benchmarks_tests/Caffeine_in_*_H2O.xyz`).
 
 ### 7.1 sDFT of water clusters
