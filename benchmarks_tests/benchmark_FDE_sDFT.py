@@ -17,7 +17,7 @@ def2-universal-jkfit functions on its atoms (--xc-env gives the environment anot
 sDFT does the same for every subsystem (--xc TPSS, R2SCAN, PBE0, B3LYP also work there).
 
 STRUCTURE is an xyz file or the name of one in benchmarks_tests/ or in
-benchmarks_tests/FINAL_Benchmarks_for_paper/Structures/ (water_cluster_N, N = 1 ... 139).
+benchmarks_tests/structures/ (water_cluster_N, N = 1 ... 139).
 For `fde` the first --active atoms are the active subsystem and the rest the environment;
 --fat N allows up to N freeze-and-thaw cycles; --env-sdft takes the frozen density of the
 environment from an sDFT calculation of the environment alone (its time is included).
@@ -65,7 +65,7 @@ def basis_of(mol, name):
 
 
 path = next((p for p in (Path(args.structure), HERE / (args.structure + '.xyz'),
-                         HERE / 'FINAL_Benchmarks_for_paper' / 'Structures' / (args.structure + '.xyz'))
+                         HERE / 'structures' / (args.structure + '.xyz'))
              if p.is_file()), None)
 if path is None:
     sys.exit('structure not found: ' + args.structure)

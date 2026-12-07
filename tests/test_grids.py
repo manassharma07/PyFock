@@ -303,7 +303,7 @@ def test_ecp_atoms_are_gridded_as_their_element():
     assert np.array_equal(grid.coords, reference.coords) and np.array_equal(grid.weights, reference.weights)
 
 
-WATER_CLUSTERS = ROOT / "benchmarks_tests" / "FINAL_Benchmarks_for_paper" / "Structures"
+WATER_CLUSTERS = ROOT / "benchmarks_tests" / "structures"
 
 
 @pytest.mark.parametrize("name, natoms", [("h2o", 3), ("water_cluster_5", 15), ("water_cluster_20", 60)])
