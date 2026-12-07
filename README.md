@@ -983,6 +983,8 @@ If you use PyFock in your research, please cite:
 ```
 [Journal Article Link](https://pubs.acs.org/jpcafh/article/doi/10.1021/acs.jpca.6c03727/5298372/PyFock-A-Just-In-Time-Compiled-Gaussian-Basis-DFT)
 
+The benchmark inputs, outputs and figures of the paper are archived on Zenodo: [10.5281/zenodo.24948076](https://doi.org/10.5281/zenodo.24948076).
+
 **PyPI Package**: [https://pypi.org/project/pyfock/](https://pypi.org/project/pyfock/)
 
 ## Contact
