@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "(H2O)2 / subsystem DFT / PBE + LC94 / def2-SVP / SAO",
+    "description": "Subsystem DFT in spherical AOs.",
+    "requires": ["cupy"],
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+CHECKS = [
+    {"name": "Subsystem DFT converged", "match": r"converged after \d+ cycles", "kind": "text"},
+    {"name": "Kinetic energy", "match": r"^Kinetic energy \(all subsystems\)\s+" + NUMBER, "tol": 1.0e-5},
+    {
+        "name": "Electron-nuclear attraction",
+        "match": r"^Electron-nuclear attraction\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {"name": "Coulomb energy", "match": r"^Coulomb energy\s+" + NUMBER, "tol": 1.0e-5},
+    {
+        "name": "Exchange-correlation energy",
+        "match": r"^Exchange-correlation \(total density\)\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {
+        "name": "Non-additive kinetic energy",
+        "match": r"^Non-additive kinetic energy\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {"name": "Total energy", "match": r"^Total energy\s+" + NUMBER, "tol": 1.0e-7},
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

@@ -13,7 +13,7 @@ PyFock Python Program for Quantum Chemistry Simulations
 
 ======================================================================
 
-Version:  0.1.5
+Version:  0.2.7
 Citation: M. Sharma and M. Sierka, PyFock: A Just-In-Time Compiled 
 Gaussian Basis DFT Python Code for CPU and GPU Architectures
 
@@ -105,12 +105,11 @@ Number of basis functions or Cartesian atomic orbitals (6d, 10f, 15g and so on):
 
 
 ============= System Information =============
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
 Operating System: Darwin 24.6.0
 System Type: 64bit
-CPU Model: Error getting CPU model: Command '['sysctl', '-n', 'machdep.cpu.brand_string']' returned non-zero exit status 1.
+CPU Model: Apple M4
 Number of Cores: 10
-Number of Threads: Unavailable
+Number of Threads: 10
 Memory (GB): 16.0
 
 ======================================================================
@@ -123,8 +122,6 @@ Running DFT using 4 threads for Numba.
 Spherical Atomic Orbitals (5d, 7f, 10g...) are being used!
 
 
-Currently, when using SAOs, the Schwarz screening threshold is recommended to be 1e-11 or smaller for correct results. 
-Setting it to 1e-11.
 
 
 Number of Spherical atomic orbitals (5d, 7f, 10g and so on):  34
@@ -134,18 +131,26 @@ Calculating one electron integrals...
 
 Core H size in GB  0.0
 done!
-Time taken 0.11 seconds.
+Time taken 0.12 seconds.
+
+
+Initial guess: SANO (superposition of atomic natural-orbital densities)
+  Spherically averaged atomic densities from the ANO-RCC-MB natural orbitals for C, H, projected onto the calculation basis and renormalized.
+  Electrons in the guess density: 10.0000 of 10 (the calculation basis represents 99.95% of the atomic natural orbitals)
+  Time taken: 0.017 seconds.
+  References for the SANO initial guess (please cite):
+   [1] J. Almlöf, K. Faegri Jr., K. Korsell, "Principles for a direct SCF approach to LCAO-MO ab-initio calculations", J. Comput. Chem. 3, 385 (1982). doi:10.1002/jcc.540030314
+   [2] J. H. Van Lenthe, R. Zwaans, H. J. J. Van Dam, M. F. Guest, "Starting SCF calculations by superposition of atomic densities", J. Comput. Chem. 27, 926 (2006). doi:10.1002/jcc.20393
+   [3] P.-O. Widmark, P.-Å. Malmqvist, B. O. Roos, "Density matrix averaged atomic natural orbital (ANO) basis sets for correlated molecular wave functions", Theor. Chim. Acta 77, 291 (1990). doi:10.1007/BF01120130
+   [4] B. O. Roos, R. Lindh, P.-Å. Malmqvist, V. Veryazov, P.-O. Widmark, "Main group atoms and dimers studied with a new relativistic ANO basis set", J. Phys. Chem. A 108, 2851 (2004). doi:10.1021/jp031064+
 
 
 
 User requested to use Obara-Saika Algorithm for the evaluation of ERIs
 
 
-Performing Schwarz screening...
-Threshold  1e-11
-Time taken to evaluate the "diagonal" of 4c2e ERI tensor:  0.01
-Time taken to evaluate the square roots needed:  0.0
-Total time taken for Schwarz screening:  0.01
+Shell pairs and Schwarz factors of the four-center integrals (Obara-Saika scheme)...
+171 of 171 shell pairs kept, screening threshold 1.0e-11; time taken: 0.03 seconds.
 
 
 ------------------------------------------------------
@@ -157,27 +162,24 @@ Generating grids...
 
 
 Grids level:  3
-Using PySCF to generate the DFT grids.
+Grids: Treutler-Ahlrichs radial + Lebedev angular grids, region-wise angular pruning, Becke partitioning with Treutler atomic-size adjustment (CPU); level 3; (n_rad, n_ang) per element: C (75, 302), H (50, 302); 53350 points.
 done!
-Time taken 0.04 seconds.
+Time taken 0.02 seconds.
 
 
 Pruning generated grids by rho...
 
 
 done!
-Time taken 0.02 seconds.
+Time taken 0.03 seconds.
 
 
-Deleted 6762 grid points.
+Deleted 6760 grid points.
 
 No. of supplied/generated grid points (after pruning):  46590
 Size (in GB) for storing the coordinates of grid:       0.001
 Size (in GB) for storing the weights of grid:           0.0
 Size (in GB) for storing the density at gridpoints:     0.0
-
-Sorting grids ....
-done!
 
 Will use batching to evaluate the XC term for memory efficiency.
 Batch size:  5000
@@ -195,7 +197,7 @@ You have asked to save the values of significant basis functions on grid points 
 Please note: This will require addtional memory that is approximately: 0.0 GB
 Calculating the value of significantly contributing basis functions (atomic orbitals)...
 done!
-Time taken 0.02 seconds.
+Time taken 0.01 seconds.
 
 
 
@@ -214,14 +216,14 @@ J. P. Perdew and A. Zunger, Phys. Rev. B 23, 5048 (1981) [modified parameterisat
 Calculating four centered two electron integrals (ERIs)...
 
 
-Cumulative time taken to evaluate Coulomb matrix: 12.66 seconds.
+Cumulative time taken to evaluate Coulomb matrix: 0.05 seconds.
 
 
 
 
 
 XC algo 2
-Number of electrons:  9.995099629356703
+Number of electrons:  10.000039241570938
 
 
 
@@ -230,42 +232,42 @@ Number of electrons:  9.995099629356703
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.1960292133106
+Electron-Nuclear Energy         -119.2448438917828
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    40.4777097772370
-Coulomb Energy                    31.7772500364452
-Exchange-Correlation Energy       -6.3550242221886
+Kinetic Energy                    40.5023618087217
+Coulomb Energy                    31.8007201956420
+Exchange-Correlation Energy       -6.3585883583056
 --------------------------------------------------
-Total Energy                     -39.8565657318764
+Total Energy                     -39.8608223557840
 --------------------------------------------------
 
 
 
-Energy difference :  39.85656573187639
+Energy difference :  39.86082235578403
 
 
-HOMO-LUMO gap: 0.4533329292220313 au
-HOMO-LUMO gap: 12.336 eV
+HOMO-LUMO gap: 0.45263176142043765 au
+HOMO-LUMO gap: 12.317 eV
 
 
-Time taken for the previous iteration: 12.7 seconds 
+Time taken for the previous iteration: 0.07 seconds 
 
 
 
-Density matrix difference norm:  1.8246205042716237 
+Density matrix difference norm:  1.810501585936899 
 
 
 Calculating four centered two electron integrals (ERIs)...
 
 
-Cumulative time taken to evaluate Coulomb matrix difference: 12.67 seconds.
+Cumulative time taken to evaluate Coulomb matrix difference: 0.06 seconds.
 
 
 
 
 
 XC algo 2
-Number of electrons:  10.000021363843654
+Number of electrons:  10.000021385295222
 
 
 
@@ -274,42 +276,42 @@ Number of electrons:  10.000021363843654
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -121.3762646750543
+Electron-Nuclear Energy         -121.3631331218258
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    40.4856548273417
-Coulomb Energy                    34.0300912547871
-Exchange-Correlation Energy       -6.6026702533455
+Kinetic Energy                    40.4796721365247
+Coulomb Energy                    34.0212888991404
+Exchange-Correlation Energy       -6.6015645335035
 --------------------------------------------------
-Total Energy                     -40.0236609563304
+Total Energy                     -40.0242087297236
 --------------------------------------------------
 
 
 
-Energy difference :  0.1670952244539663
+Energy difference :  0.16338637393956645
 
 
-HOMO-LUMO gap: 0.35590252408034584 au
-HOMO-LUMO gap: 9.685 eV
+HOMO-LUMO gap: 0.35642017770051754 au
+HOMO-LUMO gap: 9.699 eV
 
 
-Time taken for the previous iteration: 0.05 seconds 
+Time taken for the previous iteration: 0.03 seconds 
 
 
 
-Density matrix difference norm:  0.7822004103546581 
+Density matrix difference norm:  0.7737656534081386 
 
 
 Calculating four centered two electron integrals (ERIs)...
 
 
-Cumulative time taken to evaluate Coulomb matrix difference: 12.69 seconds.
+Cumulative time taken to evaluate Coulomb matrix difference: 0.06 seconds.
 
 
 
 
 
 XC algo 2
-Number of electrons:  10.000026365938922
+Number of electrons:  10.000026343453404
 
 
 
@@ -318,42 +320,42 @@ Number of electrons:  10.000026365938922
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -116.8335494536967
+Electron-Nuclear Energy         -116.8661447167113
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    38.6481062557186
-Coulomb Energy                    31.0244030677103
-Exchange-Correlation Energy       -6.2655591674133
+Kinetic Energy                    38.6604551961733
+Coulomb Energy                    31.0449871869346
+Exchange-Correlation Energy       -6.2678277758013
 --------------------------------------------------
-Total Energy                     -39.9870714077404
+Total Energy                     -39.9890022194641
 --------------------------------------------------
 
 
 
-Energy difference :  0.036589548589908816
+Energy difference :  0.03520651025949917
 
 
-HOMO-LUMO gap: 0.39869535725205096 au
-HOMO-LUMO gap: 10.849 eV
+HOMO-LUMO gap: 0.3986757610233487 au
+HOMO-LUMO gap: 10.848 eV
 
 
-Time taken for the previous iteration: 0.05 seconds 
+Time taken for the previous iteration: 0.02 seconds 
 
 
 
-Density matrix difference norm:  0.45871147388848893 
+Density matrix difference norm:  0.4527611186809377 
 
 
 Calculating four centered two electron integrals (ERIs)...
 
 
-Cumulative time taken to evaluate Coulomb matrix difference: 12.7 seconds.
+Cumulative time taken to evaluate Coulomb matrix difference: 0.06 seconds.
 
 
 
 
 
 XC algo 2
-Number of electrons:  10.000024640615605
+Number of electrons:  10.000024639088922
 
 
 
@@ -362,42 +364,42 @@ Number of electrons:  10.000024640615605
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4894500640674
+Electron-Nuclear Energy         -119.4892894048273
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.7045177797648
-Coulomb Energy                    32.7312673684314
-Exchange-Correlation Energy       -6.4521148039058
+Kinetic Energy                    39.7044818732734
+Coulomb Energy                    32.7311267249392
+Exchange-Correlation Energy       -6.4520990480255
 --------------------------------------------------
-Total Energy                     -40.0662518298365
+Total Energy                     -40.0662519646997
 --------------------------------------------------
 
 
 
-Energy difference :  0.07918042209603726
+Energy difference :  0.07724974523556227
 
 
-HOMO-LUMO gap: 0.39825326559532054 au
+HOMO-LUMO gap: 0.3982518981265979 au
 HOMO-LUMO gap: 10.837 eV
 
 
-Time taken for the previous iteration: 0.05 seconds 
+Time taken for the previous iteration: 0.02 seconds 
 
 
 
-Density matrix difference norm:  0.007665703294297151 
+Density matrix difference norm:  0.007514984277009889 
 
 
 Calculating four centered two electron integrals (ERIs)...
 
 
-Cumulative time taken to evaluate Coulomb matrix difference: 12.73 seconds.
+Cumulative time taken to evaluate Coulomb matrix difference: 0.07 seconds.
 
 
 
 
 
 XC algo 2
-Number of electrons:  10.000024512767656
+Number of electrons:  10.000024512695896
 
 
 
@@ -406,42 +408,42 @@ Number of electrons:  10.000024512767656
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4776853622250
+Electron-Nuclear Energy         -119.4776406302524
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.7008378702733
-Coulomb Energy                    32.7224881755933
-Exchange-Correlation Energy       -6.4514260296875
+Kinetic Energy                    39.7008195122078
+Coulomb Energy                    32.7224585693069
+Exchange-Correlation Energy       -6.4514228008311
 --------------------------------------------------
-Total Energy                     -40.0662574561054
+Total Energy                     -40.0662574596281
 --------------------------------------------------
 
 
 
-Energy difference :  5.626268894332043e-06
+Energy difference :  5.494928458915638e-06
 
 
-HOMO-LUMO gap: 0.3981294536772845 au
+HOMO-LUMO gap: 0.39812966274147077 au
 HOMO-LUMO gap: 10.834 eV
 
 
-Time taken for the previous iteration: 0.05 seconds 
+Time taken for the previous iteration: 0.03 seconds 
 
 
 
-Density matrix difference norm:  0.0007622676431207069 
+Density matrix difference norm:  0.0007499648479107435 
 
 
 Calculating four centered two electron integrals (ERIs)...
 
 
-Cumulative time taken to evaluate Coulomb matrix difference: 12.75 seconds.
+Cumulative time taken to evaluate Coulomb matrix difference: 0.07 seconds.
 
 
 
 
 
 XC algo 2
-Number of electrons:  10.000024517361823
+Number of electrons:  10.000024517348894
 
 
 
@@ -450,42 +452,42 @@ Number of electrons:  10.000024517361823
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4741282510669
+Electron-Nuclear Energy         -119.4741378429605
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.6993181008312
-Coulomb Energy                    32.7201641794393
-Exchange-Correlation Energy       -6.4511395146889
+Kinetic Energy                    39.6993222017991
+Coulomb Energy                    32.7201703755852
+Exchange-Correlation Energy       -6.4511402199321
 --------------------------------------------------
-Total Energy                     -40.0662575955446
+Total Energy                     -40.0662575955678
 --------------------------------------------------
 
 
 
-Energy difference :  1.3943925125659007e-07
+Energy difference :  1.35939657752715e-07
 
 
-HOMO-LUMO gap: 0.39813081196914185 au
+HOMO-LUMO gap: 0.3981308620131614 au
 HOMO-LUMO gap: 10.834 eV
 
 
-Time taken for the previous iteration: 0.05 seconds 
+Time taken for the previous iteration: 0.02 seconds 
 
 
 
-Density matrix difference norm:  2.7935963086089712e-05 
+Density matrix difference norm:  2.880531089594768e-05 
 
 
 Calculating four centered two electron integrals (ERIs)...
 
 
-Cumulative time taken to evaluate Coulomb matrix difference: 12.77 seconds.
+Cumulative time taken to evaluate Coulomb matrix difference: 0.07 seconds.
 
 
 
 
 
 XC algo 2
-Number of electrons:  10.00002451691533
+Number of electrons:  10.00002451691659
 
 
 
@@ -494,89 +496,40 @@ Number of electrons:  10.00002451691533
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4740294931651
+Electron-Nuclear Energy         -119.4740303942390
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.6992780727203
-Coulomb Energy                    32.7201009142360
-Exchange-Correlation Energy       -6.4511349794532
+Kinetic Energy                    39.6992784469910
+Coulomb Energy                    32.7201014994803
+Exchange-Correlation Energy       -6.4511350379416
 --------------------------------------------------
-Total Energy                     -40.0662575957214
+Total Energy                     -40.0662575957687
 --------------------------------------------------
 
 
 
-Energy difference :  1.7674750552032492e-10
+Energy difference :  2.0096280195502914e-10
 
 SCF Converged after 7 iterations!
 
 -------------------------------------
-Total Energy =  -40.066257595721375
+Total Energy =  -40.06625759576874
 -------------------------------------
 
 
 
-Time taken : 13.27 seconds.
+Time taken : 0.48 seconds.
 
 
 
 -------------------------------------------------------------
 Profiling (Wall times in seconds)
 -------------------------------------------------------------
-Preprocessing                           0.05
-DIIS                                    0.02
-KS matrix diagonalization               0.03
-One electron Integrals (S, T, Vnuc)     0.11
-Coulomb Integrals (4c2e)                12.76
-Grids construction                      0.04
+Preprocessing                           0.07
+DIIS                                    0.01
+KS matrix diagonalization               0.02
+One electron Integrals (S, T, Vnuc)     0.12
+Coulomb Integrals (4c2e)                0.05
+Grids construction                      0.02
 Exchange-Correlation Term               0.14
-Misc.                                   0.13
-Complete SCF                            13.27
-
-
-******** <class 'pyscf.dft.rks.RKS'> ********
-method = RKS
-initial guess = minao
-damping factor = 0
-level_shift factor = 0
-DIIS = <class 'pyscf.scf.diis.CDIIS'>
-diis_start_cycle = 1
-diis_space = 8
-diis_damp = 0
-SCF conv_tol = 1e-07
-SCF conv_tol_grad = None
-SCF max_cycles = 35
-direct_scf = False
-chkfile to save SCF result = /var/folders/2v/15wx3xrs0tj4bz4kdgj4gfwh0000gn/T/tmp5jtsz8om
-max_memory 5000 MB (current use 0 MB)
-XC library pyscf.dft.libxc version 7.0.0
-    S. Lehtola, C. Steigemann, M. J.T. Oliveira, and M. A.L. Marques.,  SoftwareX 7, 1–5 (2018)
-XC functionals = 1,10
-    P. A. M. Dirac.,  Math. Proc. Cambridge Philos. Soc. 26, 376 (1930)
-    F. Bloch.,  Z. Phys. 57, 545 (1929)
-    J. P. Perdew and A. Zunger.,  Phys. Rev. B 23, 5048 (1981)
-small_rho_cutoff = 1e-07
-Set gradient conv threshold to 0.000316228
-init E= -39.8565657322948
-  HOMO = -0.432878366448364  LUMO = 0.0204545628143449
-cycle= 1 E= -40.0236609573443  delta_E= -0.167  |g|= 0.391  |ddm|= 1.82
-  HOMO = -0.263461710338304  LUMO = 0.0877641997587756
-cycle= 2 E= -39.970766560647  delta_E= 0.0529  |g|= 0.583  |ddm|= 0.83
-  HOMO = -0.34256553173864  LUMO = 0.056331396807473
-cycle= 3 E= -40.0662511918561  delta_E= -0.0955  |g|= 0.0043  |ddm|= 0.508
-  HOMO = -0.342784677738823  LUMO = 0.0553612981075728
-cycle= 4 E= -40.0662575546446  delta_E= -6.36e-06  |g|= 0.000413  |ddm|= 0.00909
-  HOMO = -0.3428481434556  LUMO = 0.0552744018194108
-cycle= 5 E= -40.0662575963007  delta_E= -4.17e-08  |g|= 3.4e-05  |ddm|= 0.000308
-  HOMO = -0.342877539330976  LUMO = 0.0552578922060924
-Extra cycle  E= -40.0662575963324  delta_E= -3.17e-11  |g|= 3.88e-05  |ddm|= 7.18e-05
-converged SCF energy = -40.0662575963324
-
-PySCF comparison values
-PySCF basis functions = 34
-PySCF grid points = 47696
-PySCF one-electron energy = -79.7748742242017
-PySCF nuclear repulsion energy = 13.439527889904605
-PySCF Coulomb energy = 32.720239832784756
-PySCF exchange-correlation energy = -6.451151094820077
-PySCF total energy = -40.06625759633241
-delta E (PyFock - PySCF) = 6.110383310442558e-10
+Misc.                                   0.06
+Complete SCF                            0.48

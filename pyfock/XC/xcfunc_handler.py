@@ -306,7 +306,7 @@ _ALIAS_TO_IDS = {
     "SPZ":      [1,   9],     # LDA_X         + LDA_C_PZ
     "SPZMOD":   [1,   10],    # LDA_X         + LDA_C_PZ_MOD
     "SPW":      [1,  12],     # LDA_X         + LDA_C_PW
-    "SPWMOD":      [1,  12],     # LDA_X         + LDA_C_PW
+    "SPWMOD":   [1,  13],     # LDA_X         + LDA_C_PW_MOD
     "R2SCAN":   [497, 498],   # MGGA_X_R2SCAN   + MGGA_C_R2SCAN
     "TPSS":     [202, 231],   # MGGA_X_TPSS     + MGGA_C_TPSS
     "TASK":     [707, 7],        # MGGA_X_TASK  + LDA_C_VWN  

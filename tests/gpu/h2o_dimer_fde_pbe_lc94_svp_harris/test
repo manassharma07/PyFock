@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "(H2O)2 / FDE freeze-and-thaw / PBE + LC94 / def2-SVP / Harris energy",
+    "description": "Freeze-and-thaw FDE followed by the Harris energy of the whole dimer.",
+    "requires": ["cupy"],
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+CHECKS = [
+    {"name": "Freeze-and-thaw converged", "match": r"Freeze-and-thaw cycles converged", "kind": "text"},
+    {"name": "Kinetic energy", "match": r"^Kinetic energy \(both subsystems\)\s+" + NUMBER, "tol": 1.0e-5},
+    {
+        "name": "Electron-nuclear attraction",
+        "match": r"^Electron-nuclear attraction\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {"name": "Coulomb energy", "match": r"^Coulomb energy\s+" + NUMBER, "tol": 1.0e-5},
+    {
+        "name": "XC energy, active subsystem",
+        "match": r"^Exchange-correlation, active subsystem\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {
+        "name": "XC energy, environment",
+        "match": r"^Exchange-correlation, environment\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {
+        "name": "Non-additive XC energy",
+        "match": r"^Non-additive exchange-correlation\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {
+        "name": "Non-additive kinetic energy",
+        "match": r"^Non-additive kinetic energy\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {"name": "Total energy", "match": r"^Total energy\s+" + NUMBER, "tol": 1.0e-7},
+    {"name": "Harris energy", "match": r"^Harris energy of the final densities\s+" + NUMBER, "tol": 1.0e-7},
+    # The Harris energy approximates the Kohn-Sham energy of the whole dimer: 0.35 mHa below it,
+    # while the FDE energy is 5.1 mHa above. PySCF: tests/pyscf_references/h2o_dimer_pbe_cao_svp.py
+    {
+        "name": "Harris energy (Kohn-Sham, PySCF)",
+        "match": r"^Harris energy of the final densities\s+" + NUMBER,
+        "value": -152.5264527451,
+        "tol": 5.0e-4,
+    },
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

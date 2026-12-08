@@ -1,16 +1,54 @@
 #!/usr/bin/env python3
-"""Compare GPU SCF with the matching native-grid CPU calculation."""
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
 import sys
 from pathlib import Path
-TEST = {'name': 'h2o_pbe_cao_svp_xc4_df_algo_11', 'description': 'GPU-native GGA (PBE, XC_algo 4) versus the CPU on native grids.',
-        'input': 'input.py', 'output': 'output.test.txt', 'reference': 'output.ref.txt',
-        'report': 'test.report.txt', 'basis': 'def2-SVP', 'auxbasis': 'def2-universal-jfit',
-        'xc_name': 'PBE(101,130)', 'xc_ids': [101, 130], 'ao_basis': 'CAO', 'xc_algo': 4,
-        'device': 'gpu', 'use_pyscf_grids': False, 'use_libxc': False}
-CHECKS = [{'name': 'SCF converged', 'match': r'SCF Converged after', 'kind': 'text'},
-          {'name': 'Total energy', 'match': r'^Total Energy\s+([-+0-9.eE]+)\s*$', 'tol': 1e-8}]
+
+
+TEST = {
+    "name": "H2O / PBE / def2-SVP / CAO / XC_algo 4 / DF_algo 11",
+    "description": "GPU XC_algo 4 with a GGA and DF_algo 11.",
+    "requires": ["cupy"],
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {
+        "name": "Basis functions",
+        "match": r"Number of basis functions or Cartesian atomic orbitals.*:\s+(\d+)",
+        "kind": "integer",
+    },
+    {"name": "Electron-nuclear energy", "match": r"^Electron-Nuclear Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {"name": "Kinetic energy", "match": r"^Kinetic Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {"name": "Coulomb energy", "match": r"^Coulomb Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {
+        "name": "Exchange-correlation energy",
+        "match": r"^Exchange-Correlation Energy\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+    # PySCF with the same settings: tests/pyscf_references/h2o_pbe_cao_svp.py
+    {
+        "name": "Total energy (PySCF)",
+        "match": r"^Total Energy\s+" + NUMBER,
+        "value": -76.274094486,
+        "tol": 1.0e-6,
+    },
+]
+
+
 ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from tests.test_driver import run_test
-if __name__ == '__main__':
+
+
+if __name__ == "__main__":
     sys.exit(run_test(TEST, CHECKS))

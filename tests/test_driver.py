@@ -1,6 +1,13 @@
-"""Small TURBOTEST-style executor used by each directory's local test script."""
+"""Small TURBOTEST-style executor used by each directory's local test script.
+
+A check compares one number taken from the new output (``output.test.txt``) with
+either the same number in the saved reference output (``output.ref.txt``) or,
+when the check has a ``"value"`` entry, with that fixed number (for example a
+PySCF result computed once with the script named in the check's comment).
+"""
 
 import argparse
+import importlib.util
 import os
 import re
 import shutil
@@ -10,14 +17,14 @@ from pathlib import Path
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_NCORES = 4
 
 
 def _arguments(defaults):
     parser = argparse.ArgumentParser(
         description="Run input.py, create output.test.txt, and compare selected values."
     )
-    parser.add_argument("--with-pyscf", action="store_true")
-    parser.add_argument("--ncores", type=int)
+    parser.add_argument("--ncores", type=int, default=DEFAULT_NCORES)
     parser.add_argument("--output", default=defaults.get("output", "output.test.txt"))
     parser.add_argument("--report", default=defaults.get("report", "test.report.txt"))
     parser.add_argument(
@@ -29,18 +36,16 @@ def _arguments(defaults):
 
 def _environment(ncores):
     env = os.environ.copy()
-    if ncores is not None:
-        if ncores < 1:
-            raise ValueError("ncores must be at least one")
-        env["PYFOCK_TEST_NCORES"] = str(ncores)
-        for variable in (
-            "OMP_NUM_THREADS",
-            "OPENBLAS_NUM_THREADS",
-            "MKL_NUM_THREADS",
-            "VECLIB_MAXIMUM_THREADS",
-            "NUMEXPR_NUM_THREADS",
-        ):
-            env[variable] = str(ncores)
+    if ncores < 1:
+        raise ValueError("ncores must be at least one")
+    for variable in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        env[variable] = str(ncores)
     # PyFock prints a Unicode logo; the child writes to a UTF-8 file, not a console.
     env.setdefault("PYTHONIOENCODING", "utf-8")
     previous = env.get("PYTHONPATH")
@@ -50,11 +55,9 @@ def _environment(ncores):
     return env
 
 
-def _active_checks(checks, with_pyscf):
+def _missing_modules(test):
     return [
-        check
-        for check in checks
-        if check.get("when", "always") == "always" or with_pyscf
+        name for name in test.get("requires", []) if importlib.util.find_spec(name) is None
     ]
 
 
@@ -65,7 +68,7 @@ def _extract(text, check):
     match = matches[-1] if check.get("occurrence", "last") == "last" else matches[0]
     if check.get("kind") == "text":
         return "found"
-    raw_value = match.group(1)
+    raw_value = match.group(check.get("group", 1))
     if check.get("kind") == "integer":
         return int(raw_value)
     return float(raw_value)
@@ -88,7 +91,10 @@ def _render_report(test, checks, reference_text, output_text, command):
     passed = True
     for check in checks:
         try:
-            reference_value = _extract(reference_text, check)
+            if "value" in check:
+                reference_value = check["value"]
+            else:
+                reference_value = _extract(reference_text, check)
             output_value = _extract(output_text, check)
             if check.get("kind") == "text":
                 difference = "-"
@@ -150,11 +156,17 @@ def run_test(TEST, CHECKS):
     output_path = case_path(args.output)
     reference_path = case_path(args.reference)
     report_path = case_path(args.report)
-    input_name = TEST.get("input", "input.py")
-    command = [sys.executable, input_name]
-    if args.with_pyscf:
-        command.append("--with-pyscf")
 
+    missing = _missing_modules(TEST)
+    if missing:
+        report = "TEST: {}\nSKIPPED: needs the Python module(s) {}\n".format(
+            TEST["name"], ", ".join(missing)
+        )
+        report_path.write_text(report, encoding="utf-8")
+        print(report, end="")
+        return 0
+
+    command = [sys.executable, TEST.get("input", "input.py")]
     with output_path.open("w", encoding="utf-8") as output_handle:
         completed = subprocess.run(
             command,
@@ -165,7 +177,6 @@ def run_test(TEST, CHECKS):
             check=False,
         )
 
-    active_checks = _active_checks(CHECKS, args.with_pyscf)
     output_text = output_path.read_text(encoding="utf-8", errors="replace")
     if completed.returncode != 0:
         report = "TEST: {}\nCOMMAND FAILED WITH STATUS {}\nSee {}\n".format(
@@ -176,19 +187,14 @@ def run_test(TEST, CHECKS):
         return 1
 
     if args.update_reference:
-        if not args.with_pyscf:
-            report = "Reference updates require --with-pyscf.\n"
-            report_path.write_text(report, encoding="utf-8")
-            print(report, end="")
-            return 2
-        missing = []
-        for check in active_checks:
+        missing_values = []
+        for check in CHECKS:
             try:
                 _extract(output_text, check)
             except Exception as exc:
-                missing.append("{}: {}".format(check["name"], exc))
-        if missing:
-            report = "Reference was not updated:\n" + "\n".join(missing) + "\n"
+                missing_values.append("{}: {}".format(check["name"], exc))
+        if missing_values:
+            report = "Reference was not updated:\n" + "\n".join(missing_values) + "\n"
             report_path.write_text(report, encoding="utf-8")
             print(report, end="")
             return 1
@@ -201,9 +207,7 @@ def run_test(TEST, CHECKS):
         return 1
 
     reference_text = reference_path.read_text(encoding="utf-8", errors="replace")
-    passed, report = _render_report(
-        TEST, active_checks, reference_text, output_text, command
-    )
+    passed, report = _render_report(TEST, CHECKS, reference_text, output_text, command)
     if args.update_reference:
         report = "REFERENCE UPDATED\n" + report
     report_path.write_text(report, encoding="utf-8")

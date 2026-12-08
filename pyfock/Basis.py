@@ -718,6 +718,8 @@ class Basis:
         basisSet = basis_name+'\n'
         basis_name = basis_name.replace(" ", "")
         basis_name = basis_name.lower()
+        # the files of the Pople sets spell a star '_st_', e.g. 6-31G** -> 6-31g_st__st_.1.tm
+        basis_name = basis_name.replace("*", "_st_")
         basis_name = basis_name+'.1.tm'
         # Here we need to create the path name to the BasisSets directory supplied with crysx
         # Since, the path should be with respect to hte module's location and not the working directory we can follow

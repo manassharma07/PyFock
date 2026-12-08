@@ -1,0 +1,57 @@
+Cupy is not installed. GPU acceleration is not availble.
+
+==============================================================================
+Subsystem DFT: 2 subsystems, monomolecular basis expansion
+==============================================================================
+Running on 4 threads.
+Exchange-correlation functional of the subsystems: [101, 130]
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+Non-additive exchange-correlation functional: the same.
+Non-additive kinetic-energy functional: GGA_K_LC94
+  A. Lembarki and H. Chermette, Phys. Rev. A 50, 5328 (1994).
+
+6 atoms, 20 electrons, 50 basis functions; subsystems with 25 to 25 basis functions; Cartesian basis functions.
+Four-center integrals: 156 of 300 shell pairs kept (pairs within a subsystem), screening threshold 1.0e-11.
+Grids: Treutler-Ahlrichs radial + Lebedev angular grids, region-wise angular pruning, Becke partitioning with Treutler atomic-size adjustment (CPU); level 3; (n_rad, n_ang) per element: O (75, 302), H (50, 302); 67396 points.
+Grid: 59769 points (7627 dropped where the starting density is negligible).
+Subsystem grid: 2 subsystems on 59769 points in 256 leaves (236 chunks); basis functions per leaf: 38 on average, from at most 2 subsystems (at most 25 functions of one subsystem); 0.002 GB for the contributions of the chunks
+
+ cycle        total energy / Ha          change      |FDS-SDF|      time / s
+    1          -152.611374786908      0.000e+00    4.607e+00         0.03
+    2          -152.323310009859      2.881e-01    1.519e+00         0.01
+    3          -152.197863719647      1.254e-01    1.939e+00         0.01
+    4          -152.520484637605     -3.226e-01    9.135e-02         0.01
+    5          -152.520870018596     -3.854e-04    6.381e-02         0.01
+    6          -152.521202446792     -3.324e-04    6.521e-03         0.01
+    7          -152.521205767832     -3.321e-06    7.524e-04         0.01
+    8          -152.521205818402     -5.057e-08    1.950e-05         0.01
+    9          -152.521205818448     -4.692e-11    3.627e-06         0.01
+ converged after 9 cycles.
+
+----------------------------------------------------------------------
+Energies (Hartree)
+----------------------------------------------------------------------
+Kinetic energy (all subsystems)                     151.1899988295
+Electron-nuclear attraction                        -435.5133558071
+Nuclear repulsion                                    37.5493408000
+Coulomb energy                                      112.8559911616
+Exchange-correlation (total density)                -18.6110641878
+Non-additive kinetic energy                           0.0078833854
+----------------------------------------------------------------------
+Total energy                                       -152.5212058184
+----------------------------------------------------------------------
+
+-------------------------------------------------------------
+Profiling (wall times in seconds)
+-------------------------------------------------------------
+Subsystem layout                                        0.00
+One-electron integrals                                  0.08
+Coulomb setup (two-center, plan / shell pairs)          0.02
+Starting densities                                      0.01
+Grid construction                                       0.01
+Grid partition (XC plan, pruning)                       0.15
+Coulomb matrices (all cycles)                           0.04
+XC and non-additive terms (all cycles)                  0.07
+DIIS and diagonalization (all cycles)                   0.01
+Complete calculation                                    0.40

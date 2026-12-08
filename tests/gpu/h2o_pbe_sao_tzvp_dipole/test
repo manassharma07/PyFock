@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "H2O / PBE / def2-TZVP / SAO / dipole moment",
+    "description": "Production settings.",
+    "requires": ["cupy"],
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+ROW = r"\s+" + NUMBER + r"\s+" + NUMBER + r"\s+" + NUMBER
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {
+        "name": "Basis functions",
+        "match": r"Number of basis functions or Cartesian atomic orbitals.*:\s+(\d+)",
+        "kind": "integer",
+    },
+    {"name": "Electron-nuclear energy", "match": r"^Electron-Nuclear Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {"name": "Kinetic energy", "match": r"^Kinetic Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {"name": "Coulomb energy", "match": r"^Coulomb Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {
+        "name": "Exchange-correlation energy",
+        "match": r"^Exchange-Correlation Energy\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+    # PySCF with the same settings: tests/pyscf_references/h2o_pbe_sao_tzvp.py
+    {
+        "name": "Total energy (PySCF)",
+        "match": r"^Total Energy\s+" + NUMBER,
+        "value": -76.3767899373,
+        "tol": 1.0e-6,
+    },
+]
+CHECKS += [
+    {
+        "name": "Dipole moment " + axis,
+        "match": r"^Dipole moment \(a\.u\.\):" + ROW,
+        "group": index + 1,
+        "tol": 1e-6,
+    }
+    for index, axis in enumerate("XYZ")
+]
+# PySCF dipole moment (a.u.) with the same settings: tests/pyscf_references/h2o_pbe_sao_tzvp.py
+PYSCF_DIPOLE = [-0.3912982179, -0.0369794286, 0.6970258178]
+CHECKS += [
+    {
+        "name": "Dipole moment " + axis + " (PySCF)",
+        "match": r"^Dipole moment \(a\.u\.\):" + ROW,
+        "group": index + 1,
+        "value": PYSCF_DIPOLE[index],
+        "tol": 1.0e-5,
+    }
+    for index, axis in enumerate("XYZ")
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

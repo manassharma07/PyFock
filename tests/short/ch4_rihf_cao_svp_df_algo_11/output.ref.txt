@@ -13,7 +13,7 @@ PyFock Python Program for Quantum Chemistry Simulations
 
 ======================================================================
 
-Version:  0.1.7
+Version:  0.2.7
 Citation: M. Sharma and M. Sierka, PyFock: A Just-In-Time Compiled 
 Gaussian Basis DFT Python Code for CPU and GPU Architectures
 
@@ -38,63 +38,60 @@ Gaussian Basis DFT Python Code for CPU and GPU Architectures
 
 
 ======================================================================
- ____       _          
-| __ )  ___| |__  _ __ 
-|  _ \ / _ \ '_ \| '__|
-| |_) | (_) | | | | |   
-|____/ \___/|_| |_|_|   
+ ____        _ _              
+|  _ \  __ _| | |_ ___  _ __  
+| | | |/ _` | | __/ _ \| '_ \ 
+| |_| | (_| | | || (_) | | | |
+|____/ \__,_|_|\__\___/|_| |_|
 ======================================================================
 
    
-                                                                         
-                                  .,   ......                            
-                             ..,,..,., ,,.,.,,,,..                       
-                           ,:,. ..., ,. ,.,., .,:,,...                   
-                         .,,.    .,   .,,,..,,,..,.,,:                   
-                       .,,,..,... .. .. .. ....,,,....,.                 
-                     .,,....,,.       .       ..,,,,,,,,.                
-                     ::,   ..                      .,.,,:,               
-                    ;,,.....                         .,,,:,              
-                    :,,:,.                            ,,:::              
-                    :::,,                             .:,::.             
-                    ;,,. .                             ,,:;;             
-                    ,..,,.                           ..::::,             
-                   ..,.. ...                         ..,:::.             
-                    ,.......           .       ..     ..::,              
-                    .  .,,:.   .,...,:;;::,   .;+::::::,:,.              
-                    .....,.    . .,:;::,...  .-:-+++;,..:;,,             
-                   ..:...:,     .:::;:.:.    .-;:::,,;,..::,.            
-                   ,,, . ,,     .   .  .      ,,      ...:.,.            
-                   .,.  ,             .       .:     .  .,,,             
-                    ,. ,                       ..       .::              
-                     ..                         ,      .,,,              
-                      ,                 .      ,;:      ::.              
-                       ,  .              .;:.,:-;,    ..,                
-                         ...                ..,,.      .,                
-                           .                .         ..,                
-                           ,           ..,,,,,:;::,.  .,,                
-                          .,.        .:,,,..,,..,,,.  .,                 
-                          ....               ...,... .,.                 
-                       ., ..  ..           .,,,,.....,                   
-                     .,.   ,    ,                 .,,                    
-                   ...     ..      .            ..::..                   
-                 ...        ,.             .....,;:., ..,...             
-               .     .        ,         .,,,..,;;. .,    .. .            
-           .                  ..           .:::.   .,          ..        
-                                ,           ;:,.   .,               .    
-                                 ,.        .. .:,  .,                    
-                                  ..      .,   ,: ..,                    
-                                   ,      ,....,,., ..                   
-                                    ,.     .,  .:   .,                   
-                                           .    .    .                   
+   ......................................................................
+   ...............              .,,,,,,...                    ...........
+   ........ .             ......         ..,,.                     ......
+   ......              .,,..                ......                    ...
+   ....                .   ...   ....   .. ..  ....                      
+   .                 ....   ,. .,,,,.    ,..,   , .,                     
+                    .    ..,.                .   ,                       
+                   .,.  .,,,.                 .. .,.                     
+                  ,.    ,.                          ,,:                  
+                  ,.   ..                           .,,                  
+                  ,.                                ,.                   
+                        .        ..   .  ,  ..   .. ,.                   
+                        ,      ... .:;+;,.  :-;,.,..:.                   
+                     ,;-;,..    .,,;;:,:,...,-;,;:,,;,,                  
+                   .....::;;;-;.;; ,,.. :.  .-. :..,+:,                  
+                  :.,.,.,    ., .:,    .,    ::.   :, ,                  
+                  ..    ,         .,....      .....  ..                  
+                   .,  ..,.                   .,    .,:                  
+                    ..                  ,,,   :,   .,..                  
+                     ,   .  .        .    .,,::,.  :;.                   
+                        ,,               ..  .,.   ..                    
+                       .,,,          .........,.. .,                     
+                      .  .....            ....     .;:..                 
+                     .,  :.,,,.    .              .:;:,;,                
+                    .    , .  ,.                ..::;:,::,               
+                    :    : :   ... .   .      .,,:;:;:,,.,.              
+                   .     ,   .   ..     .,,:;;:,,::::.    ..             
+                  ,      :   ,..    ...,,::,:,,,:,:::.     ,             
+                 ,.       ,     ,, ,..,,.   . . ,,:::.     .....         
+              ...,        ,.     . ...        .,,,,,,.      ,   .....    
+            ....:         ,,.      .,.         ,.,.,..      ..     .     
+        .,...   ,         ,..       ,..  ..   ,    ,,        ,           
+         .      ,   .,     ..        ,      ,,     ,      ,. ,           
+                ,   ,       ,        ..     ,     ..      ., ,           
+                             ,         ,.  ,     ,.        .,            
+                             ..         , ..     .          ..           
+   ..                         .,         ,.    .:                        
+   ....                        .         .     .                         
    
    
 
    ╔══════════════════════════════════════════════════════════════════════╗
-   ║  An expert is a person who has made all the mistakes that can be     ║
-   ║                    made in a very narrow field.                      ║
+   ║ If I have succeeded better than many who surround me, it has been    ║
+   ║ chiefly - nay, I may say, almost solely - by universal assiduity.    ║
    ╠══════════════════════════════════════════════════════════════════════╣
-   ║                                                             ~ bohr   ║
+   ║                                                           ~ dalton   ║
    ╚══════════════════════════════════════════════════════════════════════╝
 
 
@@ -134,7 +131,18 @@ Calculating one electron integrals...
 
 Core H size in GB  0.0
 done!
-Time taken 0.17 seconds.
+Time taken 0.08 seconds.
+
+
+Initial guess: SANO (superposition of atomic natural-orbital densities)
+  Spherically averaged atomic densities from the ANO-RCC-MB natural orbitals for C, H, projected onto the calculation basis and renormalized.
+  Electrons in the guess density: 10.0000 of 10 (the calculation basis represents 99.95% of the atomic natural orbitals)
+  Time taken: 0.011 seconds.
+  References for the SANO initial guess (please cite):
+   [1] J. Almlöf, K. Faegri Jr., K. Korsell, "Principles for a direct SCF approach to LCAO-MO ab-initio calculations", J. Comput. Chem. 3, 385 (1982). doi:10.1002/jcc.540030314
+   [2] J. H. Van Lenthe, R. Zwaans, H. J. J. Van Dam, M. F. Guest, "Starting SCF calculations by superposition of atomic densities", J. Comput. Chem. 27, 926 (2006). doi:10.1002/jcc.20393
+   [3] P.-O. Widmark, P.-Å. Malmqvist, B. O. Roos, "Density matrix averaged atomic natural orbital (ANO) basis sets for correlated molecular wave functions", Theor. Chim. Acta 77, 291 (1990). doi:10.1007/BF01120130
+   [4] B. O. Roos, R. Lindh, P.-Å. Malmqvist, V. Veryazov, P.-O. Widmark, "Main group atoms and dimers studied with a new relativistic ANO basis set", J. Phys. Chem. A 108, 2851 (2004). doi:10.1021/jp031064+
 
 
 
@@ -155,13 +163,11 @@ Total time taken for Schwarz screening 0.01 seconds.
 
 DF_algo=11: 171 of 171 shell pairs significant, 106470 block elements (0.001 GB); cached 171 pairs = 100.0% of the elements (0.001 GB), the rest is recomputed in every SCF iteration
 Time taken for the shell-blocked three-center integrals:  0.02
-RI-HF (DF_algo=11): 630 function pairs x 169 Cartesian fit functions, orthonormalized rows 0.001 GB, BLAS backend: accelerate
+RI-HF (DF_algo=11): 630 function pairs x 169 Cartesian fit functions, orthonormalized rows 0.001 GB, partner rows stored (0.001 GB)
 Time taken to orthonormalize the three-center rows for RI-HF:  0.01
 Two Center Two electron ERI size in GB  0.000228488
-Three Center Two electron ERI (orthonormalized RI-HF rows) size in GB  0.00085176
+Three Center Two electron ERI (orthonormalized RI-HF rows) size in GB  0.0016562
 Three-centered two electron evaluation done!
-Time taken for Cholesky factorization of two-centered two-electron integrals 0.0 seconds.
-
 Time taken for Coulomb term related calculations (integrals, screening, prelims..) with the density fitting approximation  0.04 seconds.
 
 
@@ -172,29 +178,29 @@ Time taken for Coulomb term related calculations (integrals, screening, prelims.
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.1139177303917
+Electron-Nuclear Energy         -119.2448438917828
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    40.4879407465383
-Coulomb Energy                    31.6943576521520
-Exchange Energy                   -6.4699331395538
+Kinetic Energy                    40.5023618087217
+Coulomb Energy                    31.8007019811370
+Exchange Energy                   -6.4877485302442
 --------------------------------------------------
-Total Energy                     -39.9620245813146
+Total Energy                     -39.9900007422277
 --------------------------------------------------
 
 
 
-Energy difference :  39.96202458131455
+Energy difference :  39.99000074222769
 
 
-HOMO-LUMO gap: 0.607940148138765 au
-HOMO-LUMO gap: 16.543 eV
+HOMO-LUMO gap: 0.6044943534532853 au
+HOMO-LUMO gap: 16.449 eV
 
 
-Time taken for the previous iteration: 0.02 seconds 
+Time taken for the previous iteration: 0.01 seconds 
 
 
 
-Density matrix difference norm:  1.7050995214926319 
+Density matrix difference norm:  1.7039708546346708 
 
 
 
@@ -204,29 +210,29 @@ Density matrix difference norm:  1.7050995214926319
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4252916513943
+Electron-Nuclear Energy         -119.3591804705756
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.8378394533679
-Coulomb Energy                    32.5286091875041
-Exchange Energy                   -6.5441776292672
+Kinetic Energy                    39.8111468822161
+Coulomb Energy                    32.4846787533841
+Exchange Energy                   -6.5393474862813
 --------------------------------------------------
-Total Energy                     -40.1634927498488
+Total Energy                     -40.1631744313162
 --------------------------------------------------
 
 
 
-Energy difference :  0.20146816853427651
+Energy difference :  0.1731736890885074
 
 
-HOMO-LUMO gap: 0.7298378688626102 au
-HOMO-LUMO gap: 19.860 eV
+HOMO-LUMO gap: 0.7316680604975865 au
+HOMO-LUMO gap: 19.910 eV
 
 
 Time taken for the previous iteration: 0.01 seconds 
 
 
 
-Density matrix difference norm:  0.147523152784556 
+Density matrix difference norm:  0.14791826343220058 
 
 
 
@@ -236,29 +242,29 @@ Density matrix difference norm:  0.147523152784556
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4895982449053
+Electron-Nuclear Energy         -119.5163020323783
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.8450522056998
-Coulomb Energy                    32.6067414520831
-Exchange Energy                   -6.5727023450154
+Kinetic Energy                    39.8576092008306
+Coulomb Energy                    32.6225714214822
+Exchange Energy                   -6.5743626404550
 --------------------------------------------------
-Total Energy                     -40.1709790421972
+Total Energy                     -40.1709561605800
 --------------------------------------------------
 
 
 
-Energy difference :  0.007486292348410473
+Energy difference :  0.007781729263761861
 
 
-HOMO-LUMO gap: 0.7302040674917791 au
-HOMO-LUMO gap: 19.870 eV
+HOMO-LUMO gap: 0.7286311022952456 au
+HOMO-LUMO gap: 19.827 eV
 
 
-Time taken for the previous iteration: 0.01 seconds 
+Time taken for the previous iteration: 0.0 seconds 
 
 
 
-Density matrix difference norm:  0.046000288006274016 
+Density matrix difference norm:  0.048016877151716625 
 
 
 
@@ -268,29 +274,29 @@ Density matrix difference norm:  0.046000288006274016
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4755477302692
+Electron-Nuclear Energy         -119.4541761463987
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.8390697550654
-Coulomb Energy                    32.6051490302483
-Exchange Energy                   -6.5797011726075
+Kinetic Energy                    39.8295621516789
+Coulomb Energy                    32.5916938896344
+Exchange Energy                   -6.5780993233106
 --------------------------------------------------
-Total Energy                     -40.1715022276224
+Total Energy                     -40.1714915384554
 --------------------------------------------------
 
 
 
-Energy difference :  0.0005231854251377399
+Energy difference :  0.0005353778754297878
 
 
-HOMO-LUMO gap: 0.731839321026987 au
+HOMO-LUMO gap: 0.7318194044964449 au
 HOMO-LUMO gap: 19.914 eV
 
 
-Time taken for the previous iteration: 0.01 seconds 
+Time taken for the previous iteration: 0.0 seconds 
 
 
 
-Density matrix difference norm:  0.005174886228785963 
+Density matrix difference norm:  0.00728056837130288 
 
 
 
@@ -300,29 +306,29 @@ Density matrix difference norm:  0.005174886228785963
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4913347359780
+Electron-Nuclear Energy         -119.4922262885355
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.8470300512609
-Coulomb Energy                    32.6141601221531
-Exchange Energy                   -6.5808891342552
+Kinetic Energy                    39.8473094670973
+Coulomb Energy                    32.6148297138410
+Exchange Energy                   -6.5809463413867
 --------------------------------------------------
-Total Energy                     -40.1715058068786
+Total Energy                     -40.1715055590433
 --------------------------------------------------
 
 
 
-Energy difference :  3.5792561874359308e-06
+Energy difference :  1.4020587890684055e-05
 
 
-HOMO-LUMO gap: 0.7316020956295857 au
+HOMO-LUMO gap: 0.7316067002088672 au
 HOMO-LUMO gap: 19.908 eV
 
 
-Time taken for the previous iteration: 0.01 seconds 
+Time taken for the previous iteration: 0.0 seconds 
 
 
 
-Density matrix difference norm:  0.0015534216578608066 
+Density matrix difference norm:  0.0021271829177128172 
 
 
 
@@ -332,29 +338,29 @@ Density matrix difference norm:  0.0015534216578608066
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4867258267838
+Electron-Nuclear Energy         -119.4868244573612
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.8452612593725
-Coulomb Energy                    32.6110479308202
-Exchange Energy                   -6.5806174068688
+Kinetic Energy                    39.8453017454785
+Coulomb Energy                    32.6111114278631
+Exchange Energy                   -6.5806227591450
 --------------------------------------------------
-Total Energy                     -40.1715061535193
+Total Energy                     -40.1715061532241
 --------------------------------------------------
 
 
 
-Energy difference :  3.4664077475099475e-07
+Energy difference :  5.941807685871936e-07
 
 
-HOMO-LUMO gap: 0.7316358345391232 au
+HOMO-LUMO gap: 0.7316357857210234 au
 HOMO-LUMO gap: 19.909 eV
 
 
-Time taken for the previous iteration: 0.01 seconds 
+Time taken for the previous iteration: 0.0 seconds 
 
 
 
-Density matrix difference norm:  0.0005045256882236475 
+Density matrix difference norm:  0.0005280336278464524 
 
 
 
@@ -364,28 +370,60 @@ Density matrix difference norm:  0.0005045256882236475
 
 Energies (in Hartrees)
 
-Electron-Nuclear Energy         -119.4872522243765
+Electron-Nuclear Energy         -119.4872497654426
 Nuclear repulsion Energy          13.4395278899406
-Kinetic Energy                    39.8456083723173
-Coulomb Energy                    32.6112761564181
-Exchange Energy                   -6.5806663611746
+Kinetic Energy                    39.8456070493507
+Coulomb Energy                    32.6112748102481
+Exchange Energy                   -6.5806661509697
 --------------------------------------------------
-Total Energy                     -40.1715061668750
+Total Energy                     -40.1715061668728
 --------------------------------------------------
 
 
 
-Energy difference :  1.3355709427287366e-08
+Energy difference :  1.3648772778651619e-08
 
-SCF Converged after 7 iterations!
+
+HOMO-LUMO gap: 0.731634429979781 au
+HOMO-LUMO gap: 19.909 eV
+
+
+Time taken for the previous iteration: 0.0 seconds 
+
+
+
+Density matrix difference norm:  3.593777457662752e-05 
+
+
+
+
+------Iteration 8--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -119.4872756386700
+Nuclear repulsion Energy          13.4395278899406
+Kinetic Energy                    39.8456318219700
+Coulomb Energy                    32.6112780636178
+Exchange Energy                   -6.5806683038210
+--------------------------------------------------
+Total Energy                     -40.1715061669625
+--------------------------------------------------
+
+
+
+Energy difference :  8.972023124442785e-11
+
+SCF Converged after 8 iterations!
 
 -------------------------------------
-Total Energy =  -40.17150616687505
+Total Energy =  -40.171506166962544
 -------------------------------------
 
 
 
-Time taken : 0.31 seconds.
+Time taken : 0.19 seconds.
 
 
 
@@ -393,59 +431,17 @@ Time taken : 0.31 seconds.
 Profiling (Wall times in seconds)
 -------------------------------------------------------------
 Preprocessing                           0
-Density Fitting                         0.03
-    DF (gamma)                          0.02
+Density Fitting                         0.0
+    DF (gamma)                          0.0
     DF (coeff)                          0
-    DF (Jtri)                           0.02
-    DF (Cholesky)                       0.0
+    DF (Jtri)                           0.0
+    DF (Cholesky)                       0
 Exchange matrix (RI-K)                  0.01
 DIIS                                    0.01
-KS matrix diagonalization               0.02
-One electron Integrals (S, T, Vnuc)     0.17
+KS matrix diagonalization               0.01
+One electron Integrals (S, T, Vnuc)     0.08
 Coulomb Integrals (2c2e + 3c2e)         0.04
 Grids construction                      0
 Exchange-Correlation Term               0
-Misc.                                   0.03
-Complete SCF                            0.31
-
-
-******** <class 'pyscf.df.df_jk.DFRHF'> ********
-method = DFRHF
-initial guess = minao
-damping factor = 0
-level_shift factor = 0
-DIIS = <class 'pyscf.scf.diis.CDIIS'>
-diis_start_cycle = 1
-diis_space = 8
-diis_damp = 0
-SCF conv_tol = 1e-07
-SCF conv_tol_grad = None
-SCF max_cycles = 35
-direct_scf = False
-chkfile to save SCF result = /var/folders/2v/15wx3xrs0tj4bz4kdgj4gfwh0000gn/T/tmpzlyxj3rj
-max_memory 5000 MB (current use 0 MB)
-Set gradient conv threshold to 0.000316228
-init E= -39.9846518378536
-  HOMO = -0.474160176411225  LUMO = 0.130929084376364
-cycle= 1 E= -40.1632357646739  delta_E= -0.179  |g|= 0.16  |ddm|=  1.7
-  HOMO = -0.550607902147954  LUMO = 0.181649646199754
-cycle= 2 E= -40.1709853334711  delta_E= -0.00775  |g|= 0.037  |ddm|= 0.149
-  HOMO = -0.542311909106538  LUMO = 0.187112215035722
-cycle= 3 E= -40.1714944017181  delta_E= -0.000509  |g|= 0.00636  |ddm|= 0.0455
-  HOMO = -0.545074448037677  LUMO = 0.186615726387842
-cycle= 4 E= -40.1715053325056  delta_E= -1.09e-05  |g|= 0.00125  |ddm|= 0.00615
-  HOMO = -0.54490764043942  LUMO = 0.186712088814317
-cycle= 5 E= -40.1715061549262  delta_E= -8.22e-07  |g|= 0.000143  |ddm|= 0.00252
-  HOMO = -0.544933349057391  LUMO = 0.186700507109635
-cycle= 6 E= -40.1715061673932  delta_E= -1.25e-08  |g|= 2.07e-05  |ddm|= 0.000503
-  HOMO = -0.544937562140079  LUMO = 0.186697929004257
-Extra cycle  E= -40.1715061675782  delta_E= -1.85e-10  |g|= 5.87e-06  |ddm|= 3.85e-05
-converged SCF energy = -40.1715061675782
-
-PySCF comparison values
-PySCF basis functions = 35
-PySCF one-electron energy = -79.64165253436927
-PySCF nuclear repulsion energy = 13.439527889904605
-PySCF two-electron energy = 26.030618476886442
-PySCF total energy = -40.17150616757822
-delta E (PyFock - PySCF) = 7.031744075902679e-10
+Misc.                                   0.04
+Complete SCF                            0.19

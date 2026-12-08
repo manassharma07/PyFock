@@ -47,12 +47,6 @@ def refs():
 def pytest_addoption(parser):
     group = parser.getgroup("pyfock-regression")
     group.addoption(
-        "--run-pyscf",
-        action="store_true",
-        default=False,
-        help="also run and validate PySCF for full-calculation regression tests",
-    )
-    group.addoption(
         "--regression-ncores",
         action="store",
         type=int,

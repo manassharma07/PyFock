@@ -1,0 +1,85 @@
+Cupy is not installed. GPU acceleration is not availble.
+
+==============================================================================
+Frozen-density embedding
+==============================================================================
+Running on 4 threads.
+Exchange-correlation functional of the subsystems: [101, 130]
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+Non-additive exchange-correlation functional: the same.
+Non-additive kinetic-energy functional: GGA_K_LC94
+  A. Lembarki and H. Chermette, Phys. Rev. A 50, 5328 (1994).
+
+Active subsystem: 3 atoms, 10 electrons, 25 basis functions.
+Environment:      3 atoms, 10 electrons, 25 basis functions.
+Basis expansion: monomolecular; Cartesian basis functions.
+Density fitting: 170 auxiliary functions; two-center integrals 0.07 s, Cholesky factorization 0.00 s.
+DF_algo=12: 78 of 78 shell pairs significant; far field: 0.0% of the 55250 significant (ij|P) and 0.0% of their Rys work (9 branches in 3 boxes of 2.50 bohr, lmax=12, 167 moment centres, 0.000 GB of branch-centred moments); near field: 55250 elements (0.000 GB), cached 100.0% (0.000 GB)
+DF_algo=12: 78 of 78 shell pairs significant; far field: 0.0% of the 55250 significant (ij|P) and 0.0% of their Rys work (6 branches in 2 boxes of 2.50 bohr, lmax=12, 167 moment centres, 0.000 GB of branch-centred moments); near field: 55250 elements (0.000 GB), cached 100.0% (0.000 GB)
+Grids: Treutler-Ahlrichs radial + Lebedev angular grids, region-wise angular pruning, Becke partitioning with Treutler atomic-size adjustment (CPU); level 3; (n_rad, n_ang) per element: O (75, 302), H (50, 302); 67396 points.
+Grid: 59769 points (7627 dropped where the starting density is negligible).
+XC plan: 59769 points, 256 leaves of <= 256 points (233 on average), 16 macro blocks; basis functions per leaf: 19 on average, 25 at most (per macro block: 21 / 25); built in 0.0 s
+XC plan: 59769 points, 256 leaves of <= 256 points (233 on average), 16 macro blocks; basis functions per leaf: 19 on average, 25 at most (per macro block: 20 / 25); built in 0.0 s
+
+Isolated environment
+  iter        total energy / Ha          change      |FDS-SDF|
+     1           -76.350378096506      0.000e+00    3.542e+00
+     2           -76.140330146020      2.100e-01    1.107e+00
+     3           -76.084088924849      5.624e-02    1.378e+00
+     4           -76.243972944693     -1.599e-01    2.807e-02
+     5           -76.244038285878     -6.534e-05    6.638e-03
+     6           -76.244041575290     -3.289e-06    8.360e-04
+     7           -76.244041635468     -6.018e-08    1.534e-05
+     8           -76.244041635486     -1.860e-11    4.908e-07
+  converged after 8 iterations.
+
+Active subsystem in the frozen density of the environment
+  iter        total energy / Ha          change      |FDS-SDF|
+     1          -152.504621871240      0.000e+00    2.949e+00
+     2          -152.417660870547      8.696e-02    1.079e+00
+     3          -152.346250900551      7.141e-02    1.406e+00
+     4          -152.520875537837     -1.746e-01    3.782e-02
+     5          -152.521002373602     -1.268e-04    8.174e-03
+     6          -152.521007732173     -5.359e-06    1.292e-03
+     7          -152.521007878849     -1.467e-07    3.097e-04
+     8          -152.521007888618     -9.769e-09    1.004e-05
+     9          -152.521007888632     -1.421e-11    8.203e-07
+  converged after 9 iterations.
+
+----------------------------------------------------------------------
+Energies (Hartree)
+----------------------------------------------------------------------
+Kinetic energy (both subsystems)                    151.1968367994
+Electron-nuclear attraction                        -435.4833572700
+Nuclear repulsion                                    37.5493408000
+Coulomb energy                                      112.8181103510
+Exchange-correlation, active subsystem               -9.2600942390
+Exchange-correlation, environment                    -9.3450366560
+Non-additive exchange-correlation                    -0.0045155300
+Non-additive kinetic energy                           0.0077078560
+----------------------------------------------------------------------
+Total energy                                       -152.5210078886
+----------------------------------------------------------------------
+Electrons of the active subsystem on the grid: 10.000001
+<rho_A| v_emb > = 0.2211212252 Ha
+
+-------------------------------------------------------------
+Profiling (wall times in seconds)
+-------------------------------------------------------------
+Subsystem molecules and basis sets                    0.00
+One-electron integrals                                0.01
+Coulomb setup (two-center, Schwarz, plans)            0.16
+Starting densities                                    0.01
+Grid construction                                     0.01
+Grid partition (XC plans, pruning)                    0.10
+Frozen density on the grid                            0.05
+Coulomb terms of the frozen density                   0.00
+Coulomb matrices (SCF iterations)                     0.07
+XC and non-additive terms (SCF iterations)            0.15
+DIIS and diagonalization                              0.00
+Embedding potential and final energies                0.01
+SCF of the active subsystem (all)                     0.12
+SCF of the environment (all)                          0.16
+Complete calculation                                  0.60
+Density fitting: two-center 0.07, Cholesky 0.00, plans 0.09, gamma 0.04, solve 0.00, J 0.03

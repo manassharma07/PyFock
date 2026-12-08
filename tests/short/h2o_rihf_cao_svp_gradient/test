@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "H2O / HF / def2-SVP / CAO / RI-HF / analytical gradient",
+    "description": "RI-HF gradient with the default settings.",
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+ROW = r"\s+" + NUMBER + r"\s+" + NUMBER + r"\s+" + NUMBER
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {
+        "name": "Basis functions",
+        "match": r"Number of basis functions or Cartesian atomic orbitals.*:\s+(\d+)",
+        "kind": "integer",
+    },
+    {"name": "Electron-nuclear energy", "match": r"^Electron-Nuclear Energy\s+" + NUMBER, "tol": 1.0e-6},
+    {"name": "Kinetic energy", "match": r"^Kinetic Energy\s+" + NUMBER, "tol": 1.0e-6},
+    {"name": "Coulomb energy", "match": r"^Coulomb Energy\s+" + NUMBER, "tol": 1.0e-6},
+    {"name": "Exchange energy", "match": r"^Exchange Energy\s+" + NUMBER, "tol": 1.0e-6},
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+    # PySCF with the same settings: tests/pyscf_references/h2o_hf_cao_svp.py
+    {
+        "name": "Total energy (PySCF)",
+        "match": r"^Total Energy\s+" + NUMBER,
+        "value": -75.9617562204,
+        "tol": 1.0e-6,
+    },
+]
+CHECKS += [
+    {
+        "name": "Gradient atom {} {}".format(atom, axis),
+        "match": r"^Gradient atom {} \S+ \(Ha/Bohr\):".format(atom) + ROW,
+        "group": index + 1,
+        "tol": 1.0e-6,
+    }
+    for atom in range(1, 4)
+    for index, axis in enumerate("XYZ")
+]
+# PySCF gradient (Ha/Bohr) with the same settings: tests/pyscf_references/h2o_hf_cao_svp.py
+PYSCF_GRADIENT = [
+    [0.0168482606, 0.0010964998, -0.0202626073],
+    [-0.0233807670, -0.0002914960, 0.0039261939],
+    [0.0065325064, -0.0008050038, 0.0163364135],
+]
+CHECKS += [
+    {
+        "name": "Gradient atom {} {} (PySCF)".format(atom, axis),
+        "match": r"^Gradient atom {} \S+ \(Ha/Bohr\):".format(atom) + ROW,
+        "group": index + 1,
+        "value": PYSCF_GRADIENT[atom - 1][index],
+        "tol": 1.0e-5,
+    }
+    for atom in range(1, len(PYSCF_GRADIENT) + 1)
+    for index, axis in enumerate("XYZ")
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))
