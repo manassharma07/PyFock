@@ -1,0 +1,59 @@
+Cupy is not installed. GPU acceleration is not availble.
+
+==============================================================================
+Subsystem DFT: 2 subsystems, supermolecular basis expansion
+==============================================================================
+Running on 4 threads.
+Exchange-correlation functional of the subsystems: [101, 130]
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+Non-additive exchange-correlation functional: the same.
+Non-additive kinetic-energy functional: GGA_K_LC94
+  A. Lembarki and H. Chermette, Phys. Rev. A 50, 5328 (1994).
+
+6 atoms, 20 electrons, 50 basis functions for every subsystem.
+Density fitting: 170 auxiliary functions; two-center integrals 0.00 s, Cholesky factorization 0.00 s.
+DF_algo=12: 276 of 300 shell pairs significant; far field: 0.0% of the 192780 significant (ij|P) and 0.0% of their Rys work (27 branches in 11 boxes of 2.50 bohr, lmax=12, 574 moment centres, 0.000 GB of branch-centred moments); near field: 192780 elements (0.002 GB), cached 100.0% (0.002 GB)
+Grids: Treutler-Ahlrichs radial + Lebedev angular grids, region-wise angular pruning, Becke partitioning with Treutler atomic-size adjustment (CPU); level 3; (n_rad, n_ang) per element: O (75, 302), H (50, 302); 67396 points.
+Grid: 59769 points (7627 dropped where the starting density is negligible).
+XC plan: 59769 points, 256 leaves of <= 256 points (233 on average), 16 macro blocks; basis functions per leaf: 38 on average, 49 at most (per macro block: 42 / 49); built in 0.0 s
+
+ cycle        total energy / Ha          change      |FDS-SDF|      time / s
+    1          -152.611382981516      0.000e+00    4.610e+00         0.18
+    2          -152.328933883954      2.824e-01    1.512e+00         0.04
+    3          -152.172955234736      1.560e-01    2.015e+00         0.04
+    4          -152.526891777813     -3.539e-01    6.245e-02         0.04
+    5          -152.527072043869     -1.803e-04    4.640e-02         0.04
+    6          -152.527243420102     -1.714e-04    1.020e-02         0.04
+    7          -152.527251975584     -8.555e-06    1.012e-03         0.04
+    8          -152.527252069471     -9.389e-08    2.210e-04         0.04
+    9          -152.527252074527     -5.055e-09    1.910e-05         0.05
+   10          -152.527252074565     -3.828e-11    2.075e-06         0.04
+ converged after 10 cycles.
+
+----------------------------------------------------------------------
+Energies (Hartree)
+----------------------------------------------------------------------
+Kinetic energy (all subsystems)                     151.1632599746
+Electron-nuclear attraction                        -435.4370775562
+Nuclear repulsion                                    37.5493408000
+Coulomb energy                                      112.7834811835
+Exchange-correlation (total density)                -18.5989842751
+Non-additive kinetic energy                           0.0127277986
+----------------------------------------------------------------------
+Total energy                                       -152.5272520746
+----------------------------------------------------------------------
+
+-------------------------------------------------------------
+Profiling (wall times in seconds)
+-------------------------------------------------------------
+One-electron integrals                                  0.08
+Coulomb setup (two-center, plan / shell pairs)          0.10
+Starting densities                                      0.02
+Grid construction                                       0.01
+Grid partition (XC plan, pruning)                       0.10
+Coulomb matrices (all cycles)                           0.06
+XC and non-additive terms (all cycles)                  0.49
+DIIS and diagonalization (all cycles)                   0.01
+Complete calculation                                    0.87
+Density fitting: two-center 0.00, Cholesky 0.00, plan 0.09, gamma 0.03, solve 0.00, J 0.03

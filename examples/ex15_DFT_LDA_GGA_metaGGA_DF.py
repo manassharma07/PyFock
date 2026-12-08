@@ -23,7 +23,7 @@ from pyfock import DFT
 # funcidpyfock = 'SPZ' # [1, 9]
 # funcidpyfock = 'SPZMOD' # [1, 10]
 # funcidpyfock = 'SPW' # [1, 12]
-# funcidpyfock = 'SPWMOD' # [1, 12]
+# funcidpyfock = 'SPWMOD' # [1, 13]
 #
 # Natively implemented GGA functionals
 funcidpyfock = 'PBE' # [101, 130]

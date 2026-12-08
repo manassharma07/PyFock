@@ -140,7 +140,8 @@ class Mol:
         #Validate if the atoms attribute are provided correctly
         self.success = self.validateAtoms(atoms)
         if self.success:
-            self.nelectrons = self.nelectrons+charge
+            # a positive charge removes electrons (a cation), a negative one adds them
+            self.nelectrons = self.nelectrons-charge
             self.coordsBohrs = self.coords*Data.Angs2BohrFactor
             #Basis set names for the atoms.
             #Either just one basis function can be specified for all atoms

@@ -1,96 +1,139 @@
-# Full-calculation regression tests
+# PyFock tests
 
-The directory layout follows the TURBOMOLE `TURBOTEST/riper` model. A PyFock
-case separates the normal calculation input from the test definition:
-
-- `molecule.xyz` is the geometry;
-- `input.py` is a standalone user-style PyFock calculation;
-- `test` is the executable test definition, analogous to TURBOTEST's `CRIT`;
-- `output.ref.txt` is the complete saved reference output.
-
-Running `test` creates two ignored files in the same directory:
-
-- `output.test.txt` contains the complete new calculation output;
-- `test.report.txt` lists every selected quantity, reference value, test value,
-  absolute difference, tolerance, and PASS/FAIL result.
-
-The local `TEST` dictionary in each `test` file defines the input, output,
-reference, and report files. Its local `CHECKS` list defines exactly which
-quantities are extracted and the tolerance for each one. New checks can be
-added without changing the calculation input or the shared driver.
-
-All ten initial CPU inputs use density fitting, native PyFock XC, PySCF grids,
-and the MINAO starting density from `benchmark_DFT_LDA_DF.py`. The matrix covers
-CAO and SAO, CPU `XC_algo` 1 and 2 (3, the current CPU default, is covered by
-`tests/test_eval_xc_3.py` against 2), several native LDA/GGA functionals, and
-`def2-SVP`, `def2-TZVP`, and `def2-QZVP` in both short and long suites.
-
-## Run one directory
-
-Enter any test directory and run the test with Python:
+The main tests are complete calculations, organized like TURBOTEST. Every test
+directory is a small, ordinary PyFock calculation that doubles as a sample input:
 
 ```text
+tests/short/h2o_pbe_sao_svp/
+    h2o.xyz          geometry
+    input.py         the calculation: a plain PyFock script (no test code)
+    test             the test definition (TURBOTEST's CRIT): what to compare, and how closely
+    output.ref.txt   the complete reference output
+```
+
+| Suite | Contents | Time (4 threads, laptop) |
+|-------|----------|------|
+| `tests/short` | small molecules (CH4, H2O, HI, SnH4, AuH, benzene, water dimer, ...) in many combinations | a few seconds per case, ~3.5 min in all |
+| `tests/long` | larger basis sets and molecules, a numerical gradient, ASE with extrapolated densities, 20 waters | up to a minute per case |
+| `tests/gpu` | GPU runs of the short calculations, compared with the CPU reference output | needs CuPy and a GPU |
+
+**[TESTS.md](TESTS.md) lists every case with a link to its directory on GitHub.**
+
+The `tests/test_*.py` files are older pytest unit tests of individual kernels.
+New features should get directory tests.
+
+## Run
+
+One case:
+
+```text
+cd tests/short/h2o_pbe_sao_svp
 python3 test
 ```
 
-Include the matching density-fitted PySCF calculation and checks with:
+This runs `input.py`, writes `output.test.txt`, and writes `test.report.txt`, which lists every
+checked quantity, its reference value, the new value, the difference, the tolerance and
+PASS/FAIL. The input also runs on its own: `python3 input.py`.
+
+Whole suites, from `tests/`:
 
 ```text
-python3 test --with-pyscf
+./test                      # short
+./test long
+./test gpu                  # skipped without CuPy
+./test short long gpu       # or: ./test all
+./test --case '*ecp*'       # glob on suite/directory or test name
+./test short --list
+./test short --ncores 8     # default: 4 threads (OMP, BLAS and PyFock's ncores)
 ```
 
-On systems that preserve the executable bit, `./test` and
-`./test --with-pyscf` are equivalent shortcuts.
-
-The calculation input is independently usable as a normal example:
+The same cases are available through pytest:
 
 ```text
-python3 input.py
-python3 input.py --with-pyscf
-```
-
-## Run several directories
-
-From the `tests` directory, run all short tests with:
-
-```text
-./test
-./test --with-pyscf
-```
-
-The top-level `test` executable forwards all suite-runner options. For example:
-
-```text
-./test --list
-./test --case 'short/ch4_spzmod_cao_xc1_qzvp' --with-pyscf
-./test --ncores 4
-```
-
-Alternatively, from the repository root:
-
-```text
-python3 tests/run_tests.py short
-python3 tests/run_tests.py long
-python3 tests/run_tests.py short long --with-pyscf
-python3 tests/run_tests.py all --case '*water*' --ncores 2
-python3 tests/run_tests.py short long --list
-```
-
-The same cases are exposed through pytest:
-
-```text
-pytest tests/test_regression.py -m 'not long'
+pytest tests/test_regression.py -m 'not long and not gpu'
 pytest tests/test_regression.py -m long
-pytest tests/test_regression.py --run-pyscf
+pytest tests/test_regression.py -m gpu
+pytest tests -m 'not directory'     # everything else: the unit tests, and that TESTS.md is current
 ```
+
+The suites run one case after another. On a laptop, run one suite at a time.
+
+## The test file
+
+`TEST` names the case and its files. An optional `"requires": ["pylibxc"]` lists Python
+modules the case needs: without them the case is reported as SKIPPED. Every GPU case
+requires `cupy`, because without CuPy PyFock would quietly run on the CPU.
+
+`CHECKS` lists the quantities to compare. Each check has a regular expression whose
+first group (or group `"group"`) is the number. The last match in the output is used.
+
+- Without `"value"`, the number from `output.test.txt` is compared with the same number
+  in `output.ref.txt`, within `"tol"`. This catches any change in PyFock.
+- With `"value"`, it is compared with that fixed number. The PySCF results are entered this
+  way. The comment above them names the script in `tests/pyscf_references/` that produced
+  them. This catches errors that a reference output generated by PyFock itself cannot catch.
+- `"kind": "integer"` (exact match, e.g. grid points) and `"kind": "text"` (must be present,
+  e.g. `SCF Converged`).
+
+Typical tolerances (energies in Ha, gradients in Ha/Bohr):
+
+- Against the reference output: total energy 1e-7, energy terms 1e-6, gradient 1e-6.
+- Against PySCF: energy 1e-6, gradient 1e-5.
+- GPU cases: energy terms 1e-5.
+
+## Settings
+
+Most cases use the production settings, that is, the defaults:
+
+- native Treutler-Ahlrichs/Lebedev grid of level 3;
+- SANO initial guess;
+- `XC_algo` 3 on the CPU and 4 on the GPU;
+- `DF_algo` 12, or 11 with HF and hybrid functionals.
+
+The cases vary:
+
+- the functional (LDA, GGA, meta-GGA, hybrids, HF);
+- Cartesian or spherical AOs, and the basis set;
+- energy, gradient or dipole moment;
+- effective core potentials and charge;
+- density fitting or four-center integrals (Rys and Obara-Saika, stored and direct);
+- ghost atoms and ASE optimizations.
+
+Subsystem DFT and FDE cases cover:
+
+- GGA, meta-GGA and hybrid subsystems;
+- spherical AOs, no density fitting, the supermolecular basis;
+- charged subsystems, an ECP, the iterative fit solver;
+- a frozen or relaxed (freeze-and-thaw) environment, a given environment density, and the
+  Harris step.
+
+Freeze-and-thaw FDE must reproduce the matching sDFT energy. Those cases check it with a fixed value.
+
+A few cases keep older code paths covered: `XC_algo` 1 and 2, `DF_algo` 1, 2, 3, 10 and 11,
+numgrid grids, the core guess and LibXC. Most of them are the CH4 `spzmod` cases.
+
+## Add a case
+
+1. Copy the closest directory and edit `input.py`. Keep it a plain input that a user
+   could copy: only the settings that matter, no test code, no PySCF.
+2. Edit `TEST` and `CHECKS` in `test`. Choose quantities that would change if the
+   feature broke.
+3. Create the reference output with `python3 test --update-reference`. Read
+   `output.ref.txt` before keeping it.
+4. Add an independent number where one exists. Put a PySCF script with the same settings
+   in `tests/pyscf_references/`, run it once with `python3 <script>.py`, and enter its
+   numbers in `CHECKS` with `"value"`.
+5. For a GPU version, copy the case to `tests/gpu/` and add `use_gpu=True` and
+   `"requires": ["cupy"]`. Its reference output is the CPU run of the same input (`use_gpu=False`).
+6. Regenerate the list of tests: `python3 tests/test all --markdown > tests/TESTS.md`.
 
 ## Update references
 
-Reference replacement is explicit and requires PySCF to be run as well:
-
 ```text
-python3 test --with-pyscf --update-reference
-python3 tests/run_tests.py short --with-pyscf --update-references
+python3 test --update-reference                  # in one directory
+./test short --update-references --case '...'    # several
 ```
 
-Review `output.ref.txt` and `test.report.txt` after regenerating a reference.
+Update a reference only when a change in the results is understood and intended. A PySCF
+value is not regenerated with the references; it changes only if the PySCF script or the
+calculation changes.

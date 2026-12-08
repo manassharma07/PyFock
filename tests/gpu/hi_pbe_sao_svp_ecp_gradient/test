@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "HI / PBE / def2-SVP / SAO / ECP / analytical gradient",
+    "description": "Production settings. Iodine carries the def2 effective core potential; analytical ECP derivative integrals.",
+    "requires": ["cupy"],
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+ROW = r"\s+" + NUMBER + r"\s+" + NUMBER + r"\s+" + NUMBER
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {
+        "name": "Basis functions",
+        "match": r"Number of basis functions or Cartesian atomic orbitals.*:\s+(\d+)",
+        "kind": "integer",
+    },
+    {"name": "Electron-nuclear energy", "match": r"^Electron-Nuclear Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {"name": "ECP energy", "match": r"^ECP Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {"name": "Nuclear repulsion energy", "match": r"^Nuclear repulsion Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {"name": "Kinetic energy", "match": r"^Kinetic Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {"name": "Coulomb energy", "match": r"^Coulomb Energy\s+" + NUMBER, "tol": 1.0e-5},
+    {
+        "name": "Exchange-correlation energy",
+        "match": r"^Exchange-Correlation Energy\s+" + NUMBER,
+        "tol": 1.0e-5,
+    },
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+    # PySCF with the same settings: tests/pyscf_references/hi_pbe_sao_svp.py
+    # The ECP matrix (series_order=12) differs from PySCF by up to 7e-6 per element:
+    # the energy is 1.8e-6 Ha below PySCF, the gradient differs by up to 4.2e-6 Ha/Bohr.
+    {
+        "name": "Total energy (PySCF)",
+        "match": r"^Total Energy\s+" + NUMBER,
+        "value": -298.2789822384,
+        "tol": 5.0e-6,
+    },
+]
+CHECKS += [
+    {
+        "name": "Gradient atom {} {}".format(atom, axis),
+        "match": r"^Gradient atom {} \S+ \(Ha/Bohr\):".format(atom) + ROW,
+        "group": index + 1,
+        "tol": 1.0e-6,
+    }
+    for atom in range(1, 3)
+    for index, axis in enumerate("XYZ")
+]
+# PySCF gradient (Ha/Bohr) with the same settings: tests/pyscf_references/hi_pbe_sao_svp.py
+PYSCF_GRADIENT = [
+    [0.0000000000, -0.0000000000, 0.0090891479],
+    [-0.0000000000, 0.0000000000, -0.0090837955],
+]
+CHECKS += [
+    {
+        "name": "Gradient atom {} {} (PySCF)".format(atom, axis),
+        "match": r"^Gradient atom {} \S+ \(Ha/Bohr\):".format(atom) + ROW,
+        "group": index + 1,
+        "value": PYSCF_GRADIENT[atom - 1][index],
+        "tol": 2.0e-5,
+    }
+    for atom in range(1, len(PYSCF_GRADIENT) + 1)
+    for index, axis in enumerate("XYZ")
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

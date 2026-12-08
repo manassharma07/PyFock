@@ -1,0 +1,139 @@
+Cupy is not installed. GPU acceleration is not availble.
+
+==============================================================================
+Frozen-density embedding with freeze-and-thaw cycles
+==============================================================================
+Running on 4 threads.
+Exchange-correlation functional of the subsystems: [101, 130]
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+Non-additive exchange-correlation functional: the same.
+Non-additive kinetic-energy functional: GGA_K_LC94
+  A. Lembarki and H. Chermette, Phys. Rev. A 50, 5328 (1994).
+
+Active subsystem: 3 atoms, 10 electrons, 25 basis functions.
+Environment:      3 atoms, 10 electrons, 25 basis functions.
+Basis expansion: monomolecular; spherical basis functions.
+Density fitting: 170 auxiliary functions; two-center integrals 0.07 s, Cholesky factorization 0.00 s.
+DF_algo=12: 78 of 78 shell pairs significant; far field: 0.0% of the 55250 significant (ij|P) and 0.0% of their Rys work (9 branches in 3 boxes of 2.50 bohr, lmax=12, 167 moment centres, 0.000 GB of branch-centred moments); near field: 55250 elements (0.000 GB), cached 100.0% (0.000 GB)
+DF_algo=12: 78 of 78 shell pairs significant; far field: 0.0% of the 55250 significant (ij|P) and 0.0% of their Rys work (6 branches in 2 boxes of 2.50 bohr, lmax=12, 167 moment centres, 0.000 GB of branch-centred moments); near field: 55250 elements (0.000 GB), cached 100.0% (0.000 GB)
+Grids: Treutler-Ahlrichs radial + Lebedev angular grids, region-wise angular pruning, Becke partitioning with Treutler atomic-size adjustment (CPU); level 3; (n_rad, n_ang) per element: O (75, 302), H (50, 302); 67396 points.
+Grid: 59769 points (7627 dropped where the starting density is negligible).
+XC plan: 59769 points, 256 leaves of <= 256 points (233 on average), 16 macro blocks; basis functions per leaf: 19 on average, 25 at most (per macro block: 21 / 25); built in 0.0 s
+XC plan: 59769 points, 256 leaves of <= 256 points (233 on average), 16 macro blocks; basis functions per leaf: 19 on average, 25 at most (per macro block: 20 / 25); built in 0.0 s
+
+Isolated environment
+  iter        total energy / Ha          change      |FDS-SDF|
+     1           -76.350386727139      0.000e+00    3.966e+00
+     2           -76.137940195231      2.124e-01    1.098e+00
+     3           -76.068316651940      6.962e-02    1.408e+00
+     4           -76.242504622025     -1.742e-01    3.039e-02
+     5           -76.242586170811     -8.155e-05    5.843e-03
+     6           -76.242588766658     -2.596e-06    6.622e-04
+     7           -76.242588804329     -3.767e-08    1.720e-05
+     8           -76.242588804355     -2.524e-11    4.921e-07
+  converged after 8 iterations.
+
+Active subsystem in the frozen density of the environment
+  iter        total energy / Ha          change      |FDS-SDF|
+     1          -152.503180999873      0.000e+00    3.339e+00
+     2          -152.413670503043      8.951e-02    1.072e+00
+     3          -152.322528408177      9.114e-02    1.453e+00
+     4          -152.517783153127     -1.953e-01    4.232e-02
+     5          -152.517950679683     -1.675e-04    7.466e-03
+     6          -152.517955283010     -4.603e-06    1.126e-03
+     7          -152.517955393971     -1.110e-07    3.086e-04
+     8          -152.517955403751     -9.780e-09    8.813e-06
+     9          -152.517955403763     -1.151e-11    8.675e-07
+  converged after 9 iterations.
+
+Freeze-and-thaw cycle 1: environment in the frozen density of the active subsystem
+  iter        total energy / Ha          change      |FDS-SDF|
+     1          -152.517955403763      0.000e+00    4.638e-02
+     2          -152.518249501504     -2.941e-04    2.291e-02
+     3          -152.518277629509     -2.813e-05    1.482e-02
+     4          -152.518295926476     -1.830e-05    1.555e-03
+     5          -152.518296134265     -2.078e-07    7.902e-05
+     6          -152.518296134888     -6.225e-10    8.336e-06
+  converged after 6 iterations.
+
+Freeze-and-thaw cycle 1: active subsystem in the frozen density of the environment
+  iter        total energy / Ha          change      |FDS-SDF|
+     1          -152.518296134888      0.000e+00    3.731e-03
+     2          -152.518298682503     -2.548e-06    2.461e-03
+     3          -152.518299268124     -5.856e-07    1.205e-03
+     4          -152.518299382923     -1.148e-07    3.554e-04
+     5          -152.518299394777     -1.185e-08    2.706e-05
+     6          -152.518299394840     -6.304e-11    2.091e-06
+  converged after 6 iterations.
+
+Freeze-and-thaw cycle 1: total energy -152.5182993948 Ha, change -3.440e-04 Ha.
+
+Freeze-and-thaw cycle 2: environment in the frozen density of the active subsystem
+  iter        total energy / Ha          change      |FDS-SDF|
+     1          -152.518299394840      0.000e+00    4.360e-04
+     2          -152.518299423739     -2.890e-08    1.734e-04
+     3          -152.518299425268     -1.528e-09    1.203e-04
+     4          -152.518299426464     -1.196e-09    1.541e-05
+     5          -152.518299426484     -2.038e-11    8.746e-07
+  converged after 5 iterations.
+
+Freeze-and-thaw cycle 2: active subsystem in the frozen density of the environment
+  iter        total energy / Ha          change      |FDS-SDF|
+     1          -152.518299426484      0.000e+00    3.636e-05
+     2          -152.518299426719     -2.346e-10    2.539e-05
+  converged after 2 iterations.
+
+Freeze-and-thaw cycle 2: total energy -152.5182994267 Ha, change -3.188e-08 Ha.
+
+Freeze-and-thaw cycle 3: environment in the frozen density of the active subsystem
+  iter        total energy / Ha          change      |FDS-SDF|
+     1          -152.518299426719      0.000e+00    5.629e-06
+     2          -152.518299426724     -5.173e-12    2.523e-06
+  converged after 2 iterations.
+
+Freeze-and-thaw cycle 3: active subsystem in the frozen density of the environment
+  iter        total energy / Ha          change      |FDS-SDF|
+     1          -152.518299426724      0.000e+00    2.507e-05
+     2          -152.518299426694      2.998e-11    3.316e-05
+  converged after 2 iterations.
+
+Freeze-and-thaw cycle 3: total energy -152.5182994267 Ha, change 2.464e-11 Ha.
+Freeze-and-thaw cycles converged.
+
+----------------------------------------------------------------------
+Energies (Hartree)
+----------------------------------------------------------------------
+Kinetic energy (both subsystems)                    151.8749957582
+Electron-nuclear attraction                        -436.2300996931
+Nuclear repulsion                                    37.5493408000
+Coulomb energy                                      112.9173350172
+Exchange-correlation, active subsystem               -9.2739125010
+Exchange-correlation, environment                    -9.3592195112
+Non-additive exchange-correlation                    -0.0045907753
+Non-additive kinetic energy                           0.0078514786
+----------------------------------------------------------------------
+Total energy                                       -152.5182994267
+----------------------------------------------------------------------
+Electrons of the active subsystem on the grid: 10.000001
+<rho_A| v_emb > = 0.2378379880 Ha
+
+-------------------------------------------------------------
+Profiling (wall times in seconds)
+-------------------------------------------------------------
+Subsystem molecules and basis sets                    0.00
+One-electron integrals                                0.02
+Coulomb setup (two-center, Schwarz, plans)            0.17
+Starting densities                                    0.01
+Grid construction                                     0.01
+Grid partition (XC plans, pruning)                    0.11
+Frozen density on the grid                            0.09
+Coulomb terms of the frozen density                   0.00
+Coulomb matrices (SCF iterations)                     0.12
+XC and non-additive terms (SCF iterations)            0.28
+DIIS and diagonalization                              0.01
+Embedding potential and final energies                0.01
+SCF of the active subsystem (all)                     0.21
+SCF of the environment (all)                          0.29
+Complete calculation                                  0.84
+Density fitting: two-center 0.07, Cholesky 0.00, plans 0.09, gamma 0.06, solve 0.01, J 0.05

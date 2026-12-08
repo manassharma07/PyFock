@@ -1,0 +1,63 @@
+Cupy is not installed. GPU acceleration is not availble.
+
+==============================================================================
+Subsystem DFT: 3 subsystems, monomolecular basis expansion
+==============================================================================
+Running on 4 threads.
+Exchange-correlation functional of the subsystems: [202, 231]
+  J. Tao, J. P. Perdew, V. N. Staroverov, and G. E. Scuseria, Phys. Rev. Lett. 91, 146401 (2003); J. P. Perdew, J. Tao, V. N. Staroverov, and G. E. Scuseria, J. Chem. Phys. 120, 6898 (2004).
+  J. Tao, J. P. Perdew, V. N. Staroverov, and G. E. Scuseria, Phys. Rev. Lett. 91, 146401 (2003); J. P. Perdew, J. Tao, V. N. Staroverov, and G. E. Scuseria, J. Chem. Phys. 120, 6898 (2004).
+Non-additive exchange-correlation functional: [101, 130]
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+Non-additive kinetic-energy functional: GGA_K_LC94
+  A. Lembarki and H. Chermette, Phys. Rev. A 50, 5328 (1994).
+
+9 atoms, 30 electrons, 75 basis functions; subsystems with 25 to 25 basis functions; Cartesian basis functions.
+Density fitting: 255 auxiliary functions; two-center integrals 0.00 s, Cholesky factorization 0.00 s.
+DF_algo=12: 234 of 234 shell pairs significant; far field: 0.0% of the 248625 significant (ij|P) and 0.3% of their Rys work (23 branches in 8 boxes of 2.50 bohr, lmax=12, 501 moment centres, 0.000 GB of branch-centred moments); near field: 248625 elements (0.002 GB), cached 100.0% (0.002 GB)
+Grids: Treutler-Ahlrichs radial + Lebedev angular grids, region-wise angular pruning, Becke partitioning with Treutler atomic-size adjustment (CPU); level 3; (n_rad, n_ang) per element: O (75, 302), H (50, 302); 101094 points.
+Grid: 88795 points (12299 dropped where the starting density is negligible).
+Subsystem grid: 3 subsystems on 88795 points in 512 leaves (470 chunks); basis functions per leaf: 44 on average, from at most 3 subsystems (at most 25 functions of one subsystem); 0.004 GB for the contributions of the chunks
+
+ cycle        total energy / Ha          change      |FDS-SDF|      time / s
+    1          -229.047453092581      0.000e+00    5.147e+00         0.12
+    2          -228.776173838757      2.713e-01    1.806e+00         0.07
+    3          -228.537644659163      2.385e-01    2.412e+00         0.07
+    4          -229.072075608112     -5.344e-01    6.325e-02         0.07
+    5          -229.072425434710     -3.498e-04    2.428e-02         0.07
+    6          -229.072459520999     -3.409e-05    1.340e-02         0.07
+    7          -229.072474605744     -1.508e-05    1.761e-03         0.07
+    8          -229.072474894201     -2.885e-07    1.668e-04         0.07
+    9          -229.072474896108     -1.907e-09    9.903e-05         0.07
+   10          -229.072474896842     -7.342e-10    3.937e-05         0.07
+ converged after 10 cycles.
+
+----------------------------------------------------------------------
+Energies (Hartree)
+----------------------------------------------------------------------
+Kinetic energy (all subsystems)                     226.8507938421
+Electron-nuclear attraction                        -691.2191616807
+Nuclear repulsion                                    75.1863650103
+Coulomb energy                                      188.1602864575
+Exchange-correlation, subsystems                    -28.0525297985
+Non-additive exchange-correlation                    -0.0052158474
+Non-additive kinetic energy                           0.0069871198
+----------------------------------------------------------------------
+Total energy                                       -229.0724748968
+----------------------------------------------------------------------
+
+-------------------------------------------------------------
+Profiling (wall times in seconds)
+-------------------------------------------------------------
+Subsystem layout                                        0.00
+One-electron integrals                                  0.08
+Coulomb setup (two-center, plan / shell pairs)          0.10
+Starting densities                                      0.02
+Grid construction                                       0.01
+Grid partition (XC plan, pruning)                       0.15
+Coulomb matrices (all cycles)                           0.06
+XC and non-additive terms (all cycles)                  0.66
+DIIS and diagonalization (all cycles)                   0.01
+Complete calculation                                    1.09
+Density fitting: two-center 0.00, Cholesky 0.00, plan 0.09, gamma 0.03, solve 0.00, J 0.03

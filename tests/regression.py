@@ -64,56 +64,23 @@ def _read_literal(path: Path, variable: str) -> Any:
 def load_case(directory: Path, suite: Optional[str] = None) -> RegressionCase:
     directory = Path(directory).resolve()
     suite = suite or directory.parent.name
+    if suite not in SUITES:
+        raise ValueError("Unknown suite {!r}".format(suite))
     test_path = directory / "test"
     metadata = _read_literal(test_path, "TEST")
     if not isinstance(metadata, dict):
         raise ValueError("{} TEST must be a dictionary".format(test_path))
-
-    required = (
-        "name",
-        "description",
-        "basis",
-        "auxbasis",
-        "xc_name",
-        "xc_ids",
-        "ao_basis",
-        "xc_algo",
-        "device",
-        "use_pyscf_grids",
-        "use_libxc",
-    )
-    missing = [key for key in required if key not in metadata]
+    missing = [key for key in ("name", "description") if key not in metadata]
     if missing:
         raise ValueError("{} is missing {}".format(test_path, ", ".join(missing)))
-    if suite not in SUITES:
-        raise ValueError("Unknown suite {!r}".format(suite))
-    if suite == "gpu" and metadata["device"] != "gpu":
-        raise ValueError("GPU cases must set device='gpu'")
-    if suite != "gpu" and metadata["device"] != "cpu":
-        raise ValueError("Short and long cases must set device='cpu'")
-    if metadata["device"] == "cpu" and int(metadata["xc_algo"]) not in (1, 2, 3):
-        raise ValueError("CPU XC_algo must be 1, 2 or 3")
-    if str(metadata["ao_basis"]).upper() not in ("CAO", "SAO"):
-        raise ValueError("ao_basis must be CAO or SAO")
-    if metadata["use_pyscf_grids"] is not True and suite != "gpu":
-        # GPU hosts often lack PySCF; GPU cases may use native grids when their
-        # reference is a PyFock CPU run with the same grid settings.
-        raise ValueError("Short and long tests must use PySCF grids")
-    if metadata["use_libxc"] is not False:
-        raise ValueError("These tests must exercise native PyFock XC")
+    if suite == "gpu" and "cupy" not in metadata.get("requires", []):
+        # Without CuPy PyFock quietly runs on the CPU, which would compare the CPU with itself.
+        raise ValueError("{}: GPU cases must list 'cupy' in TEST['requires']".format(test_path))
 
     case = RegressionCase(directory, suite, metadata)
-    if not case.input_path.is_file():
-        raise ValueError("Missing required case file: {}".format(case.input_path))
-
-    # Geometry filenames belong to the calculation input.  A test may declare
-    # one explicitly for early validation, but the suite must not assume a
-    # particular name such as molecule.xyz.
-    geometry = metadata.get("geometry")
-    if geometry is not None:
-        geometry_path = directory / str(geometry)
-        if not geometry_path.is_file():
-            raise ValueError("Missing declared geometry file: {}".format(geometry_path))
+    for path in (case.input_path, case.test_path):
+        if not path.is_file():
+            raise ValueError("Missing required case file: {}".format(path))
     return case
 
 
@@ -142,15 +109,13 @@ def matches(case: RegressionCase, patterns: Sequence[str]) -> bool:
 
 def run_case(
     case: RegressionCase,
-    with_pyscf: bool = False,
     ncores_override: Optional[int] = None,
     output_path: Optional[Path] = None,
     report_path: Optional[Path] = None,
     update_reference: bool = False,
 ) -> Path:
+    """Run one case; return its report. Raises RuntimeError when the case fails."""
     command = [sys.executable, str(case.test_path)]
-    if with_pyscf:
-        command.append("--with-pyscf")
     if ncores_override is not None:
         command.extend(("--ncores", str(ncores_override)))
     if output_path is not None:
@@ -181,13 +146,10 @@ def run_case(
     return final_report
 
 
+def was_skipped(report_path: Path) -> bool:
+    text = Path(report_path).read_text(encoding="utf-8", errors="replace")
+    return "\nSKIPPED:" in "\n" + text
+
+
 def format_case_summary(case: RegressionCase) -> str:
-    metadata = case.metadata
-    return "{:<38} {:<9} {:<4} XC#{:<1} {:<8} {}".format(
-        case.identifier,
-        metadata["basis"],
-        metadata["ao_basis"],
-        metadata["xc_algo"],
-        metadata["xc_name"],
-        str(metadata["device"]).upper(),
-    )
+    return "{:<52} {}".format(case.identifier, case.name)

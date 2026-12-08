@@ -1,0 +1,59 @@
+Cupy is not installed. GPU acceleration is not availble.
+
+==============================================================================
+Subsystem DFT: 2 subsystems, monomolecular basis expansion
+==============================================================================
+Running on 4 threads.
+Exchange-correlation functional of the subsystems: [101, 130]
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+Non-additive exchange-correlation functional: the same.
+Non-additive kinetic-energy functional: GGA_K_LC94
+  A. Lembarki and H. Chermette, Phys. Rev. A 50, 5328 (1994).
+
+6 atoms, 20 electrons, 50 basis functions; subsystems with 25 to 25 basis functions; Cartesian basis functions.
+Density fitting: 170 auxiliary functions; two-center integrals 0.01 s, Cholesky factorization 0.00 s.
+DF_algo=12: 156 of 156 shell pairs significant; far field: 0.0% of the 110500 significant (ij|P) and 0.0% of their Rys work (20 branches in 7 boxes of 2.50 bohr, lmax=12, 334 moment centres, 0.000 GB of branch-centred moments); near field: 110500 elements (0.001 GB), cached 100.0% (0.001 GB)
+Grids: Treutler-Ahlrichs radial + Lebedev angular grids, region-wise angular pruning, Becke partitioning with Treutler atomic-size adjustment (CPU); level 3; (n_rad, n_ang) per element: O (75, 302), H (50, 302); 67396 points.
+Grid: 59769 points (7627 dropped where the starting density is negligible).
+Subsystem grid: 2 subsystems on 59769 points in 256 leaves (236 chunks); basis functions per leaf: 38 on average, from at most 2 subsystems (at most 25 functions of one subsystem); 0.002 GB for the contributions of the chunks
+
+ cycle        total energy / Ha          change      |FDS-SDF|      time / s
+    1          -152.611382981516      0.000e+00    4.607e+00         0.07
+    2          -152.323460618045      2.879e-01    1.519e+00         0.01
+    3          -152.198056130301      1.254e-01    1.938e+00         0.01
+    4          -152.520630647296     -3.226e-01    9.136e-02         0.01
+    5          -152.521015908835     -3.853e-04    6.385e-02         0.01
+    6          -152.521348777149     -3.329e-04    6.518e-03         0.01
+    7          -152.521352095980     -3.319e-06    7.522e-04         0.01
+    8          -152.521352146511     -5.053e-08    1.950e-05         0.01
+    9          -152.521352146555     -4.431e-11    3.694e-06         0.01
+ converged after 9 cycles.
+
+----------------------------------------------------------------------
+Energies (Hartree)
+----------------------------------------------------------------------
+Kinetic energy (all subsystems)                     151.1905133015
+Electron-nuclear attraction                        -435.5142499825
+Nuclear repulsion                                    37.5493408000
+Coulomb energy                                      112.8563262976
+Exchange-correlation (total density)                -18.6111678950
+Non-additive kinetic energy                           0.0078853319
+----------------------------------------------------------------------
+Total energy                                       -152.5213521466
+----------------------------------------------------------------------
+
+-------------------------------------------------------------
+Profiling (wall times in seconds)
+-------------------------------------------------------------
+Subsystem layout                                        0.00
+One-electron integrals                                  0.12
+Coulomb setup (two-center, plan / shell pairs)          0.13
+Starting densities                                      0.02
+Grid construction                                       0.01
+Grid partition (XC plan, pruning)                       0.21
+Coulomb matrices (all cycles)                           0.07
+XC and non-additive terms (all cycles)                  0.09
+DIIS and diagonalization (all cycles)                   0.01
+Complete calculation                                    0.68
+Density fitting: two-center 0.01, Cholesky 0.00, plan 0.12, gamma 0.04, solve 0.00, J 0.03

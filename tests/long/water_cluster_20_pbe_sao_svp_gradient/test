@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "(H2O)20 / PBE / def2-SVP / SAO / analytical gradient",
+    "description": "Production settings. Large enough for the multipole far field of DF_algo 12 to matter, in the SCF and the gradient.",
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+ROW = r"\s+" + NUMBER + r"\s+" + NUMBER + r"\s+" + NUMBER
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {
+        "name": "Basis functions",
+        "match": r"Number of basis functions or Cartesian atomic orbitals.*:\s+(\d+)",
+        "kind": "integer",
+    },
+    {"name": "Grid points", "match": r"grid points \(after pruning\):\s+(\d+)", "kind": "integer"},
+    {"name": "Electron-nuclear energy", "match": r"^Electron-Nuclear Energy\s+" + NUMBER, "tol": 1.0e-6},
+    {"name": "Kinetic energy", "match": r"^Kinetic Energy\s+" + NUMBER, "tol": 1.0e-6},
+    {"name": "Coulomb energy", "match": r"^Coulomb Energy\s+" + NUMBER, "tol": 1.0e-6},
+    {
+        "name": "Exchange-correlation energy",
+        "match": r"^Exchange-Correlation Energy\s+" + NUMBER,
+        "tol": 1.0e-6,
+    },
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+    # PySCF with the same settings: tests/pyscf_references/water_cluster_20_pbe_sao_svp.py
+    {
+        "name": "Total energy (PySCF)",
+        "match": r"^Total Energy\s+" + NUMBER,
+        "value": -1525.7561066379,
+        "tol": 1.0e-6,
+    },
+]
+CHECKS += [
+    {
+        "name": "Gradient atom {} {}".format(atom, axis),
+        "match": r"^Gradient atom {} \S+ \(Ha/Bohr\):".format(atom) + ROW,
+        "group": index + 1,
+        "tol": 1.0e-6,
+    }
+    for atom in range(1, 61)
+    for index, axis in enumerate("XYZ")
+]
+# PySCF gradient (Ha/Bohr) with the same settings: tests/pyscf_references/water_cluster_20_pbe_sao_svp.py
+PYSCF_GRADIENT = [
+    [0.0078937287, 0.0017199158, 0.0192514409],
+    [0.0115344692, 0.0017068749, -0.0163667616],
+    [-0.0127141040, -0.0054109556, -0.0023454124],
+    [-0.0002452523, 0.0017428429, -0.0024240970],
+    [0.0183428097, -0.0093240831, 0.0050309099],
+    [-0.0258793760, 0.0048978774, 0.0019413644],
+    [0.0083617772, 0.0051287326, 0.0106117432],
+    [0.0000375066, -0.0127204956, -0.0018293038],
+    [-0.0128025141, 0.0155782794, 0.0051957933],
+    [0.0112845135, -0.0073053543, -0.0079337129],
+    [0.0100628392, -0.0006677797, 0.0100521425],
+    [-0.0215387998, 0.0163150578, -0.0111792592],
+    [-0.0007080403, -0.0090493030, -0.0027811432],
+    [0.0046982391, 0.0212079042, -0.0141170700],
+    [-0.0080066631, -0.0168998309, 0.0129841620],
+    [0.0115717669, -0.0122646449, -0.0129725854],
+    [-0.0185134490, 0.0059154596, 0.0106913209],
+    [-0.0001013437, 0.0023615367, 0.0090337307],
+    [0.0242642464, 0.0021852715, 0.0105767584],
+    [0.0019616191, 0.0016424068, 0.0079825548],
+    [-0.0141220362, -0.0052849539, -0.0174491286],
+    [-0.0033860970, 0.0097371172, 0.0192753777],
+    [-0.0102350631, 0.0188443477, -0.0080968138],
+    [0.0144707533, -0.0241650555, -0.0072975164],
+    [-0.0089984676, 0.0107435952, 0.0046491690],
+    [0.0038405397, 0.0065617358, 0.0067820845],
+    [0.0114007869, -0.0205424705, -0.0124314546],
+    [-0.0157943836, 0.0102914610, 0.0150190554],
+    [0.0211542054, -0.0033540953, -0.0126948925],
+    [0.0014274128, -0.0024963918, -0.0086416987],
+    [0.0158122486, 0.0046901818, 0.0004687632],
+    [0.0021237981, -0.0155157137, 0.0171681738],
+    [-0.0165933965, 0.0141287879, -0.0132486935],
+    [0.0059521777, 0.0106740265, -0.0119866709],
+    [-0.0043055703, -0.0020963994, -0.0134183514],
+    [0.0031538885, -0.0002041615, 0.0258426805],
+    [-0.0014508735, -0.0207269865, -0.0020479500],
+    [0.0018238207, 0.0283542050, 0.0039754432],
+    [-0.0043587621, -0.0106999042, -0.0104234424],
+    [-0.0031575287, -0.0083189264, 0.0023381322],
+    [0.0035294240, -0.0153885632, 0.0091260315],
+    [0.0008929414, 0.0269602185, -0.0094253428],
+    [-0.0084769328, -0.0105726449, 0.0081252711],
+    [-0.0121233430, 0.0045656311, -0.0202134020],
+    [0.0157505158, 0.0044208903, 0.0114505688],
+    [-0.0021105859, -0.0118643779, 0.0008398964],
+    [0.0209481406, -0.0003002984, 0.0056197160],
+    [-0.0231617977, 0.0097102784, -0.0083248363],
+    [-0.0024827193, -0.0025799594, -0.0019826506],
+    [0.0132111981, 0.0084119229, 0.0035322468],
+    [-0.0069407028, -0.0094872242, 0.0004083360],
+    [0.0019681104, 0.0068035525, -0.0036496208],
+    [-0.0180430822, 0.0049581726, -0.0182480612],
+    [0.0145156073, -0.0112132992, 0.0228945181],
+    [-0.0006930819, 0.0042925650, 0.0006438744],
+    [-0.0102843569, 0.0114889790, 0.0081632892],
+    [0.0126265296, -0.0233581016, -0.0044296084],
+    [-0.0030447891, -0.0083983915, -0.0210248834],
+    [-0.0037684943, -0.0018625883, 0.0242684218],
+    [-0.0005570660, 0.0060262432, -0.0169746763],
+]
+CHECKS += [
+    {
+        "name": "Gradient atom {} {} (PySCF)".format(atom, axis),
+        "match": r"^Gradient atom {} \S+ \(Ha/Bohr\):".format(atom) + ROW,
+        "group": index + 1,
+        "value": PYSCF_GRADIENT[atom - 1][index],
+        "tol": 1.0e-5,
+    }
+    for atom in range(1, len(PYSCF_GRADIENT) + 1)
+    for index, axis in enumerate("XYZ")
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

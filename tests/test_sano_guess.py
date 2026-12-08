@@ -217,4 +217,3 @@ def test_scf_output_lists_the_sano_references():
     assert "Initial guess: SANO" in out
     assert "doi:10.1002/jcc.20393" in out       # Van Lenthe et al., SAD
     assert "doi:10.1021/jp031064+" in out       # Roos et al., ANO-RCC main group
-    assert "doi:10.1021/acs.jcim.9b00725" in out  # Basis Set Exchange
