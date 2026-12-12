@@ -163,7 +163,7 @@ class DFT_Grad:
     use_gpu : bool, optional
         Evaluate the gradient on the GPU. ``None`` (default) inherits
         ``dft_obj.use_gpu``. The ECP term has no device implementation and stays
-        on the CPU.
+        on the CPU. Without CuPy the gradient is evaluated on the CPU, as the SCF is.
     ecp_grad_mode : {'analytical', 'fd'}, optional
         How to evaluate the ECP gradient term. 'analytical' (default)
         differentiates the series ECP integrals; 'fd' differentiates the ECP
@@ -207,7 +207,9 @@ class DFT_Grad:
         if use_gpu is None:
             use_gpu = bool(getattr(dft_obj, 'use_gpu', False))
         if use_gpu and cp is None:
-            raise RuntimeError('use_gpu=True was requested but CuPy is not available.')
+            print('GPU gradient requested but CuPy is not available; the gradient is evaluated on the CPU.',
+                  flush=True)
+            use_gpu = False
         self.use_gpu = bool(use_gpu)
         self._cp_stream = None      # set by calculate() for the duration of a device gradient
         if ecp_grad_mode not in ('analytical', 'fd'):

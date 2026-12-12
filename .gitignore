@@ -9,9 +9,22 @@ pyfock.egg-info/
 pyfock/.DS_Store
 docs/.DS_Store
 dist
-examples/ase_water_optimization/
-examples/calculations
 calculations
+
+# files the examples write (run them from examples/ or examples/gpu/)
+examples/**/*.cube
+examples/**/*.traj
+examples/**/*.png
+examples/**/ase_*/
+examples/**/calculations/
+examples/**/pyfock_calc/
+examples/**/embdpot
+examples/**/embdpot.npz
+examples/**/pbc_ring_*.xyz
+examples/Notebook_Tutorial/skala_ref_cache/
+examples/Notebook_Tutorial/opt_*_pyfock/
+benchmarks_tests/pbc_ring_*.xyz
+benchmarks_tests/ring_extrapolation.png
 examples/Notebook_Tutorial/caffeine.xyz
 examples/Notebook_Tutorial/decane.xyz
 examples/Notebook_Tutorial/h2o_exported.xyz

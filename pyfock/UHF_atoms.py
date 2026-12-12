@@ -42,7 +42,7 @@ try:
     import cupyx
     CUPY_AVAILABLE = True
 except Exception as e:
-    print('Cupy is not installed. GPU acceleration is not availble.')
+    print('Cupy is not installed. GPU acceleration is not available.')
     CUPY_AVAILABLE = False
     pass
 

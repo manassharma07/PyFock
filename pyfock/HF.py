@@ -38,5 +38,5 @@ try:
     from cupy import fuse
     import cupyx
 except Exception as e:
-    print('Cupy is not installed. GPU acceleration is not availble.')
+    print('Cupy is not installed. GPU acceleration is not available.')
     pass

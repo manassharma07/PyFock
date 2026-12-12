@@ -50,7 +50,7 @@ try:
     import cupyx
     CUPY_AVAILABLE = True
 except Exception as e:
-    print('Cupy is not installed. GPU acceleration is not availble.')
+    print('Cupy is not installed. GPU acceleration is not available.')
     CUPY_AVAILABLE = False
     pass
 from pyfock.DFT_Helper_Coulomb import density_fitting_prelims_for_DFT_development
@@ -1219,7 +1219,12 @@ class DFT:
                                                     
         residual = np.zeros((nKS + 1, 1))
         residual[-1] = -1.0
-        weights = scipy.linalg.solve(B,residual)
+        try:
+            weights = scipy.linalg.solve(B,residual)
+        except np.linalg.LinAlgError:
+            # The error vectors are linearly dependent, e.g. all zero when the SCF has converged in its
+            # first step (H2 in a minimal basis): there is nothing to extrapolate.
+            return F
 
         # weights is 1 x numFock + 1, but first numFock values
         # should sum to one if we are doing DIIS correctly
@@ -1425,8 +1430,10 @@ class DFT:
             xc = XC.canonical_skala_name(xc)
             # On a GPU run the model goes to the device along with everything else; on a CPU run
             # skala_gpu moves just the model, which is where nearly all of Skala's cost sits.
-            skala = XC.load_skala(xc, use_gpu=bool(self.use_gpu) or bool(self.skala_gpu))
-            if self.use_gpu:
+            # Without CuPy the SCF falls back to the CPU further down, so the model stays on the CPU too.
+            skala_on_gpu = (bool(self.use_gpu) and CUPY_AVAILABLE) or bool(self.skala_gpu)
+            skala = XC.load_skala(xc, use_gpu=skala_on_gpu)
+            if self.use_gpu and CUPY_AVAILABLE:
                 print('\nSkala will be evaluated on the GPU, like the rest of the SCF '
                       '(Integrals.eval_xc_skala_cupy).', flush=True)
             elif self.skala_gpu:

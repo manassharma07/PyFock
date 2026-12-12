@@ -1,4 +1,4 @@
-"""PySCF reference for short/ch4_pbe_cao_svp_gradient.
+"""PySCF reference for short/ch4_pbe_cao_svp_gradient, short/ch4_pbe_cao_svp_gradient_gpu_fallback.
 
 Methane: PBE DFT analytical gradient with def2-SVP in Cartesian AOs (CAO).
 

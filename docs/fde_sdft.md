@@ -27,7 +27,7 @@ energy, dmats = sdft.scf()
 Code: `pyfock/FDE.py`, `pyfock/sDFT.py`, `pyfock/Embedding_Helper.py` (shared machinery),
 `pyfock/Integrals/eval_xc_emb.py` and `eval_xc_emb_helpers.py` (grid kernels),
 `pyfock/XC/kinetic.py` (kinetic-energy functionals), `pyfock/Integrals/mmd_2c2e_symm.py`
-(Coulomb metric). Examples: `examples/ex49` to `ex53`. Tests: `tests/test_kedf.py`,
+(Coulomb metric). Examples: `examples/ex22` to `ex29`. Tests: `tests/test_kedf.py`,
 `tests/test_embedding_kernels.py`, `tests/test_fde_sdft.py`.
 
 Both modules are for closed-shell subsystems, with the natively implemented functionals: LDA, GGA,
@@ -328,7 +328,7 @@ method for the active subsystem is
 where both energies of `A` contain the expectation value of `v_emb` (PySCF's convention when the
 potential is added to `get_hcore`; TURBOMOLE reports them without it). `E_DFT[A in v_emb]` is
 `fde.energies['active_in_embedding_potential']`, and the expectation value alone is
-`fde.energies['embedding_potential_expectation']`. `examples/ex51` does this for CCSD in PySCF.
+`fde.energies['embedding_potential_expectation']`. `examples/ex29` does this for CCSD in PySCF.
 A Kohn-Sham calculation of the active subsystem in PySCF with the exported potential (PySCF's own
 grid and exact Coulomb term) reproduces `active_in_embedding_potential` to 2e-7 Ha.
 
@@ -351,7 +351,7 @@ energy and the timings of the step (section 6.1).
 With `env_dmat` the given matrix is used as the density matrix of the environment as it is, and
 the calculation of the isolated environment is skipped. It may be a sum of fragment densities, in
 particular `sDFT.total_density_matrix()` of an `sDFT` calculation of the environment alone
-(`examples/ex52`), which is the cheap way to a frozen density of a large environment of small
+(`examples/ex27`), which is the cheap way to a frozen density of a large environment of small
 molecules (section 7.2). The reported total energy then treats that density like the density of one
 determinant and lacks the non-additive kinetic energy between the fragments, a constant while the
 environment is frozen: adding `energies['kinetic_nonadditive']` of the `sDFT` calculation gives
@@ -504,7 +504,7 @@ orbitals of the whole system, so the approximate kinetic-energy functional acts 
 through the density, and the error is of second order in the difference between the subsystem
 density and the Kohn-Sham density. The subsystem calculation itself is not touched: `Total_energy`,
 the densities, the orbitals and the embedding potential stay as they are, and the result is
-`Harris_energy` (`pyfock.Embedding_Helper.harris_energy` does the work; `examples/ex54`).
+`Harris_energy` (`pyfock.Embedding_Helper.harris_energy` does the work; `examples/ex25`).
 
 Water clusters with def2-TZVP (PBE, LC94, monomolecular expansion, density fitting, level-3 grids),
 differences to Kohn-Sham DFT of the whole cluster in mHa:
@@ -752,7 +752,7 @@ once the molecule is surrounded, apart from the solve for the fitting coefficien
 
 * The environment as a single Kohn-Sham subsystem is the largest part, and every freeze-and-thaw
   cycle converges it again. For an environment of many small molecules its density can instead come
-  from `sDFT` of the environment alone and be passed as `env_dmat` (`examples/ex52`): 23 s instead
+  from `sDFT` of the environment alone and be passed as `env_dmat` (`examples/ex27`): 23 s instead
   of 32 s here, and the gap grows with the environment. Adding `kinetic_nonadditive` of that `sDFT`
   calculation to the FDE energy gives the energy of the subsystem functional with all fragments
   (checked against `sDFT` at the same densities to 2e-7 Ha, the difference of the two grids).

@@ -11,12 +11,12 @@ from pyscf import gto, scf
 EXAMPLE = (
     Path(__file__).resolve().parents[1]
     / "examples"
-    / "ex35_VQE_using_PyFock_and_Pennylane.py"
+    / "ex40_VQE_PennyLane.py"
 )
 
 
 def load_example():
-    spec = importlib.util.spec_from_file_location("ex35_PennyLane_VQE_integrals", EXAMPLE)
+    spec = importlib.util.spec_from_file_location("ex40_VQE_PennyLane", EXAMPLE)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

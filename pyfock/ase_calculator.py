@@ -162,9 +162,9 @@ class PyFockCalculator(Calculator):
     repetition: one water step costs about 10 s in a fresh process against 2 s in a warm one. Staying in-process is what makes
     ``skala_gpu=True`` pay off during an optimization, since the model is then loaded once rather than
     once per step. Nothing large is carried between steps either way -- only the converged density matrix
-    on disk, as the next SCF's starting guess. Two things to know: BLAS thread counts come from the
-    environment at import time, so set ``OMP_NUM_THREADS`` and friends before importing numpy rather than
-    relying on ``ncores``, and no per-step output file is written.
+    on disk, as the next SCF's starting guess. No per-step output file is written. The SCF and the gradient
+    limit the BLAS threads (OpenBLAS, MKL) to ``ncores`` themselves; Apple's Accelerate takes its thread
+    count from ``VECLIB_MAXIMUM_THREADS`` at start-up only.
     """
 
     implemented_properties = ["energy", "forces"]

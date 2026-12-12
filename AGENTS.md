@@ -118,12 +118,20 @@ Every user-facing feature gets a document, `docs/<feature>.md`, with:
 
 It also gets an entry in the feature list of `README.md`, and an example in `examples/`:
 
-- Name it `exNN_<Description>.py`, with the next free number.
+- Name it `exNN_<Area>_<topic>.py`, where the area groups it with its neighbours (`DFT`, `Properties`,
+  `Gradients`, `ASE`, `Skala`, `FDE`, `sDFT`, `Integrals`, ...). The examples are ordered as a course,
+  so give a new one the next free number; renumber only on purpose, and then keep the old-to-new
+  table in `examples/README.md` current.
+- Add it to the index in `examples/README.md`, with the extras it needs.
 - Keep it a minimal script that a user can copy: plain API calls, the default settings except the
   ones the feature is about, no output silencing, no helper functions and no bookkeeping.
-- Show one clear point, in a few lines.
+- Show one clear point, in a few lines. Two or three commented alternatives for the molecule, the
+  basis set or the functional are welcome, so that users see what they can switch.
 - Reuse the geometries in `examples/` (`h2o.xyz`, `h2o_dimer.xyz`, ...).
+- Where the feature runs on the GPU, add `examples/gpu/exNN_<Area>_<topic>_gpu.py` with the number
+  of the CPU example it mirrors, reading the geometries from `../`.
 - Where `README.md` describes the feature, link the example.
+- Files an example writes (cube files, trajectories, run folders) go into `.gitignore`.
 
 The directory test and the example have different jobs: the test checks numbers, and the example
 shows usage. A feature needs both.

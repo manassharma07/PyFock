@@ -265,6 +265,9 @@ print(f"Total Energy: {energy} Ha")
 
 `xc` also accepts LibXC IDs instead of a name — `xc=[101, 130]` is the same PBE as `xc='PBE'`.
 
+The same calculation is [`examples/ex01_DFT_first_calculation.py`](examples/ex01_DFT_first_calculation.py). The
+[examples](examples/README.md) go on from there, one feature each, with GPU versions in `examples/gpu`.
+
 ## Usage
 
 ### Computing Molecular Integrals
@@ -331,7 +334,7 @@ the `xc` argument and nothing else changes:
 ```python
 from pyfock import Basis, DFT, Grids, Mol
 
-mol      = Mol(coordfile='H2O.xyz')
+mol      = Mol(coordfile='h2o.xyz')
 basis    = Basis(mol, {'all': Basis.load(mol=mol, basis_name='def2-SVP')})
 auxbasis = Basis(mol, {'all': Basis.load(mol=mol, basis_name='def2-universal-jfit')})
 
@@ -341,7 +344,7 @@ energy, dmat = dftObj.scf()
 ```
 
 Available names are `skala-1.1` (recommended), `skala-1.1-rev1`, `skala-1.1-rev0` and `skala-1.0`.
-See [`examples/ex44_Skala_neural_functional.py`](examples/ex44_Skala_neural_functional.py) for a runnable
+See [`examples/ex20_Skala_neural_functional.py`](examples/ex20_Skala_neural_functional.py) for a runnable
 version, with and without the dispersion correction.
 
 Two Kaggle notebooks walk through the integration and can be run in the browser:
@@ -445,7 +448,7 @@ parametrisation yourself — `dispersion='pbe'`, `dispersion='b3lyp'` — and tu
 [`pyfock.Dispersion`](pyfock/Dispersion.py) also exposes `d3_energy` and `d3_energy_and_gradient`
 directly, the latter giving `dE_disp/dR` — which `DFT_Grad` forces already contain, so do not add it to
 them a second time. See
-[`examples/ex43_D3_dispersion_correction.py`](examples/ex43_D3_dispersion_correction.py).
+[`examples/ex10_DFT_D3_dispersion.py`](examples/ex10_DFT_D3_dispersion.py).
 
 The ASE calculator uses the same backend by default, and like `DFT` it takes Skala's parametrisation
 from the checkpoint, so Skala needs no `dispersion_kwargs`; any other functional must name its own:
@@ -724,7 +727,7 @@ as much as 156 Kohn-Sham calculations of one molecule, and FDE of caffeine in 51
 system; with PBE0 for the caffeine in 22 PBE water molecules FDE takes 12 s against 89 s for a PBE0
 Kohn-Sham calculation of the whole system. See [docs/fde_sdft.md](docs/fde_sdft.md) for the method, the basis-function conventions of
 the stored potential, the validation, how close sDFT is to Kohn-Sham DFT, and the timings, and
-`examples/ex49` to `ex53`.
+`examples/ex22` to `ex29`.
 
 ### Analytical Forces & Geometry Optimization
 
@@ -826,10 +829,10 @@ between them:
 PyFockCalculator(functional="skala-1.1", run_in_process=True)
 ```
 
-It is the faster choice for Skala by a wide margin; keep the subprocess for long unattended runs. BLAS
-reads its thread count from the environment when numpy is first imported, so with `run_in_process=True`
-set `OMP_NUM_THREADS` at the top of your script rather than relying on `ncores` alone. See
-[`examples/ex45_ASE_geometry_optimization_with_Skala.py`](examples/ex45_ASE_geometry_optimization_with_Skala.py).
+It is the faster choice for Skala by a wide margin; keep the subprocess for long unattended runs. The
+SCF and the gradient limit NumPy's BLAS threads (OpenBLAS, MKL) to `ncores` themselves; only Apple's
+Accelerate, which NumPy 2 uses on macOS, takes its thread count from `VECLIB_MAXIMUM_THREADS` at start-up. See
+[`examples/ex21_Skala_geometry_optimization.py`](examples/ex21_Skala_geometry_optimization.py).
 
 #### Starting densities along an optimization path
 
