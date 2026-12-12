@@ -92,7 +92,8 @@ Most cases use the production settings, that is, the defaults:
 
 The cases vary:
 
-- the functional (LDA, GGA, meta-GGA, hybrids, HF);
+- the functional: HF, and every natively implemented functional (LDA, GGA, meta-GGA, hybrids),
+  each checked against PySCF;
 - Cartesian or spherical AOs, and the basis set;
 - energy, gradient or dipole moment;
 - effective core potentials and charge;

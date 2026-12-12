@@ -1,4 +1,4 @@
-"""PySCF reference for short/h2o_spwmod_sao_svp.
+"""PySCF reference for short/h2o_spwmod_sao_svp, gpu/h2o_spwmod_sao_svp.
 
 Water: LDA (Slater + modified PW92) DFT energy with def2-SVP in spherical AOs (SAO).
 

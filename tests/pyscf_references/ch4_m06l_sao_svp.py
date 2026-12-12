@@ -1,4 +1,4 @@
-"""PySCF reference for short/ch4_m06l_sao_svp.
+"""PySCF reference for short/ch4_m06l_sao_svp, gpu/ch4_m06l_sao_svp.
 
 Methane: M06L DFT energy with def2-SVP in spherical AOs (SAO).
 

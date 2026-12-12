@@ -1,4 +1,4 @@
-"""PySCF reference for short/h2o_blyp_sao_svp.
+"""PySCF reference for short/h2o_blyp_sao_svp, gpu/h2o_blyp_sao_svp.
 
 Water: BLYP DFT energy with def2-SVP in spherical AOs (SAO).
 

@@ -1,4 +1,4 @@
-"""PySCF reference for short/h2o_pbe_sao_svp_no_df.
+"""PySCF reference for short/h2o_pbe_sao_svp_no_df, short/h2o_pbe_sao_svp_no_df_direct, gpu/h2o_pbe_sao_svp_no_df_direct.
 
 Water: PBE DFT energy with def2-SVP in spherical AOs (SAO).
 

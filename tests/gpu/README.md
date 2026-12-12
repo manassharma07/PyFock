@@ -15,6 +15,8 @@ case therefore checks that the GPU code reproduces the CPU:
 Grid point counts are not compared, because the GPU generates and prunes the grid itself. Where
 the CPU case has PySCF values, the GPU case checks the same numbers.
 
+Every natively implemented functional has a case, because each has its own CuPy kernel.
+
 Most cases use the GPU defaults: `XC_algo` 4, and `DF_algo` 12 (11 with exact exchange). The
 older paths are kept by:
 

@@ -91,7 +91,7 @@ dftObj.ncores = ncores
 dftObj.save_ao_values = True # Requires more memory but is faster
 dftObj.isDF = False # Disable density fitting
 dftObj.direct_scf = True # Coulomb matrix is computed on the fly without storing the large 4c2e ERI tensor.
-dftObj.rys = False # By default PyFock uses Rys quadrature for the evaluation of the ERIs. But Obara-Saika (OS) scheme is faster for direct_scf.
+dftObj.rys = False # Obara-Saika (OS) scheme instead of the default Rys quadrature. Both give the same energy; Rys is as fast or faster, also for direct_scf.
 energyCrysX, dmat = dftObj.scf()
 
 

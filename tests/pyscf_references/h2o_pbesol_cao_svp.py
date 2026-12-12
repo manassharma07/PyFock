@@ -1,4 +1,4 @@
-"""PySCF reference for short/h2o_pbesol_cao_svp.
+"""PySCF reference for short/h2o_pbesol_cao_svp, gpu/h2o_pbesol_cao_svp.
 
 Water: PBESOL DFT energy with def2-SVP in Cartesian AOs (CAO).
 

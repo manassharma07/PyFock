@@ -1,4 +1,4 @@
-"""PySCF reference for short/ch4_bp86_cao_svp.
+"""PySCF reference for short/ch4_bp86_cao_svp, gpu/ch4_bp86_cao_svp.
 
 Methane: BP86 DFT energy with def2-SVP in Cartesian AOs (CAO).
 

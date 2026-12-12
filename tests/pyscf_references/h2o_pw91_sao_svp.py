@@ -1,4 +1,4 @@
-"""PySCF reference for short/h2o_pw91_sao_svp.
+"""PySCF reference for short/h2o_pw91_sao_svp, gpu/h2o_pw91_sao_svp.
 
 Water: PW91 DFT energy with def2-SVP in spherical AOs (SAO).
 
