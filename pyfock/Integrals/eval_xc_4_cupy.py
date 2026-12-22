@@ -25,8 +25,7 @@ evaluated on those (the native CuPy implementations, or pylibxc on the host), an
 functions of pass 1, still in memory, with its derivatives (``Bm = f0 chi + f . grad chi``), forms
 ``M = chi^T Bm`` with a batched GEMM and adds the upper triangle of ``M + M^T`` to the potential matrix. The
 basis functions are evaluated once per evaluation, at the price of one functional call per chunk (a few for a
-large grid; functionals made of many small kernels, such as r2SCAN's finite differences, pay their launches
-per chunk).
+large grid; functionals made of many small kernels, such as the meta-GGAs, pay their launches per chunk).
 
 **Precision.** ``precision=cupy.float32`` evaluates the basis functions, the density-matrix blocks and
 the GEMMs in single precision (the dynamic precision of the SCF), with the point-to-shell offsets taken

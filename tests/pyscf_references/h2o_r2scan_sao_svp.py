@@ -1,4 +1,4 @@
-"""PySCF reference for short/h2o_r2scan_sao_svp, gpu/h2o_r2scan_sao_svp.
+"""PySCF reference for short/h2o_r2scan_sao_svp, gpu/h2o_r2scan_sao_svp, short/h2o_r2scan_sao_svp_gradient, gpu/h2o_r2scan_sao_svp_gradient.
 
 Water: R2SCAN DFT energy with def2-SVP in spherical AOs (SAO).
 
@@ -22,3 +22,6 @@ mf.grids.level = 3
 mf.conv_tol = 1e-11
 mf.max_cycle = 100
 print(f"Total energy (Ha) = {mf.kernel():.10f}")
+gradient = mf.nuc_grad_method().kernel()
+for index, row in enumerate(gradient, start=1):
+    print(f"Gradient atom {index} (Ha/Bohr) = {row[0]:.10f} {row[1]:.10f} {row[2]:.10f}")

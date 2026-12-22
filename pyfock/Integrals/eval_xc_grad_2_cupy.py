@@ -12,16 +12,15 @@ pylibxc, and the optional grid response. As on the CPU (and in the GPU SCF drive
 hybrid (its exact exchange is not an XC term): the derivatives of the components are summed.
 Laplacian-dependent meta-GGAs are not supported (neither is the SCF).
 
-A note on r2SCAN, which speeds up much less than the rest (~2.5x overall against ~7x for PBE). Its
-native implementation has no analytic potential: it finite-differences its own energy expression,
-seven evaluations of ~160 elementwise operations per call. That is ~2000 kernel launches whatever
-the block size, so on the device the call is launch-bound -- measured at 24 ms for a 20k-point block
-and 21 ms for a 120k-point one, against 63 ms and 425 ms on the host. Calling it once per grid block
-therefore pays the fixed cost 15 times over. Evaluating it once for the whole grid would need the
+A note on functionals made of many elementwise operations. While the potential of r2SCAN still came from
+finite differences of its energy expression (the native meta-GGAs have analytic derivatives now), it took
+seven evaluations of ~160 operations per call, ~2000 kernel launches whatever the block size, so on the device
+the call was launch-bound -- measured at 24 ms for a 20k-point block and 21 ms for a 120k-point one,
+against 63 ms and 425 ms on the host (~2.5x overall speedup against ~7x for PBE). Calling it once per
+grid block pays the fixed cost 15 times over. Evaluating it once for the whole grid would need the
 two-pass shape of eval_xc_grad_skala_cupy (density pass, one functional call, contraction pass) at
 the cost of a second AO evaluation; it was measured at ~0.3 s of caffeine's 0.84 s XC gradient and
-judged not worth restructuring the path for. The same finite differencing is also why r2SCAN's
-device/host agreement is ~1e-9 rather than the ~1e-12 an analytic functional gives.
+judged not worth restructuring the path for.
 """
 import numpy as np
 

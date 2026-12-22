@@ -142,7 +142,9 @@ semilocal part of a hybrid, a given `xc_nadd`), both have to be evaluated at `rh
 subsystem whose density reaches a point, not once per point as in a Kohn-Sham calculation: 6.8
 subsystems per point for a water cluster at the default cutoff. For PBE0 this doubles the time of
 the grid pass; for a meta-GGA, whose native implementation costs ten times PBE per point (685 ns
-for TPSS and 990 ns for r2SCAN against 68 ns), it is the largest part of a cycle. The kernel
+for TPSS and 990 ns for r2SCAN against 68 ns when this was measured), it is the largest part of a
+cycle. (Both have had analytic potentials since and cost about twice PBE; the meta-GGA times in this
+document are from before, see section 4.1 of `docs/xc_algo3.md` for new ones.) The kernel
 therefore gathers, for every subsystem on a leaf, the points where `rho_I` exceeds
 `sDFT.rho_cutoff_xc` and evaluates the two functionals only there (`rho_cutoff` keeps deciding
 where the cheap kinetic functional of `rho_I` is evaluated). What a larger value neglects is the
@@ -420,7 +422,7 @@ PBE0 or B3LYP Kohn-Sham calculation of the active subsystem in PySCF with the ex
 reproduces `active_in_embedding_potential` to 2e-7 Ha.
 
 **Meta-GGA subsystems.** Without a frozen density the kernel of `FDE` reproduces the term of
-XC_algo=3 (energy to 1e-13, matrix to 1e-12 for TPSS and 3e-10 for r2SCAN), the potential with a
+XC_algo=3 (energy to 1e-13, matrix to 1e-12 for TPSS), the potential with a
 frozen density is the derivative of the energy (TPSS with PBE as the non-additive functional and
 APBEK), and the isolated environment of a TPSS calculation agrees with `DFT` to 1e-6 Ha (two grids).
 The block kernel of `sDFT` gives the same for one subsystem and, for two, the potential blocks of

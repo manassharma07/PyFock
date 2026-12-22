@@ -163,10 +163,7 @@ def test_subsystem_kernel_with_meta_gga_and_hybrid_functionals(dimer, xc):
     enA, vA = emb.eval_embedded(pA, DA, funcs, emb.make_background(funcs, rB, gB, w, 1), ncores=1)
     enB, vB = emb.eval_embedded(pB, DB, funcs, emb.make_background(funcs, rA, gA, w, 1), ncores=1)
     sh_sub = (np.asarray(bU.bfs_atoms)[pU.shell['sh_bf0']] >= 3).astype(np.int64)
-    # The two kernels form the densities on the grid in different orders. The r2SCAN potential
-    # changes by up to 3.5e-10 when the density matrix changes by one ulp (TPSS: 1e-12, values up to
-    # 3.3), so for r2SCAN the kernels agree to that level only.
-    tol = 1e-9 if xc == 'R2SCAN' else 1e-10
+    tol = 1e-10
     for chunks, ncores in ((1, 1), (5, 2), (2048, 3)):      # one chunk, a few, one per leaf; several threads
         sg = emb.SubsystemGrid(pU, sh_sub, chunks=chunks)
         D = sg.pack([DA, DB])

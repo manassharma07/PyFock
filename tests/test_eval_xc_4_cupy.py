@@ -39,8 +39,8 @@ WATER = [["O", 0.0, 0.0, 0.117], ["H", 0.0, 0.757, -0.467], ["H", 0.0, -0.757, -
 TWO_WATERS = list(WATER) + [[s, x + 2.9, y + 0.3, z - 0.2] for s, x, y, z in WATER]
 
 FUNCTIONALS = ["LDA", "PBE", "BLYP", "B3LYP", "TPSS", "R2SCAN"]
-# r2SCAN differentiates its own energy expression by finite differences, in a different order on the CPU
-# (point-wise Numba) and on the GPU (CuPy arrays): its potential agrees to ~1e-9 instead of ~1e-13.
+# These tolerances date from the finite-difference potentials of the meta-GGAs, which agreed between the CPU and
+# the GPU to ~1e-9 only for r2SCAN. The potentials are analytic now; they can be tightened after a run on a GPU.
 V_TOL = {"R2SCAN": 5e-9, "TPSS": 1e-10}
 
 
@@ -139,9 +139,7 @@ def test_gradient_matches_cpu_algorithm_3(grid_system, funcname, response):
                                   grid_response=response, plan=plan)
     r4 = Integrals.eval_xc_grad_4_cupy(basis, dmat, grids.weights, grids.coords, funcid=funcid, grids=grids,
                                        grid_response=response, plan=plan)
-    # the meta-GGAs differ by their functional derivatives (see V_TOL): r2SCAN's finite differences come out
-    # ~1e-8 apart between the point-wise CPU and the array GPU implementations (9.9e-9 for the grid-response
-    # term here on an i9, more with a Broadwell CPU as the reference)
+    # the tolerances of the meta-GGAs are those of their earlier finite-difference potentials (see V_TOL)
     tol = {"R2SCAN": 5e-8, "TPSS": 1e-9}.get(funcname, 1e-11)
     if response:
         d3, a3 = r3

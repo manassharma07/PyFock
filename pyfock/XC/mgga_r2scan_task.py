@@ -4,8 +4,30 @@ except Exception:
     cp = None
 import numpy as np
 
+from .mgga_helpers import PBE_BETA, PBE_GAMMA, PW92_UNPOLARIZED, potentials, pw92, pw92_second_derivative
 
-_R2SCAN_X_PARAMS = (0.667, 0.8, 1.24, 0.065, 0.001, 0.361)
+
+# r2SCAN (Furness, Kaplan, Ning, Perdew and Sun, J. Phys. Chem. Lett. 11, 8208 (2020))
+_R2SCAN_ETA = 0.001
+_R2SCAN_DP4 = 0.361 ** 4
+# the switching functions f(alpha) of exchange and correlation: (c1, c2, d) and the polynomial of 0 < alpha <= 2.5
+_R2SCAN_X_SWITCH = (0.667, 0.8, 1.24)
+_R2SCAN_X_POLY = (1.0, -0.667, -0.4445555, -0.663086601049, 1.45129704449, -0.887998041597, 0.234528941479,
+                  -0.023185843322)
+_R2SCAN_C_SWITCH = (0.64, 1.5, 0.7)
+_R2SCAN_C_POLY = (1.0, -0.64, -0.4352, -1.535685604549, 3.061560252175, -1.915710236206, 0.516884468372,
+                  -0.051848879792)
+# exchange: k1, h0, a1, mu and the coefficient of p exp(-p^2 / dp2^4)
+_R2SCAN_X_K1 = 0.065
+_R2SCAN_X_H0 = 1.174
+_R2SCAN_X_A1 = 4.9479
+_R2SCAN_X_MU = 10.0 / 81.0
+_R2SCAN_X_C2 = -0.162742215233874 * (20.0 / 27.0 + 5.0 * _R2SCAN_ETA / 3.0)
+# correlation: the single-orbital limit (b1, b2, b3, chi_inf) and the slope of the polynomial above at alpha = 1
+_R2SCAN_C_LOW = (0.0285764, 0.0889, 0.125541, 0.12802585262625815)
+_R2SCAN_C_DF2 = sum(k * c for k, c in enumerate(_R2SCAN_C_POLY))
+
+# TASK (Aschebrock and Kuemmel, Phys. Rev. Research 1, 033082 (2019))
 _TASK_C = 4.9479
 _TASK_D = 10.0
 _TASK_H0X = 1.174
@@ -13,361 +35,260 @@ _TASK_ANU = (0.938719, -0.076371, -0.0150899)
 _TASK_BNU = (-0.628591, -2.10315, -0.5, 0.103153, 0.128591)
 
 
-def _cbrt(x, xp):
-    return x ** (1.0 / 3.0)
+def _r2scan_variables(rho, sigma, tau, xp):
+    """rho and rho^(1/3) above the cut-off, and p = s^2 and the regularized alpha of r2SCAN with their derivatives.
 
-
-def _pw3(cond, a, b, xp):
-    return xp.where(cond, a, b)
-
-
-def _pw5(cond1, a, cond2, b, c, xp):
-    return xp.where(cond1, a, xp.where(cond2, b, c))
-
-
-def _finite_difference_vxc(energy_func, rho, sigma, tau, xp):
-    eps = energy_func(rho, sigma, tau)
-
-    hr = 1e-5 * xp.maximum(xp.abs(rho), 1e-3)
-    hs = 1e-7 * xp.maximum(xp.abs(sigma), 1e-6)
-    ht = 1e-5 * xp.maximum(xp.abs(tau), 1e-6)
-
-    fp = (rho + hr) * energy_func(rho + hr, sigma, tau)
-    rm = xp.maximum(rho - hr, 1e-12)
-    fm = rm * energy_func(rm, sigma, tau)
-    vrho = (fp - fm) / ((rho + hr) - rm)
-
-    sp = sigma + hs
-    sm = xp.maximum(sigma - hs, 0.0)
-    vsigma = ((rho * energy_func(rho, sp, tau)) - (rho * energy_func(rho, sm, tau))) / (sp - sm + 1e-30)
-
-    tp = tau + ht
-    tm = xp.maximum(tau - ht, 1e-14)
-    vtau = ((rho * energy_func(rho, sigma, tp)) - (rho * energy_func(rho, sigma, tm))) / (tp - tm)
-
-    eps = xp.where(xp.isfinite(eps), eps, 0.0)
-    vrho = xp.where(xp.isfinite(vrho), vrho, 0.0)
-    vsigma = xp.where(xp.isfinite(vsigma), vsigma, 0.0)
-    vtau = xp.where(xp.isfinite(vtau), vtau, 0.0)
-    return eps, vrho, vsigma, vtau
-
-
-def _r2scan_x_energy(rho, sigma, tau, xp):
-    c1, c2, d, k1, eta, dp2 = _R2SCAN_X_PARAMS
+    alpha = (tau - tau_W) / (tau_unif + eta tau_W), p = sigma / (4 (3 pi^2)^(2/3) rho^(8/3)).
+    """
     rho = xp.maximum(rho, 1e-12)
     sigma = xp.maximum(sigma, 1e-30)
     tau = xp.maximum(tau, 1e-14)
-
-    pi = xp.pi
-    cbrt2 = 2.0 ** (1.0 / 3.0)
-    cbrt3 = 3.0 ** (1.0 / 3.0)
-    cbrt6 = 6.0 ** (1.0 / 3.0)
-    cbrtpi = pi ** (1.0 / 3.0)
-
-    t7 = cbrt3 / cbrtpi
-    t20 = _cbrt(rho, xp)
-    t22 = 20.0 / 27.0 + 5.0 * eta / 3.0
-    t24 = cbrt6 * cbrt6
-    t25 = pi * pi
-    t26 = _cbrt(t25, xp)
-    t29 = t24 / (t26 * t25)
-    t30 = sigma * sigma
-    t38 = cbrt2 / (t20 * rho**5)
-    t45 = xp.exp(-t29 * t30 * t38 / (288.0 * dp2**4))
-    t49 = (-0.162742215233874 * t22 * t45 + 10.0 / 81.0) * cbrt6
-    t52 = t49 / (t26 * t26)
-    t53 = cbrt2 * cbrt2
-    t58 = sigma * t53 / (t20 * t20 * rho * rho)
-    t61 = k1 + t52 * t58 / 24.0
-    t65 = k1 * (1.0 - k1 / t61)
-    t71 = tau * t53 / (t20 * t20 * rho) - t58 / 8.0
-    t78 = 0.3 * t24 * t26 * t26 + eta * sigma * t53 / (8.0 * t20 * t20 * rho * rho)
-    t80 = t71 / t78
-    t81 = t80 <= 0.0
-    t89 = t80 <= 2.5
-    t90 = 2.5 < t80
-
-    t83 = _pw3(0.0 < t80, 0.0, t80, xp)
-    t88 = xp.exp(-c1 * t83 / (1.0 - t83))
-    t91 = _pw3(t90, 2.5, t80, xp)
-    t93 = t91 * t91
-    t95 = t93 * t91
-    t97 = t93 * t93
-    t99 = t97 * t91
-    t101 = t97 * t93
-    t106 = _pw3(t90, t80, 2.5, xp)
-    t110 = xp.exp(c2 / (1.0 - t106))
-    t112 = _pw5(
-        t81,
-        t88,
-        t89,
-        1.0
-        - 0.667 * t91
-        - 0.4445555 * t93
-        - 0.663086601049 * t95
-        + 1.45129704449 * t97
-        - 0.887998041597 * t99
-        + 0.234528941479 * t101
-        - 0.023185843322 * t97 * t95,
-        -d * t110,
-        xp,
-    )
-    t115 = t112 * (0.174 - t65) + t65 + 1.0
-
-    t125 = t24 / t26 * xp.sqrt(sigma) * cbrt2 / (t20 * rho)
-    t126 = xp.sqrt(t125)
-    t131 = 1.0 - xp.exp(-9.8958 * xp.sqrt(3.0) / t126)
-    return -0.75 * t7 * t20 * t115 * t131
+    kf2 = (3.0 * np.pi * np.pi) ** (2.0 / 3.0)
+    rho13 = rho ** (1.0 / 3.0)
+    dp_dsigma = 1.0 / (4.0 * kf2 * rho13 ** 8)
+    p = sigma * dp_dsigma
+    dp_drho = -8.0 / 3.0 * p / rho
+    tau_unif = 0.3 * kf2 * rho13 ** 5
+    tau_w = sigma / (8.0 * rho)
+    denom = tau_unif + _R2SCAN_ETA * tau_w
+    alpha = (tau - tau_w) / denom
+    dalpha_drho = (tau_w - alpha * (5.0 / 3.0 * tau_unif - _R2SCAN_ETA * tau_w)) / (rho * denom)
+    dalpha_dsigma = -(1.0 + _R2SCAN_ETA * alpha) / (8.0 * rho * denom)
+    dalpha_dtau = 1.0 / denom
+    return rho, rho13, p, dp_drho, dp_dsigma, alpha, dalpha_drho, dalpha_dsigma, dalpha_dtau
 
 
-def _r2scan_c_energy(rho, sigma, tau, xp):
-    eta = 0.001
-    rho = xp.maximum(rho, 1e-12)
-    sigma = xp.maximum(sigma, 0.0)
-    tau = xp.maximum(tau, 1e-14)
-
-    pi = xp.pi
-    cbrt2 = 2.0 ** (1.0 / 3.0)
-    cbrt3 = 3.0 ** (1.0 / 3.0)
-    cbrt4 = 4.0 ** (1.0 / 3.0)
-    cbrt6 = 6.0 ** (1.0 / 3.0)
-
-    t4 = _cbrt(1.0 / pi, xp)
-    t5 = cbrt3 * t4
-    t7 = cbrt4 * cbrt4
-    t8 = _cbrt(rho, xp)
-    t10 = t7 / t8
-    t11 = t5 * t10
-    t13 = 1.0 + 0.053425 * t11
-    t14 = xp.sqrt(t11)
-    t16 = 0.8969 * t11
-    t17 = t11 ** 1.5
-    t18 = 0.204775 * t17
-    t21 = cbrt3 * cbrt3 * t4 * t4
-    t22 = t8 * t8
-    t25 = t21 * cbrt4 / t22
-    t26 = 0.123235 * t25
-    t27 = 3.79785 * t14 + t16 + t18 + t26
-    t31 = xp.log(1.0 + 16.081979498692535067 / t27)
-    t33 = 0.0621814 * t13 * t31
-    t60 = 1.0 - xp.log(2.0)
-    t61 = pi * pi
-    t63 = t60 / t61
-    t69 = 1.0 / t60
-    t74 = xp.exp(t33 * t69 * t61)
-    t75 = t74 - 1.0
-    t77 = 1.0 + 0.025 * t11
-    t79 = 1.0 + 0.04445 * t11
-    t81 = t77 / t79
-    t82 = rho * rho
-    t84 = 1.0 / t8 / t82
-    t93 = 1.0 / t75
-    t95 = cbrt4 * t69 * t93 * cbrt3 * cbrt3 / t4
-    t101 = t69
-    t102 = t93
-    t103 = 2.0
-    t104 = t103 * t14
-    t106 = 0.03138525 * t11
-    t107 = 1.0 + 0.022225 * t104 + t106
-    t108 = t107 * t107
-    t114 = 1.0 / t108
-    t116 = t103 / t14
-    t118 = 0.04445 * t116 + 0.125541
-    t122 = 1.898925 * t104 + t16 + t18 + t26
-    t126 = xp.log(1.0 + 16.081979498692535067 / t122)
-    t128 = t122 * t122
-    t130 = t13 / t128
-    t132 = xp.sqrt(t11)
-    t135 = 3.79785 * t116 + 3.5876 + 1.22865 * t132 + 0.24647 * t11
-    t136 = 1.0 / (1.0 + 16.081979498692535067 / t122)
-    t137 = t135 * t136
-    t141 = 2.58925 * t104 + 0.905775 * t11 + 0.1100325 * t17 + 0.1241775 * t25
-    t144 = 1.0 + 29.608749977793437516 / t141
-    t145 = xp.log(t144)
-    t149 = t141 * t141
-    t154 = 5.1785 * t116 + 3.6231 + 0.660195 * t132 + 0.248355 * t11
-    t157 = t154 / (t149 * t144)
-    t160 = 0.0285764 * t114 * t118 + 0.01328816518 * t126 - t130 * t137
-    t165 = 1.0 + 0.04445 * t14 + t106
-    t166 = 1.0 / t165
-    t172 = 5.0 * t5 * t10 * t160 - 45.0 * eta * (-0.0285764 * t166 + t33)
-    t174 = t101 * t102 * t172
-    t176 = _cbrt(t61, xp)
-    t177 = t176 * t176
-    t179 = cbrt6 / t177
-    t180 = cbrt2 * cbrt2
-    t181 = t179 * t180
-    t183 = 1.0 / t22 / t82
-    t184 = sigma * t183
-    t185 = cbrt6 * cbrt6
-    t188 = t185 / (t176 * t61)
-    t189 = sigma * sigma
-    t194 = 1.0 / t8 / (t82 * t82 * rho)
-    t198 = xp.exp(-0.20444604078896369094 * t188 * cbrt2 * t189 * t194)
-    t200 = t181 * t184 * t198
-    t203 = 1.0 + 0.027439371595564631661 * t81 * sigma * t84 * cbrt2 * t95 + 0.043341108700271342816 * t174 * t200
-    t204 = t203 ** 0.25
-    t211 = t63 * xp.log(t75 * (1.0 - 1.0 / t204) + 1.0)
-    t216 = tau / (t22 * rho) - t184 / 8.0
-    t223 = 0.15 * t185 * t177 * cbrt2 + eta * sigma * t183 / 8.0
-    t225 = t216 / t223
-    t226 = t225 <= 0.0
-    t234 = t225 <= 2.5
-    t235 = 2.5 < t225
-    t228 = _pw3(0.0 < t225, 0.0, t225, xp)
-    t233 = xp.exp(-0.64 * t228 / (1.0 - t228))
-    t236 = _pw3(t235, 2.5, t225, xp)
-    t238 = t236 * t236
-    t240 = t238 * t236
-    t242 = t238 * t238
-    t244 = t242 * t236
-    t246 = t242 * t238
-    t251 = _pw3(t235, t225, 2.5, xp)
-    t255 = xp.exp(1.5 / (1.0 - t251))
-    t257 = _pw5(
-        t226,
-        t233,
-        t234,
-        1.0
-        - 0.64 * t236
-        - 0.4352 * t238
-        - 1.535685604549 * t240
-        + 3.061560252175 * t242
-        - 1.915710236206 * t244
-        + 0.516884468372 * t246
-        - 0.051848879792 * t242 * t240,
-        -0.7 * t255,
-        xp,
-    )
-    t261 = xp.exp(t166) - 1.0
-    t266 = 1.0 + 0.021337642104376358333 * t179 * t180 * sigma * t183
-    t269 = 1.0 - 1.0 / (t266 ** 0.25)
-    t272 = xp.log(t261 * t269 + 1.0)
-    t276 = -0.0285764 * t166 + 0.0285764 * t272 + t33 - t211
-    return -t33 + t211 + t257 * t276
+def _r2scan_switch(alpha, params, poly, xp):
+    """f(alpha) and df/dalpha: exp(-c1 a / (1 - a)) below 0, a polynomial up to 2.5, -d exp(c2 / (1 - a)) above."""
+    c1, c2, d = params
+    below = alpha <= 0.0
+    above = alpha > 2.5
+    a_low = xp.where(below, alpha, 0.0)
+    u_low = 1.0 / (1.0 - a_low)
+    f_low = xp.exp(-c1 * a_low * u_low)
+    u_high = 1.0 / (1.0 - xp.where(above, alpha, 3.0))
+    f_high = -d * xp.exp(c2 * u_high)
+    a_mid = xp.where(below | above, 0.0, alpha)
+    f_mid = poly[7] + 0.0 * a_mid
+    df_mid = 0.0 * a_mid
+    for k in range(6, -1, -1):
+        df_mid = df_mid * a_mid + f_mid
+        f_mid = f_mid * a_mid + poly[k]
+    f = xp.where(below, f_low, xp.where(above, f_high, f_mid))
+    df = xp.where(below, -c1 * u_low * u_low * f_low, xp.where(above, c2 * u_high * u_high * f_high, df_mid))
+    return f, df
 
 
-def _task_x_energy(rho, sigma, tau, xp):
-    rho = xp.maximum(rho, 1e-12)
-    sigma = xp.maximum(sigma, 1e-30)
-    tau = xp.maximum(tau, 1e-14)
+def _r2scan_x(rho, sigma, tau, xp):
+    """eps, vrho, vsigma, vtau of r2SCAN exchange (LibXC 497) with analytic derivatives.
 
-    pi = xp.pi
-    cbrt2 = 2.0 ** (1.0 / 3.0)
-    cbrt3 = 3.0 ** (1.0 / 3.0)
-    cbrt6 = 6.0 ** (1.0 / 3.0)
-    cbrtpi = pi ** (1.0 / 3.0)
-    task_bnu = _TASK_BNU
-    task_anu = _TASK_ANU
+    eps = -(3/4) (3/pi)^(1/3) rho^(1/3) [h1(p) + f(alpha) (h0 - h1(p))] g(p), with
+    h1 = 1 + k1 y / (k1 + y), y = (c2 exp(-p^2 / dp2^4) + mu) p and g = 1 - exp(-a1 p^(-1/4)).
 
-    t7 = cbrt3 / cbrtpi
-    t19 = _cbrt(rho, xp)
-    t23 = _cbrt(pi * pi, xp)
-    t24 = t23 * t23
-    t28 = cbrt2 * cbrt2
-    t30 = rho * rho
-    t31 = t19 * t19
-    t32 = t31 * t30
-    t36 = cbrt6 / t24 * sigma * t28 / t32 / 24.0
-    t37 = 0.0 < t36
-    t38 = _pw3(t37, t36, 0.0, xp)
-    t42 = xp.exp(-_TASK_C / (t38 ** 0.25))
-    t44 = _pw3(t37, 1.0 - t42, 0.0, xp)
-    t46 = tau * tau
-    t47 = t46 * t46
-    t48 = t47 * cbrt3
-    t49, t50, t51, t52, t53 = task_bnu
-    t54 = t49 + t50 + t51 + t52 + t53
-    t55 = rho * tau
-    t63 = 0.0 < (0.9999999999 * t55 - 0.125 * sigma) / (rho * tau)
-    t65 = 8.0 * t55 - sigma
-    t69 = _pw3(t63, t65 / (8.0 * rho * tau), 1e-10, xp)
-    t70 = t69 * t69
-    t71 = t70 * t70
-    t72 = t54 * t71
-    t75 = cbrtpi * pi
-    t76 = t50 / 2.0
-    t77 = 3.5 * t52
-    t78 = 7.0 * t53
-    t80 = t75 * (t49 + t76 - t51 - t77 - t78)
-    t81 = t31 * rho
-    t82 = t46 * tau
-    t84 = t70 * t69
-    t89 = t19 * t30 * rho
-    t90 = cbrtpi * cbrtpi
-    t91 = t90 * pi * pi
-    t92 = t89 * t91
-    t93 = cbrt3 * cbrt3
-    t94 = t92 * t93
-    t97 = t49 - 5.0 * t51 / 3.0 + 35.0 * t53 / 3.0
-    t99 = t97 * t46 * t70
-    t102 = t30 * t30
-    t103 = t102 * rho
-    t104 = pi**4
-    t106 = t49 - t76 - t51 + t77 - t78
-    t107 = t103 * t104 * t106
-    t109 = tau * cbrt3 * t69
-    t113 = t31 * t102 * t30
-    t116 = t113 * cbrtpi * t104 * pi
-    t117 = t49 - t50 + t51 - t52 + t53
-    t120 = (
-        108000.0 * t80 * t81 * t82 * t84
-        + 29160.0 * t107 * t109
-        + 6561.0 * t116 * t117
-        + 30000.0 * t48 * t72
-        + 48600.0 * t94 * t99
-    )
-    t121 = t81 * t75
-    t124 = 9.0 * t121 + 10.0 * t109
-    t129 = 1.0 - t120 / (t124**4)
-    t130, t131, t132 = task_anu
-    t134 = t91 * (t130 - t131 + t132)
-    t138 = cbrt3 * t75
-    t140 = t130 - 3.0 * t132
-    t143 = 24.0 * t138 * t140 * t32
-    t145 = t130 + t131 + t132
-    t146 = sigma * t93 * t145
-    t149 = 144.0 * t134 * t19 * t103 + (t143 + t146) * sigma
-    t153 = 12.0 * t75 * t32 + cbrt3 * sigma
-    t157 = t149 / (t153 * t153) - _TASK_H0X
-    t161 = _TASK_H0X * t44 + t129 * t157 * xp.power(t44, _TASK_D)
-    return -0.75 * t7 * t19 * t161
+    The potentials are the exact derivatives of rho * eps, which the analytical nuclear gradient relies on
+    (docs/xc_algo3.md, section 4.1).
+    """
+    r, rho13, p, dp_drho, dp_dsigma, alpha, dalpha_drho, dalpha_dsigma, dalpha_dtau = _r2scan_variables(
+        rho, sigma, tau, xp)
+    f, df = _r2scan_switch(alpha, _R2SCAN_X_SWITCH, _R2SCAN_X_POLY, xp)
+    k1 = _R2SCAN_X_K1
+    h0 = _R2SCAN_X_H0
+
+    p2 = p * p / _R2SCAN_DP4
+    c2 = _R2SCAN_X_C2 * xp.exp(-p2)
+    y = (c2 + _R2SCAN_X_MU) * p
+    h1 = 1.0 + k1 * y / (k1 + y)
+    dh1 = (k1 / (k1 + y)) ** 2 * (c2 * (1.0 - 2.0 * p2) + _R2SCAN_X_MU)
+
+    q = p ** -0.25
+    ex = xp.exp(-_R2SCAN_X_A1 * q)
+    g = 1.0 - ex
+    dg = xp.where(ex > 0.0, -0.25 * _R2SCAN_X_A1 * ex * q / p, 0.0)
+
+    h = h1 + f * (h0 - h1)
+    dF_dp = (1.0 - f) * dh1 * g + h * dg
+    dF_dalpha = df * (h0 - h1) * g
+    cx = -0.75 * (3.0 / np.pi) ** (1.0 / 3.0) * rho13
+    return potentials(rho, sigma, tau, cx * h * g,
+                      cx * (h * g / (3.0 * r) + dF_dp * dp_drho + dF_dalpha * dalpha_drho),
+                      cx * (dF_dp * dp_dsigma + dF_dalpha * dalpha_dsigma),
+                      cx * dF_dalpha * dalpha_dtau, xp)
+
+
+def _r2scan_c(rho, sigma, tau, xp):
+    """eps, vrho, vsigma, vtau of r2SCAN correlation (LibXC 498, zeta = 0) with analytic derivatives.
+
+    eps = eps1 + f(alpha) (eps0 - eps1), where eps0 is the single-orbital limit (alpha = 0) and eps1 the
+    slowly varying one (alpha = 1):
+
+        eps0 = e0 + b1 ln[1 + w0 (1 - (1 + 4 chi p)^(-1/4))],     e0 = -b1 / (1 + b2 rs^(1/2) + b3 rs),
+        eps1 = e + gamma ln[1 + w1 (1 - (1 + 4 (y - dy))^(-1/4))],   e = PW92 at zeta = 0,
+        w0 = exp(-e0 / b1) - 1,   w1 = exp(-e / gamma) - 1,   y = beta(rs) t^2 / (gamma w1),
+        dy = df2 / (27 gamma w1) [20 rs d(e0 - e)/drs - 45 eta (e0 - e)] p exp(-p^2 / dp2^4).
+
+    Everything but alpha depends on rs and p only (t^2 is proportional to p / rs), so the derivatives are
+    taken in rs, p and alpha; dy needs the second derivatives of e and e0.
+    """
+    r, rho13, p, dp_drho, dp_dsigma, alpha, dalpha_drho, dalpha_dsigma, dalpha_dtau = _r2scan_variables(
+        rho, sigma, tau, xp)
+    f, df = _r2scan_switch(alpha, _R2SCAN_C_SWITCH, _R2SCAN_C_POLY, xp)
+    rs = (3.0 / (4.0 * np.pi)) ** (1.0 / 3.0) / rho13
+    srs = xp.sqrt(rs)
+    gamma = PBE_GAMMA
+
+    # e(rs) of PW92 and its first two derivatives
+    e, de = pw92(rs, PW92_UNPOLARIZED, xp)
+    d2e = pw92_second_derivative(rs, PW92_UNPOLARIZED, xp)
+
+    # e0(rs) and its first two derivatives, and eps0
+    b1c, b2c, b3c, chi = _R2SCAN_C_LOW
+    d = 1.0 + b2c * srs + b3c * rs
+    dd = 0.5 * b2c / srs + b3c
+    d2d = -0.25 * b2c / (rs * srs)
+    e0 = -b1c / d
+    de0 = b1c * dd / (d * d)
+    d2e0 = b1c * (d2d - 2.0 * dd * dd / d) / (d * d)
+    w0 = xp.expm1(-e0 / b1c)
+    g0 = (1.0 + 4.0 * chi * p) ** -0.25
+    n0 = 1.0 + w0 * (1.0 - g0)
+    eps0 = e0 + b1c * xp.log(n0)
+    deps0_drs = de0 - (w0 + 1.0) * de0 * (1.0 - g0) / n0
+    deps0_dp = b1c * w0 * chi * g0 / ((1.0 + 4.0 * chi * p) * n0)
+
+    # eps1: y = yp p and dy = dyp p exp(-p^2 / dp2^4)
+    w1 = xp.expm1(-e / gamma)
+    dw1 = -(w1 + 1.0) * de / gamma
+    beta = PBE_BETA * (1.0 + 0.1 * rs) / (1.0 + 0.1778 * rs)
+    yp = beta * 0.25 * np.pi * (2.25 * np.pi) ** (1.0 / 3.0) / (gamma * w1 * rs)
+    dyp_y = yp * (0.1 / (1.0 + 0.1 * rs) - 0.1778 / (1.0 + 0.1778 * rs) - dw1 / w1 - 1.0 / rs)
+    cdy = _R2SCAN_C_DF2 / (27.0 * gamma)
+    dyp = cdy * (20.0 * rs * (de0 - de) - 45.0 * _R2SCAN_ETA * (e0 - e)) / w1
+    ddyp = (cdy * ((20.0 - 45.0 * _R2SCAN_ETA) * (de0 - de) + 20.0 * rs * (d2e0 - d2e)) - dyp * dw1) / w1
+    p2 = p * p / _R2SCAN_DP4
+    damp = xp.exp(-p2)
+    u = 1.0 + 4.0 * p * (yp - dyp * damp)
+    g1 = u ** -0.25
+    n1 = 1.0 + w1 * (1.0 - g1)
+    dg1 = w1 * g1 / u
+    eps1 = e + gamma * xp.log(n1)
+    deps1_drs = de + gamma * (dw1 * (1.0 - g1) + dg1 * p * (dyp_y - ddyp * damp)) / n1
+    deps1_dp = gamma * dg1 * (yp - dyp * damp * (1.0 - 2.0 * p2)) / n1
+
+    deps_drs = deps1_drs + f * (deps0_drs - deps1_drs)
+    deps_dp = deps1_dp + f * (deps0_dp - deps1_dp)
+    deps_dalpha = df * (eps0 - eps1)
+    return potentials(rho, sigma, tau, eps1 + f * (eps0 - eps1),
+                      -deps_drs * rs / (3.0 * r) + deps_dp * dp_drho + deps_dalpha * dalpha_drho,
+                      deps_dp * dp_dsigma + deps_dalpha * dalpha_dsigma,
+                      deps_dalpha * dalpha_dtau, xp)
+
+
+def _task_x(rho, sigma, tau, xp):
+    """eps, vrho, vsigma, vtau of TASK exchange (LibXC 707) with analytic derivatives.
+
+    TASK (Aschebrock and Kuemmel, Phys. Rev. Research 1, 033082 (2019)) has the enhancement factor
+
+        F_x(p, alpha) = h0 g(p) + (1 - f(alpha)) (h1(p) - h0) g(p)^d,
+        g(p) = 1 - exp(-c p^(-1/4)),
+        h1(p) = sum_n a_n T_n((p - 1) / (p + 1)),   f(alpha) = sum_n b_n T_n((alpha - 1) / (alpha + 1)),
+
+    with T_n the Chebyshev polynomials, p = s^2 = sigma / (4 (3 pi^2)^(2/3) rho^(8/3)) and
+    alpha = (tau - tau_W) / tau_unif written as (tau / tau_unif) max(1 - sigma / (8 rho tau), 1e-10).
+    The energy per particle is eps = -(3/4) (3/pi)^(1/3) rho^(1/3) F_x. The potentials are the exact
+    derivatives of rho * eps, which the analytical nuclear gradient relies on (docs/xc_algo3.md,
+    section 4.1).
+    """
+    rho_c = xp.maximum(rho, 1e-12)
+    sigma_c = xp.maximum(sigma, 1e-30)
+    tau_c = xp.maximum(tau, 1e-14)
+
+    pi = np.pi
+    kf2 = (3.0 * pi * pi) ** (2.0 / 3.0)
+    cx = -0.75 * (3.0 / pi) ** (1.0 / 3.0)
+    h0 = _TASK_H0X
+    a0, a1, a2 = _TASK_ANU
+    b0, b1, b2, b3, b4 = _TASK_BNU
+
+    rho13 = rho_c ** (1.0 / 3.0)
+    p = sigma_c / (4.0 * kf2 * rho13 ** 8)
+    tau_unif = 0.3 * kf2 * rho13 ** 5
+
+    # g(p) and dg/dp; dg vanishes with the exponential (guarded, so that it is never 0 * inf)
+    q = p ** -0.25
+    ex = xp.exp(-_TASK_C * q)
+    g = 1.0 - ex
+    dg = xp.where(ex > 0.0, -0.25 * _TASK_C * ex * q / p, 0.0)
+    gd1 = g ** (_TASK_D - 1.0)
+    gd = gd1 * g
+
+    # h1(p) and dh1/dp
+    y = (p - 1.0) / (p + 1.0)
+    h1 = a0 + a1 * y + a2 * (2.0 * y * y - 1.0)
+    dh1 = (a1 + 4.0 * a2 * y) * 2.0 / ((p + 1.0) * (p + 1.0))
+
+    # alpha, f(alpha) and df/dalpha
+    z = 1.0 - sigma_c / (8.0 * rho_c * tau_c)
+    above = z > 1e-10
+    alpha = tau_c * xp.where(above, z, 1e-10) / tau_unif
+    x = (alpha - 1.0) / (alpha + 1.0)
+    x2 = x * x
+    f = b0 + b1 * x + b2 * (2.0 * x2 - 1.0) + b3 * (4.0 * x2 - 3.0) * x + b4 * (8.0 * x2 * x2 - 8.0 * x2 + 1.0)
+    df = (b1 + 4.0 * b2 * x + b3 * (12.0 * x2 - 3.0) + b4 * (32.0 * x2 - 16.0) * x) * 2.0 / (
+        (alpha + 1.0) * (alpha + 1.0))
+
+    F = h0 * g + (1.0 - f) * (h1 - h0) * gd
+    dF_dp = h0 * dg + (1.0 - f) * (dh1 * gd + (h1 - h0) * _TASK_D * gd1 * dg)
+    dF_dalpha = -df * (h1 - h0) * gd
+
+    # derivatives of p and alpha
+    dp_drho = -8.0 / 3.0 * p / rho_c
+    dp_dsigma = p / sigma_c
+    dalpha_drho = xp.where(above, sigma_c / (8.0 * rho_c * rho_c * tau_unif), 0.0) - 5.0 / 3.0 * alpha / rho_c
+    dalpha_dsigma = xp.where(above, -1.0 / (8.0 * rho_c * tau_unif), 0.0)
+    dalpha_dtau = xp.where(above, 1.0 / tau_unif, 1e-10 / tau_unif)
+
+    eps = cx * rho13 * F
+    deps_drho = cx * (rho13 / (3.0 * rho_c) * F + rho13 * (dF_dp * dp_drho + dF_dalpha * dalpha_drho))
+    deps_dsigma = cx * rho13 * (dF_dp * dp_dsigma + dF_dalpha * dalpha_dsigma)
+    deps_dtau = cx * rho13 * dF_dalpha * dalpha_dtau
+
+    return potentials(rho, sigma, tau, eps, deps_drho, deps_dsigma, deps_dtau, xp)
 
 
 def mgga_x_r2scan(rho, sigma, tau):
     rho = np.asarray(rho)
     sigma = np.asarray(sigma)
     tau = np.asarray(tau)
-    return _finite_difference_vxc(lambda r, s, t: _r2scan_x_energy(r, s, t, np), rho, sigma, tau, np)
+    return _r2scan_x(rho, sigma, tau, np)
 
 
 def mgga_x_r2scan_cupy(rho, sigma, tau):
     if cp is None:
         raise ImportError("CuPy is required for mgga_x_r2scan_cupy")
-    return _finite_difference_vxc(lambda r, s, t: _r2scan_x_energy(r, s, t, cp), rho, sigma, tau, cp)
+    return _r2scan_x(rho, sigma, tau, cp)
 
 
 def mgga_c_r2scan(rho, sigma, tau):
     rho = np.asarray(rho)
     sigma = np.asarray(sigma)
     tau = np.asarray(tau)
-    return _finite_difference_vxc(lambda r, s, t: _r2scan_c_energy(r, s, t, np), rho, sigma, tau, np)
+    return _r2scan_c(rho, sigma, tau, np)
 
 
 def mgga_c_r2scan_cupy(rho, sigma, tau):
     if cp is None:
         raise ImportError("CuPy is required for mgga_c_r2scan_cupy")
-    return _finite_difference_vxc(lambda r, s, t: _r2scan_c_energy(r, s, t, cp), rho, sigma, tau, cp)
+    return _r2scan_c(rho, sigma, tau, cp)
 
 
 def mgga_x_task(rho, sigma, tau):
     rho = np.asarray(rho)
     sigma = np.asarray(sigma)
     tau = np.asarray(tau)
-    return _finite_difference_vxc(lambda r, s, t: _task_x_energy(r, s, t, np), rho, sigma, tau, np)
+    return _task_x(rho, sigma, tau, np)
 
 
 def mgga_x_task_cupy(rho, sigma, tau):
     if cp is None:
         raise ImportError("CuPy is required for mgga_x_task_cupy")
-    return _finite_difference_vxc(lambda r, s, t: _task_x_energy(r, s, t, cp), rho, sigma, tau, cp)
+    return _task_x(rho, sigma, tau, cp)

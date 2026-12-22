@@ -96,9 +96,8 @@ def test_pointwise_mgga_matches_array_version(fid):
     e, vr, vs, vt = (np.zeros_like(rho) for _ in range(4))
     pw.eval_pointwise_mgga(fid, 1.0, rho, sigma, tau, e, vr, vs, vt)
     assert np.abs(e - ref[0]).max() <= 1e-13 * np.abs(ref[0]).max()
-    # derivatives: finite differences in both, so the comparison is at the level of their rounding noise
-    for mine, theirs, tol in ((vr, ref[1], 1e-9), (vs, ref[2], 1e-6), (vt, ref[3], 1e-4)):
-        assert np.abs(mine - theirs).max() <= tol * np.abs(theirs).max()
+    for mine, theirs in zip((vr, vs, vt), ref[1:]):
+        assert np.abs(mine - theirs).max() <= 1e-11 * np.abs(theirs).max()
 
 
 def test_pointwise_pw91_matches_array_version():

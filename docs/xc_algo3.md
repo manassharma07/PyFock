@@ -65,9 +65,9 @@ term.
 pass over the grid: LDA and GGA functionals through their Numba implementations (VWN, VWN-RPA, PW,
 B88 and LYP were Numba-compiled for this), the meta-GGAs (TPSS, M06-L, r2SCAN, TASK) and PW91
 correlation point by point through `pyfock/XC/pointwise.py`, scalar transcriptions of the array
-implementations with the same finite-difference and complex-step derivatives (the array versions
-remain for CuPy; `tests/test_eval_xc_3.py` checks that the two agree). Global hybrids use their
-semilocal components. LibXC functionals (`use_libxc=True`) are evaluated on the whole grid between
+implementations with the same derivatives: analytic for the meta-GGAs (section 4.1), complex-step for PW91
+(the array versions remain for CuPy; `tests/test_eval_xc_3.py` checks that the two agree). Global hybrids
+use their semilocal components. LibXC functionals (`use_libxc=True`) are evaluated on the whole grid between
 two passes of the kernel (density, then potential), the functional itself chunked over the threads.
 
 **AO cache.** With `save_ao_values=True` the values (LDA) or values and gradients (GGA, meta-GGA)
@@ -205,6 +205,51 @@ and the translation-invariance defect of the grid-response gradient is identical
 * `xc_bf_screen=False` evaluates every shell on every leaf (for checking the screening only).
 * Spin-polarized densities are not supported, as in algorithm 2.
 * The benchmark harness is `benchmarks_tests/benchmark_xc_term.py`.
+* The meta-GGA timings of section 3 were measured with the earlier finite-difference potentials (section 4.1).
+
+### 4.1 Functional derivatives of the meta-GGAs
+
+The native meta-GGAs have analytic first derivatives, by the chain rule through their dimensionless
+variables: TPSS (Tao, Perdew, Staroverov and Scuseria, Phys. Rev. Lett. 91, 146401 (2003)), M06-L (Zhao and
+Truhlar, J. Chem. Phys. 125, 194101 (2006)), r2SCAN (Furness et al., J. Phys. Chem. Lett. 11, 8208 (2020))
+and TASK exchange (Aschebrock and Kuemmel, Phys. Rev. Research 1, 033082 (2019)). The array versions are in
+`pyfock/XC/mgga_*.py`, the point-by-point ones in `pyfock/XC/pointwise.py`. They agree with LibXC to 3e-10
+relative to the energy per particle.
+
+They replace central differences of the energy expression, whose steps had fixed lower limits (1e-8 in
+`rho`, 1e-13 or 1e-11 in `sigma`). At densities of 1e-7 to 1e-5 such a step is a sizeable fraction of the
+variable itself, and the potential there was wrong; with purely relative steps the errors below shrink by
+two to six orders of magnitude. With a wrong potential the SCF does not converge to the minimum of the
+energy, which the analytical nuclear gradient assumes. For water with def2-SVP, before and now:
+
+| | TPSS | M06-L | r2SCAN | TASK |
+|---|---|---|---|---|
+| potential matrix, largest error of an element, before | 8e-6 | 4e-5 | 4e-4 | 2e-5 |
+| the same, now | < 1e-11 | < 1e-11 | < 1e-11 | < 1e-11 |
+| gradient, analytical - finite difference (Ha/Bohr), before | 1.5e-7 | 1.8e-6 | 2.0e-5 | 1.8e-6 |
+| the same, now | 2.5e-7 | 2.9e-7 | 9.7e-7 | 2.2e-7 |
+| time per grid point, before | 446 ns | 331 ns | 612 ns | 171 ns |
+| the same, now (PBE: 65 ns) | 135 ns | 87 ns | 145 ns | 56 ns |
+
+The errors of the potential are those of the exchange or the correlation functional, whichever is larger. The
+finite differences of the total energy use a fixed grid, a step of 1e-3 Bohr and `conv_crit` 1e-11. For
+M06-L and r2SCAN the remaining difference is their truncation error: it grows with the square of the step,
+and extrapolated to a step of zero the gradients agree to 8e-8 Ha/Bohr. For TPSS it is the floor of the
+comparison, which is the same for PBE (2.5e-7) and for TPSS from LibXC, whose gradient is identical.
+
+The times per point are those of exchange and correlation together (TASK: exchange) on one thread of an
+Apple M4. In a Kohn-Sham calculation the functional is a small part of the XC term, in subsystem DFT with
+meta-GGA subsystems it is the largest one (def2-SVP, Apple M4, second run of a process):
+
+| (H2O)20 | PBE | TPSS | M06-L | r2SCAN |
+|---|---|---|---|---|
+| XC term, 1 thread, before | 1.34 s | 3.58 s | 3.51 s | 3.71 s |
+| XC term, 1 thread, now | 1.38 s | 3.39 s | 3.39 s | 3.41 s |
+| XC term, 2 threads, now | 0.68 s | 1.81 s | 1.85 s | 1.88 s |
+| XC term, 4 threads, now | 0.40 s | 1.07 s | 1.05 s | 1.10 s |
+| speedup (efficiency) on 4 threads, now | 3.5 (87 %) | 3.2 (79 %) | 3.2 (81 %) | 3.1 (78 %) |
+| complete sDFT calculation, 4 threads, before | 2.4 s | 9.2 s | 8.9 s | 11.3 s |
+| complete sDFT calculation, 4 threads, now | 2.7 s | 5.9 s | 5.7 s | 6.1 s |
 
 
 ## 5. XC_algo=4: the same plan on the GPU
@@ -325,7 +370,7 @@ against 4.5e-9). Differences measured on an RTX 5070 (two water molecules, def2-
 | grid-response atom term | 2e-13 | 1e-12 | 5e-11 | 9e-9 |
 
 The meta-GGA columns are the differences between the CuPy functionals and their Numba transcriptions
-(r2SCAN differentiates its energy expression by finite differences), not of the quadrature. On the converged
+(both still differentiated their energy expressions by finite differences then), not of the quadrature. On the converged
 density of the 47-water cluster the XC energy of algorithm 4 equals that of the CPU algorithm 3 to 6e-14 Ha
 and its potential matrix to 4e-15 in double precision (2e-5 Ha and 6e-7 in single precision; the previous
 GPU algorithm in single precision: 1e-4 Ha and 3e-5); the previous GPU algorithm in double precision differs

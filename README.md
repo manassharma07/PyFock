@@ -786,11 +786,12 @@ gradient.
 Two functionals sit apart from that picture, for reasons that are properties of the functional
 rather than of the gradient.
 
-*r2SCAN* reaches only 2.5 - 2.7x. Its native implementation has no analytic potential: it
-finite-differences its own energy expression, seven evaluations of ~160 elementwise operations. That
-is launch-bound on the device -- the same call costs 24 ms on a 20k-point block and 21 ms on a
-120k-point one -- so it speeds up ~3.6x while everything around it speeds up ~7x, and Amdahl does the
-rest. The same finite differencing puts the device/host agreement at ~5e-9 rather than ~1e-12.
+*r2SCAN* reached only 2.5 - 2.7x in this benchmark, which was run when its native implementation still
+obtained the potential from finite differences of the energy expression: seven evaluations of ~160
+elementwise operations, launch-bound on the device (24 ms on a 20k-point block, 21 ms on a 120k-point
+one). The potential is analytic now, a single evaluation (see
+[docs/xc_algo3.md](docs/xc_algo3.md#41-functional-derivatives-of-the-meta-ggas)); the GPU timings have
+not been repeated since.
 
 *Skala* reaches ~5x on caffeine, but its per-molecule ratios are worth reading as +-50%: the model
 call is a PyTorch forward/backward whose cost varies by an order of magnitude between identical
