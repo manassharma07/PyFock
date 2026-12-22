@@ -1096,7 +1096,7 @@ step 0.44, 0.45 and 0.47 mHa per molecule below it. The CPU and the A100 agree t
 ### 8.7 The Harris step on the GPU
 
 `pyfock/Harris_Helper_cupy.py` follows section 6.2 step by step, with every matrix of the whole system on the
-device and at most two of them at a time:
+device and at most three of them at a time:
 
 * **Between the subsystems** (`pyfock/Integrals/intersubsystem_matrix_cupy.py`): the significant products of
   primitives are listed on the host, sorted by their total angular momentum and box, and each is evaluated by
@@ -1131,6 +1131,37 @@ includes the blocks that CuPy keeps for reuse; "anew" is the previous GPU routin
 | def2-TZVP | 100 | 4800 | 15.9, 36.4 | 8.6, 15.7 | 8.49 | 0.88 | 0.38 / 0.31 / 0.18 |
 | def2-TZVP | 139 | 6672 | out of memory | 16.1, 16.5 | | 1.33 | 0.61 / 0.46 / 0.26 |
 | def2-TZVP | 300 | 14400 | not run | 42.0, 30.5 | | 4.08 | 1.80 / 1.03 / 1.25 |
+
+**Memory and the largest systems.** The step needs matrices of the whole system, so it runs out of device memory
+long before the subsystem calculation does. The transformation to the orbitals of the subsystems holds three of
+them at a time; the relaxation of the occupied space holds two in the space of the unoccupied orbitals, their
+factors in single precision and about ten arrays of occupied times unoccupied orbitals. Two kinds of memory that no
+array uses are given back to the device before and during the step:
+
+* *Stacks of the kernels.* The driver reserves the stack of the most demanding kernel for every thread the device
+  can hold (221 184 on an A100) and keeps it: 4.1 GB after the nuclear attraction integrals (17 kB per thread),
+  11.2 GB after a grid with `partition_radius` (49 kB). `cudaLimitStackSize` set to its initial value frees all but
+  0.5 GB; a kernel that needs more gets it again when it is launched.
+* *Blocks of CuPy's pool.* The pool cuts small arrays out of the blocks of freed matrices, which then cannot be
+  given back. Every large matrix is freed as soon as it is not needed, and its block returned before the next
+  allocation.
+
+Largest clusters of water that run on one A100 with 40 GB (spheres cut from a snapshot of liquid water, spherical
+functions, `max_memory_ints3c2e = 10`; sizes tried in steps of 50 molecules with def2-SVP and 25 with def2-TZVP):
+
+| basis | grid | without the release | with it | functions | sDFT + step | step | host memory |
+|---|---|---|---|---|---|---|---|
+| def2-SVP | default | 1200 | 1250 | 31 250 | 286 s | 36.5 s | 14.2 GB |
+| def2-TZVP | default | 625 | 750 | 36 000 | 207 s | 22.0 s | 11.2 GB |
+| def2-SVP | `partition_radius = 18` | 1050 | at least 1250 | 31 250 | 217 s | 31.8 s | 13.9 GB |
+| def2-TZVP | `partition_radius = 18` | 525 | at least 750 | 36 000 | 202 s | 22.3 s | 11.1 GB |
+
+Below the limit nothing else changes: for 300 molecules the energy and the time of the step stay the same (4.09 s
+with def2-TZVP, 2.2 s with def2-SVP), while the peak of the device memory during the step falls from 30.5 to 19.8 GB
+and from 17.9 to 13.0 GB.
+
+The Harris energies of 1000 molecules with def2-SVP and of 500 with def2-TZVP (`partition_radius = 18`) differ from
+those of the CPU by 4.4e-7 and 1.9e-7 Ha.
 
 ### 8.8 Limitations
 

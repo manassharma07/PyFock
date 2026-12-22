@@ -3,8 +3,8 @@ The Harris step of subsystem DFT on the GPU.
 
 The counterpart of :mod:`pyfock.Harris_Helper` with the same method (see there): the matrix of the whole system is
 built from what the converged subsystem calculation already knows, and the sum of the occupied eigenvalues comes from
-relaxing the occupied space of the subsystems. All matrices stay on the device; two of the size of the basis are
-needed at a time.
+relaxing the occupied space of the subsystems. All matrices stay on the device; at most three of the size of the
+basis are needed at a time.
 """
 from timeit import default_timer as timer
 
@@ -29,6 +29,22 @@ __all__ = ['harris_energy_of_subsystems_cupy', 'occupied_eigenvalue_sum_cupy']
 
 def _nb(array):
     return cuda.as_cuda_array(array, sync=False)
+
+
+def _release_reserved_memory():
+    """
+    Give the device memory back that no array uses: the stacks of the kernels and the unused blocks of CuPy's pool.
+
+    The driver reserves the stack of the most demanding kernel for every thread the device can hold and keeps it: 4 GB
+    on an A100 after the nuclear attraction integrals, 11 GB after a grid with ``partition_radius``. Setting the limit
+    of the stack to CUDA's initial value frees that memory; a kernel that needs more gets it when it is launched. The
+    unused blocks of the pool are freed too, because that launch fails when the pool holds all the remaining memory.
+    """
+    runtime = cp.cuda.runtime
+    runtime.deviceSynchronize()
+    if runtime.deviceGetLimit(runtime.cudaLimitStackSize) > 1024:
+        runtime.deviceSetLimit(runtime.cudaLimitStackSize, 1024)
+    cp.get_default_memory_pool().free_all_blocks()
 
 
 # ---------------------------------------------------------------------------------------
@@ -115,12 +131,16 @@ def _solve(K, R):
 # ---------------------------------------------------------------------------------------
 # Sum of the occupied eigenvalues
 # ---------------------------------------------------------------------------------------
-def _to_orbitals(A, runs, nmo_total, max_bytes=512 * 1024 ** 2):
+def _to_orbitals(matrices, runs, nmo_total, max_bytes=512 * 1024 ** 2):
     """
     ``C^T A C`` for the block-diagonal orbital coefficients ``C`` of the subsystems, the occupied orbitals of all
-    subsystems first. ``A`` is symmetric. ``runs``: consecutive subsystems with blocks of the same shape, as
+    subsystems first. ``A`` is the last matrix of the list ``matrices``, symmetric, and removed from the list, so that
+    its memory is free for the second half. ``runs``: consecutive subsystems with blocks of the same shape, as
     ``(first function, stack of C^T, occupied orbitals per block, first occupied row, first virtual row)``.
     """
+    pool = cp.get_default_memory_pool()
+    A = matrices.pop()
+
     def rows(X, transposed):
         """``C^T X`` (or ``C^T X^T``), sorted."""
         m = X.shape[0] if transposed else X.shape[1]
@@ -135,8 +155,14 @@ def _to_orbitals(A, runs, nmo_total, max_bytes=512 * 1024 ** 2):
                 Y[ro + s * o:ro + e * o] = T[:, :o].reshape(-1, m)
                 Y[rv + s * (k - o):rv + e * (k - o)] = T[:, o:].reshape(-1, m)
         return Y
+    # the pool cuts small arrays out of the blocks of freed matrices, which then cannot be given back: free them first
     Y = rows(A, False)
-    return rows(Y, True)
+    del A
+    pool.free_all_blocks()
+    B = rows(Y, True)
+    del Y
+    pool.free_all_blocks()
+    return B
 
 
 def _coefficient_runs(b0, coefficients, nocc):
@@ -262,16 +288,19 @@ def occupied_eigenvalue_sum_cupy(matrices, b0, coefficients, nocc, tol_per_orbit
     # ---- to the orbitals of the subsystems
     runs = _coefficient_runs(np.asarray(b0, dtype=np.int64), coefficients, nocc)
     if direct:
-        S = _to_orbitals(matrices.pop(), runs, nmo_all)
-        return _diagonalize(_to_orbitals(matrices.pop(), runs, nmo_all), S, no, info)
+        S = _to_orbitals(matrices, runs, nmo_all)
+        return _diagonalize(_to_orbitals(matrices, runs, nmo_all), S, no, info)
     n = nmo_all
 
     def split():
-        B = _to_orbitals(matrices.pop(), runs, n)
+        B = _to_orbitals(matrices, runs, n)
         return B[:no, :no].copy(), B[:no, no:].copy(), B[no:, no:].copy()
 
+    pool = cp.get_default_memory_pool()
     Soo, sov, M = split()
+    pool.free_all_blocks()
     Hoo, hov, H = split()
+    pool.free_all_blocks()
     del runs
     # ---- orthonormal occupied orbitals that diagonalize F among themselves, virtual ones projected
     e0, U = _general_eigh(Hoo, Soo)
@@ -287,6 +316,7 @@ def occupied_eigenvalue_sum_cupy(matrices, b0, coefficients, nocc, tol_per_orbit
     cublas.gemm('T', 'N', sov, es, out=H, alpha=-1.0, beta=1.0)
     cublas.gemm('T', 'N', sov, sov, out=M, alpha=-1.0, beta=1.0)
     del es, sov
+    pool.free_all_blocks()
     e0 = cp.asnumpy(e0)
     info['t_transform'] = timer() - t0
     try:
@@ -427,6 +457,7 @@ def harris_energy_of_subsystems_cupy(mol, basis, b0, shell_groups, funcs, sgrid,
     b0_d, ptr_d = cp.asarray(b0), cp.asarray(ptr)
     # ---- overlap and all terms but exchange-correlation
     t0 = timer()
+    _release_reserved_memory()
     S = cp.zeros((n, n))
     F = cp.zeros((n, n))
     potential = FittedPotential(auxbasis, cp.asnumpy(coeff), fit_mol.coordsBohrs, fit_mol.Zcharges, sao=sao)
@@ -463,6 +494,7 @@ def harris_energy_of_subsystems_cupy(mol, basis, b0, shell_groups, funcs, sgrid,
     trace = float(tr.sum())
     matrices = [F, S]
     del F, S
+    _release_reserved_memory()
     band, gap = occupied_eigenvalue_sum_cupy(matrices, b0, coefficients, nocc, info=info,
                                              nfunctions=_spherical_functions(basis) if sao else n)
     stream.synchronize()
