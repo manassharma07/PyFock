@@ -8,7 +8,7 @@ except Exception as e:
             return func
         return decorator
 import numpy as np
-from pyfock.XC import lda_x
+from pyfock.XC import lda_x, lda_x_cupy
 from numba import njit
 
 
@@ -117,7 +117,7 @@ def gga_x_rpbe_cupy(rho, sigma):
     """
     rho = cp.maximum(rho, 1e-12)
 
-    ex, vx = lda_x(rho)
+    ex, vx = lda_x_cupy(rho)
     gex, gvx, vsigmax = rpbe_x_temp_cupy(rho, sigma)
 
     ex += gex / rho
