@@ -1,7 +1,7 @@
 """Methane: PBE DFT analytical gradient with def2-SVP in Cartesian AOs (CAO), requested on the GPU.
 
 Production settings: native level-3 grid, SANO initial guess, XC_algo 3 and DF_algo 12, all defaults.
-The gradient asks for the GPU: without CuPy it is evaluated on the CPU, as the SCF is.
+The gradient asks for the GPU: without CuPy or a CUDA device it is evaluated on the CPU.
 """
 
 import os

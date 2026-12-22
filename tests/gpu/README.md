@@ -2,8 +2,8 @@
 
 Same layout as `tests/short`: `input.py`, `test` and `output.ref.txt` next to the geometry.
 Each input is a CPU case with `use_gpu=True`. Every `test` lists `"requires": ["cupy"]`, so
-the case is reported as SKIPPED where CuPy is missing (PyFock would otherwise quietly run on
-the CPU).
+the case is reported as SKIPPED where CuPy or a CUDA device is missing (PyFock would otherwise
+quietly run on the CPU).
 
 The reference output of a GPU case is the CPU run of the same input, with `use_gpu=False`. A GPU
 case therefore checks that the GPU code reproduces the CPU:

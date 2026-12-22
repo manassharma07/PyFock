@@ -1,4 +1,4 @@
-"""PySCF reference for short/ch4_pbe_sao_svp, gpu/ch4_pbe_sao_svp.
+"""PySCF reference for short/ch4_pbe_sao_svp, short/ch4_pbe_sao_svp_gpu_fallback, gpu/ch4_pbe_sao_svp.
 
 Methane: PBE DFT energy with def2-SVP in spherical AOs (SAO).
 

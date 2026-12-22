@@ -7,7 +7,7 @@ from pathlib import Path
 
 TEST = {
     "name": "CH4 / PBE / def2-SVP / CAO / analytical gradient requested on the GPU",
-    "description": "Production settings. DFT_Grad(use_gpu=True): without CuPy the gradient falls back to the CPU.",
+    "description": "Production settings. DFT_Grad(use_gpu=True): without CuPy or a CUDA device the gradient falls back to the CPU.",
     "input": "input.py",
     "output": "output.test.txt",
     "reference": "output.ref.txt",

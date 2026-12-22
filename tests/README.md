@@ -40,7 +40,7 @@ Whole suites, from `tests/`:
 ```text
 ./test                      # short
 ./test long
-./test gpu                  # skipped without CuPy
+./test gpu                  # skipped without CuPy or a CUDA device
 ./test short long gpu       # or: ./test all
 ./test --case '*ecp*'       # glob on suite/directory or test name
 ./test short --list
@@ -62,7 +62,8 @@ The suites run one case after another. On a laptop, run one suite at a time.
 
 `TEST` names the case and its files. An optional `"requires": ["pylibxc"]` lists Python
 modules the case needs: without them the case is reported as SKIPPED. Every GPU case
-requires `cupy`, because without CuPy PyFock would quietly run on the CPU.
+requires `cupy`, which also asks for a CUDA device, because without them PyFock would
+quietly run on the CPU.
 
 `CHECKS` lists the quantities to compare. Each check has a regular expression whose
 first group (or group `"group"`) is the number. The last match in the output is used.

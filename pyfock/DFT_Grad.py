@@ -16,6 +16,7 @@ from pyfock.Basis import Basis
 from pyfock.Mol import Mol
 from pyfock.DFT_Helper_Coulomb import metric_cholesky_cupy, metric_solve_cupy
 import pyfock.Basis_cupy as Basis_cupy
+from pyfock.Grids_cupy import gpu_available
 from pyfock.Integrals.df_algo10_helpers import STRICT_PAIR_CUTOFF
 
 try:
@@ -163,7 +164,7 @@ class DFT_Grad:
     use_gpu : bool, optional
         Evaluate the gradient on the GPU. ``None`` (default) inherits
         ``dft_obj.use_gpu``. The ECP term has no device implementation and stays
-        on the CPU. Without CuPy the gradient is evaluated on the CPU, as the SCF is.
+        on the CPU. Without CuPy or a CUDA device the gradient is evaluated on the CPU.
     ecp_grad_mode : {'analytical', 'fd'}, optional
         How to evaluate the ECP gradient term. 'analytical' (default)
         differentiates the series ECP integrals; 'fd' differentiates the ECP
@@ -206,8 +207,10 @@ class DFT_Grad:
         self.exx_coef = 1.0 if is_hf else float(getattr(dft_obj, 'exx_coef', 0.0) or 0.0)
         if use_gpu is None:
             use_gpu = bool(getattr(dft_obj, 'use_gpu', False))
-        if use_gpu and cp is None:
-            print('GPU gradient requested but CuPy is not available; the gradient is evaluated on the CPU.',
+        if use_gpu and not gpu_available():
+            # CuPy can be installed without a usable device, e.g. on the CPU nodes of a cluster.
+            missing = 'CuPy' if cp is None else 'a CUDA device'
+            print('GPU gradient requested but ' + missing + ' is not available; the gradient is evaluated on the CPU.',
                   flush=True)
             use_gpu = False
         self.use_gpu = bool(use_gpu)

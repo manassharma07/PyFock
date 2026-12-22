@@ -24,6 +24,7 @@ from pyfock import XC
 # import pyfock.Integrals as Integrals
 import pyfock.Integrals as Integrals
 import pyfock.Grids as Grids
+from pyfock.Grids_cupy import gpu_available
 import pyfock.Guess as Guess
 import pyfock.Data as Data
 from threadpoolctl import ThreadpoolController, threadpool_info, threadpool_limits
@@ -198,7 +199,8 @@ class DFT:
         does not fit, the basis functions are recomputed.
 
     use_gpu : bool, optional
-        Whether to use GPU acceleration.
+        Whether to use GPU acceleration. Without CuPy or a CUDA device the calculation runs on the CPU
+        (a message is printed).
 
     ncores : int, optional
         Number of CPU cores to use (default is 2).
@@ -1362,7 +1364,7 @@ class DFT:
         
         The function performs comprehensive error checking and provides detailed
         timing breakdowns for performance analysis. GPU acceleration is automatically
-        enabled when CuPy is available and use_gpu=True.
+        enabled when CuPy and a CUDA device are available and use_gpu=True.
         
         Example Energy Components:
         - Electron-nuclear attraction energy
@@ -1430,10 +1432,12 @@ class DFT:
             xc = XC.canonical_skala_name(xc)
             # On a GPU run the model goes to the device along with everything else; on a CPU run
             # skala_gpu moves just the model, which is where nearly all of Skala's cost sits.
-            # Without CuPy the SCF falls back to the CPU further down, so the model stays on the CPU too.
-            skala_on_gpu = (bool(self.use_gpu) and CUPY_AVAILABLE) or bool(self.skala_gpu)
+            # Without CuPy or a CUDA device the SCF falls back to the CPU further down, so the model stays on
+            # the CPU too.
+            scf_on_gpu = bool(self.use_gpu) and gpu_available()
+            skala_on_gpu = scf_on_gpu or bool(self.skala_gpu)
             skala = XC.load_skala(xc, use_gpu=skala_on_gpu)
-            if self.use_gpu and CUPY_AVAILABLE:
+            if scf_on_gpu:
                 print('\nSkala will be evaluated on the GPU, like the rest of the SCF '
                       '(Integrals.eval_xc_skala_cupy).', flush=True)
             elif self.skala_gpu:
@@ -1576,6 +1580,11 @@ class DFT:
         print('Running DFT using '+str(numba.get_num_threads())+' threads for Numba.\n\n', flush=True)
         if grids is None:
             sortGrids = True
+        # CuPy can be installed without a usable device, e.g. on the CPU nodes of a cluster.
+        if self.use_gpu and CUPY_AVAILABLE and not gpu_available():
+            print('GPU acceleration requested but cannot be enabled as no CUDA device is available. '
+                  'The calculation runs on the CPU.', flush=True)
+            self.use_gpu = False
         if CUPY_AVAILABLE:
             if self.use_gpu:
                 print('GPU acceleration is enabled.', flush=True)

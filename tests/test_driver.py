@@ -56,9 +56,17 @@ def _environment(ncores):
 
 
 def _missing_modules(test):
-    return [
-        name for name in test.get("requires", []) if importlib.util.find_spec(name) is None
-    ]
+    missing = []
+    for name in test.get("requires", []):
+        if importlib.util.find_spec(name) is None:
+            missing.append(name)
+        elif name == "cupy":
+            # Without a CUDA device PyFock runs on the CPU, so the case would pass without testing the GPU.
+            from pyfock.Grids_cupy import gpu_available
+
+            if not gpu_available():
+                missing.append("cupy with a CUDA device")
+    return missing
 
 
 def _extract(text, check):
