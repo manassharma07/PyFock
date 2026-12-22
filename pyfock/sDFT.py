@@ -39,17 +39,19 @@ basis-set restriction. The *supermolecular* expansion (every subsystem in the ba
 system) is available for testing; it costs more than Kohn-Sham DFT of the whole system.
 
 With ``harris_step`` set, the Kohn-Sham energy functional of the whole system is evaluated once on
-the converged sum density, without self-consistency (the Harris functional,
-:func:`pyfock.Embedding_Helper.harris_energy`): one Kohn-Sham matrix in the basis of the whole
-system and its occupied eigenvalues. This energy (``Harris_energy``) does not contain the
+the converged sum density, without self-consistency (the Harris functional): one Kohn-Sham matrix
+in the basis of the whole system and the sum of its occupied eigenvalues, both obtained from the
+data of the converged subsystems in the monomolecular expansion (:mod:`pyfock.Harris_Helper`) and
+from scratch otherwise (:func:`pyfock.Embedding_Helper.harris_energy`). This energy (``Harris_energy``) does not contain the
 approximate kinetic-energy functional any more and is much closer to a Kohn-Sham calculation of
 the whole system than the subsystem energy is; the subsystem densities are not changed.
 
 Only closed-shell subsystems are supported. With ``use_gpu=True`` the grid terms, the density-fitted Coulomb
-term, the linear algebra of the blocks and DIIS run on the GPU (CuPy and Numba CUDA,
-:mod:`pyfock.Integrals.eval_xc_emb_cupy`, :mod:`pyfock.Embedding_Helper_cupy`), the matrices staying on the
-device across the cycles. See docs/fde_sdft.md (section 8 for the GPU).
+term, the linear algebra of the blocks, DIIS and the Harris step run on the GPU (CuPy and Numba CUDA,
+:mod:`pyfock.Integrals.eval_xc_emb_cupy`, :mod:`pyfock.Embedding_Helper_cupy`, :mod:`pyfock.Harris_Helper_cupy`),
+the matrices staying on the device across the cycles. See docs/fde_sdft.md (section 8 for the GPU).
 """
+import contextlib
 import copy
 import os
 from timeit import default_timer as timer
@@ -81,6 +83,28 @@ def _require_gpu():
         available = False
     if not available:
         raise RuntimeError('use_gpu=True needs CuPy, Numba CUDA and a CUDA device; none is available here.')
+
+
+@contextlib.contextmanager
+def _default_stream(use_gpu):
+    """
+    With ``use_gpu`` the enclosed calculation runs on the default CUDA stream; the stream that was current before is
+    made current again afterwards. ``cupy.asnumpy`` of an array that is not in C order makes the default stream the
+    current one (CuPy 13.6), so a calculation started on another stream, which a preceding Kohn-Sham calculation or
+    integral routine can leave behind, would continue on two streams that do not wait for each other.
+    """
+    if not use_gpu:
+        yield
+        return
+    import cupy as cp
+    stream = cp.cuda.get_current_stream()
+    stream.synchronize()
+    cp.cuda.Stream.null.use()
+    try:
+        yield
+    finally:
+        cp.cuda.Stream.null.synchronize()
+        stream.use()
 
 
 def _gpu_name():
@@ -300,17 +324,23 @@ class sDFT:
         self.harris_step = False
         """ After the subsystems have converged, evaluate the Kohn-Sham energy functional of the whole system
         once on the sum of the subsystem densities (the Harris functional): one Kohn-Sham matrix in the basis
-        of the whole system and its occupied eigenvalues, without further self-consistency
-        (`pyfock.Embedding_Helper.harris_energy`). The result is `Harris_energy`; `Total_energy`, the
+        of the whole system and its occupied eigenvalues, without further self-consistency (`harris_direct`
+        chooses how). The result is `Harris_energy`; `Total_energy`, the
         densities and the orbitals of the subsystems are not changed. The approximate kinetic-energy
         functional then acts on this energy only through the density, to second order, which removes most of
         the error of the subsystem-DFT energy against a Kohn-Sham calculation of the whole system. The step
-        needs the integrals between the subsystems once: in the monomolecular expansion it costs about as
-        much as the subsystem calculation itself (see docs/fde_sdft.md). """
+        needs the integrals between the subsystems once (see docs/fde_sdft.md for the cost). """
+        self.harris_direct = True
+        """ Monomolecular expansion with density fitting: build the Kohn-Sham matrix of the Harris step from the
+        fit, the matrices and the grid of the converged calculation and relax the occupied space of the
+        subsystems instead of diagonalizing (`pyfock.Harris_Helper`, on the GPU `pyfock.Harris_Helper_cupy`).
+        With False (and in all other cases) everything is evaluated anew
+        (`pyfock.Embedding_Helper.harris_energy`), which gives the same energy to the accuracy of the integral
+        screening and takes several times longer. """
         self.use_gpu = bool(use_gpu)
         """ Run on the GPU (CuPy and Numba CUDA): the grid terms of all subsystems, the density-fitted Coulomb
-        term, the linear algebra of the blocks and DIIS on the device, the data kept there across the cycles
-        (see docs/fde_sdft.md, section 8). The one-electron integrals, the exact exchange of hybrid
+        term, the linear algebra of the blocks, DIIS and the Harris step on the device, the data kept there across
+        the cycles (see docs/fde_sdft.md, section 8). The one-electron integrals, the exact exchange of hybrid
         functionals and the four-center Coulomb term (`isDF=False`) are evaluated on the host. """
         self.verbose = True
         """ Print the progress of the calculation. """
@@ -322,7 +352,8 @@ class sDFT:
         """ Harris energy of the converged subsystem densities (Hartree), when `harris_step` is set. """
         self.harris = {}
         """ Details of the Harris step: 'functional' (Kohn-Sham energy expression at the sum density),
-        'band' (twice the sum of the occupied eigenvalues), 'gap' and 'timings'. """
+        'band' (twice the sum of the occupied eigenvalues), 'gap' and 'timings'; with `harris_direct` also
+        'info' (numbers of integrals and of iterations). """
         self.energies = {}
         """ Energy terms of the last `scf()` call. """
         self.dmats = None
@@ -408,15 +439,17 @@ class sDFT:
             self.Harris_energy = None
             self.harris = {}
             self._dfplan_all = None
+            self._converged_state = None
             if self.use_gpu:
                 _require_gpu()
                 self._print('GPU: ' + _gpu_name() + '.')
-            if self.basis_expansion == 'monomolecular':
-                E = self._scf_monomolecular_gpu() if self.use_gpu else self._scf_monomolecular()
-            else:
-                E = self._scf_supermolecular_gpu() if self.use_gpu else self._scf_supermolecular()
-            if self.harris_step:
-                self._harris()
+            with _default_stream(self.use_gpu):
+                if self.basis_expansion == 'monomolecular':
+                    E = self._scf_monomolecular_gpu() if self.use_gpu else self._scf_monomolecular()
+                else:
+                    E = self._scf_supermolecular_gpu() if self.use_gpu else self._scf_supermolecular()
+                if self.harris_step:
+                    self._harris()
             self._dfplan_all = None           # the stored three-center integrals are not kept after the run
         finally:
             limiter.restore_original_limits()
@@ -428,25 +461,64 @@ class sDFT:
         """Harris energy of the converged subsystem densities (see `harris_step`)."""
         t0 = timer()
         isDF = bool(self.isDF)
-        if self.use_gpu:
-            from . import Embedding_Helper_cupy as EHG
-            harris = EHG.harris_energy_cupy
+        if self._converged_state is not None:
+            res = self._harris_direct()
         else:
-            harris = EH.harris_energy
-        res = harris(self.mol, self.basis, self.total_density_matrix(), self.grids.coords,
-                               self.grids.weights, self.xc, auxbasis=self.auxbasis,
-                               df=self._df if isDF else None, dfplan=self._dfplan_all if isDF else None,
-                               isDF=isDF, sao=self.sao, ncores=int(self.ncores),
-                               threshold_schwarz=self.threshold_schwarz, strict_schwarz=self.strict_schwarz,
-                               multipole_options=self.multipole_options,
-                               max_memory_ints3c2e=self.max_memory_ints3c2e, threshold_4c2e=self.threshold_4c2e,
-                               rys=self.rys, auxbasis_exchange=self.auxbasis_exchange, verbose=self.verbose)
+            if self.use_gpu:
+                from . import Embedding_Helper_cupy as EHG
+                harris = EHG.harris_energy_cupy
+            else:
+                harris = EH.harris_energy
+            res = harris(self.mol, self.basis, self.total_density_matrix(), self.grids.coords,
+                         self.grids.weights, self.xc, auxbasis=self.auxbasis,
+                         df=self._df if isDF else None, dfplan=self._dfplan_all if isDF else None,
+                         isDF=isDF, sao=self.sao, ncores=int(self.ncores),
+                         threshold_schwarz=self.threshold_schwarz, strict_schwarz=self.strict_schwarz,
+                         multipole_options=self.multipole_options,
+                         max_memory_ints3c2e=self.max_memory_ints3c2e, threshold_4c2e=self.threshold_4c2e,
+                         rys=self.rys, auxbasis_exchange=self.auxbasis_exchange, verbose=self.verbose)
         self.Harris_energy = res['harris']
         self.energies['harris'] = res['harris']
-        self.harris = {key: res[key] for key in ('functional', 'band', 'gap', 'timings')}
+        self.harris = {key: res[key] for key in ('functional', 'band', 'gap', 'timings', 'info') if key in res}
         if self.use_gpu and isDF:
             self._df.release()            # the factor of the metric on the device
         self.timings['harris'] = timer() - t0
+
+    def _harris_direct(self):
+        """The Harris energy from the last cycle of the monomolecular expansion (see `harris_direct`)."""
+        from scipy.linalg import block_diag
+        st = self._converged_state
+        self._converged_state = None
+        mol, basis = st['mol'], st['basis']
+        ncores = int(self.ncores)
+        sgrid = st.pop('sgrid')
+        sgrid.V_store = None                            # the potential matrices of the subsystems are not needed any more
+        if self.ao_cutoff is not None:                  # the grid pass of the subsystems used truncated functions
+            plan = build_xc_plan(basis, np.ascontiguousarray(self.grids.coords, dtype=np.float64),
+                                 np.ascontiguousarray(self.grids.weights, dtype=np.float64), ncores=ncores)
+            if self.use_gpu:
+                from .Integrals import eval_xc_emb_cupy as embg
+                sgrid = embg.SubsystemGridGPU(plan, st['shell_groups'])
+            else:
+                sgrid = emb.SubsystemGrid(plan, st['shell_groups'], potential=False)
+        exchange = None
+        if self.funcs.exx != 0.0:
+            def exchange():
+                species = {str(sp) for sp in mol.basisSpecies}
+                aux_k = EH.submolecule(mol, range(int(mol.natoms)), 0,
+                                       EH.basis_text(species, str(self.auxbasis_exchange))).basis
+                xk = EH.FittedExchange(basis, aux_k, EH.schwarz_factors(basis), sao=self.sao,
+                                       threshold_schwarz=self.threshold_schwarz, strict_schwarz=self.strict_schwarz,
+                                       verbose=False)
+                D_flat = st['D_flat'].get() if self.use_gpu else st['D_flat']
+                L = [EH.density_factor(D) for D in sgrid.unpack(D_flat)]
+                return xk.K(np.ascontiguousarray(block_diag(*L)))
+        if self.use_gpu:
+            from .Harris_Helper_cupy import harris_energy_of_subsystems_cupy as harris
+        else:
+            from .Harris_Helper import harris_energy_of_subsystems as harris
+        return harris(funcs=self.funcs, sgrid=sgrid, fit_mol=self.mol, auxbasis=self.auxbasis, sao=self.sao,
+                      exchange=exchange, ncores=ncores, verbose=self.verbose, **st)
 
     # ------------------------------------------------------------------------------------
     def _fit_arguments(self):
@@ -780,6 +852,11 @@ class sDFT:
             self.energies['exact_exchange'] = Ex
             self.energies['exact_exchange_of_subsystems'] = -0.25 * exx * np.array(
                 [float(np.sum(D * K)) for D, K in zip(sgrid.unpack(D_flat), sgrid.unpack(K_flat))])
+        if self.harris_step and self.harris_direct and self.isDF:
+            self._converged_state = {
+                'mol': mol, 'basis': basis, 'b0': b0, 'shell_groups': sh_sub, 'sgrid': sgrid, 'D_flat': D_flat,
+                'S_flat': S_1e, 'H_flat': H_flat, 'J_flat': J_flat, 'coeff': coeff, 'E_fixed': E1 + Enn + EJ,
+                'coefficients': self.mo_coefficients, 'nocc': np.array(nel, dtype=np.int64) // 2}
         return E
 
     # ------------------------------------------------------------------------------------
@@ -1240,10 +1317,17 @@ class sDFT:
             self.energies['exact_exchange_of_subsystems'] = -0.25 * exx * np.array(
                 [float(np.sum(D * K)) for D, K in zip(sgrid.unpack(D_host), sgrid.unpack(K_host))])
         # the device memory of the run (chunk tables, stored three-center integrals, factor of the metric)
-        # is not kept; the Harris step needs the fit
+        # is not kept; the Harris step needs the fit when it evaluates everything anew
         sgrid.release()
-        if self.isDF and not self.harris_step:
+        direct = self.harris_step and self.harris_direct and self.isDF
+        if self.isDF and (direct or not self.harris_step):
             df.release()
+        if direct:
+            self._converged_state = {
+                'mol': mol, 'basis': basis, 'b0': b0, 'shell_groups': sh_sub, 'sgrid': sgrid, 'D_flat': D_flat,
+                'S_flat': S_1e, 'H_flat': H_flat, 'J_flat': J_flat, 'coeff': coeff, 'E_fixed': E1 + Enn + EJ,
+                'coefficients': spaces.per_subsystem(spaces.orbitals_to_cao(C)),
+                'nocc': np.array(nel, dtype=np.int64) // 2}
         return E
 
     # ------------------------------------------------------------------------------------

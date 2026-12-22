@@ -645,6 +645,39 @@ def test_gpu_sdft_iterative_fit_matches_the_cpu(sao):
 @gpu
 @pytest.mark.gpu
 @pytest.mark.parametrize("sao", [True, False])
+def test_gpu_sdft_iterative_fit_on_a_stream_left_by_another_calculation(sao):
+    """A non-blocking stream that is current when the calculation starts changes nothing and is current afterwards."""
+    import cupy as cp
+    from pyfock.Integrals.coulomb_metric_sparse_cupy import (ChargeDeflationGPU, RestrictedSchwarzGPU,
+                                                             SparseCoulombMetricGPU)
+    atoms = _chain(5, step=2.9)
+    ref, E_ref = _sdft(atoms, "iterative", sao, use_gpu=True)
+    before = cp.cuda.get_current_stream()
+    stream = cp.cuda.Stream(non_blocking=True)
+    stream.use()
+    try:
+        dev, E_dev = _sdft(atoms, "iterative", sao, use_gpu=True)
+        assert cp.cuda.get_current_stream() == stream
+        assert dev.niter == ref.niter
+        assert abs(E_dev - E_ref) < 2e-9
+        # the parts of the fit on that stream, without the calculation around them
+        mol, aux = _aux(atoms)
+        host = SparseCoulombMetric(aux, sao=sao)
+        pre = RestrictedSchwarz(host, np.arange(host.natoms) // 3)
+        metric = SparseCoulombMetricGPU(host)
+        RestrictedSchwarzGPU(pre)
+        assert ChargeDeflationGPU(ChargeDeflation(host, pre, far=False), metric).ok
+        assert cp.cuda.get_current_stream() == stream
+        x = np.random.default_rng(8).standard_normal(host.n)
+        y = host.matvec(x)
+        np.testing.assert_allclose(cp.asnumpy(metric.matvec(cp.asarray(x))), y, atol=1e-12 * np.abs(y).max(), rtol=0)
+    finally:
+        before.use()
+
+
+@gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("sao", [True, False])
 def test_gpu_charge_deflation_matches_the_cpu(sao):
     import cupy as cp
     from pyfock.Integrals.coulomb_metric_sparse_cupy import (ChargeDeflationGPU, RestrictedSchwarzGPU,

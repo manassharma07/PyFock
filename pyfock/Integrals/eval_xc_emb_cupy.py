@@ -378,11 +378,13 @@ class SubsystemGridGPU:
                 + str(self.max_seg_n) + ' functions of one subsystem on a leaf)')
 
     # ---- chunks ----
-    def chunks(self, nd, itemsize, pairs=True, fam=2):
+    def chunks(self, nd, itemsize, pairs=True, fam=2, whole=False, first=0):
         """The chunks of leaves for ``nd`` components of the basis functions in a precision of ``itemsize``
         bytes (memoized): the leaves with points and functions, in plan order (neighbours in space together),
-        cut where the work arrays of a chunk reach the memory budget."""
-        key = (int(nd), int(itemsize), bool(pairs), int(fam))
+        cut where the work arrays of a chunk reach the memory budget. ``whole``: for the matrix of the whole system
+        (:mod:`pyfock.Integrals.eval_xc_whole_cupy`), with its two factors and leaf matrices; the leaves are sorted
+        by their padded size and the ``first`` ones left out."""
+        key = ('whole', int(nd), int(fam), int(first)) if whole else (int(nd), int(itemsize), bool(pairs), int(fam))
         if key in self._chunks:
             return self._chunks[key]
         plan = self.plan
@@ -394,12 +396,19 @@ class SubsystemGridGPU:
         use = np.flatnonzero((n > 0) & (k > 0))
         npad = X4._ceil_to(n[use], X4.ALIGN)
         kpad = X4._ceil_to(k[use], X4.ALIGN)
+        if whole:                          # leaves of the same padded size together: one batched product for each size
+            order = np.lexsort((use, kpad, npad))
+            use, npad, kpad = use[order][first:], npad[order][first:], kpad[order][first:]
         nseg = (self.seg_ptr[use + 1] - self.seg_ptr[use]).astype(np.int64)
         # the basis functions and the factors applied to them (Bm), the pair arrays (densities 4-5, xc terms 5)
         # and the point arrays
         nda = 4 if fam == 4 else 1
-        per_leaf = (itemsize * (nd + (nda if pairs else 0)) * kpad * npad + (8 * 11 * nseg * k[use] if pairs else 0)
-                    + 8 * 16 * k[use])
+        if whole:
+            per_leaf = (itemsize * ((nd + 2 * nda) * kpad * npad + npad * npad) + (8 * 5 * nseg * k[use] if pairs else 0)
+                        + 8 * 24 * k[use])
+        else:
+            per_leaf = (itemsize * (nd + (nda if pairs else 0)) * kpad * npad
+                        + (8 * 11 * nseg * k[use] if pairs else 0) + 8 * 16 * k[use])
         out = []
         start = 0
         total = use.shape[0]

@@ -1,0 +1,67 @@
+Cupy is not installed. GPU acceleration is not available.
+
+==============================================================================
+Subsystem DFT: 47 subsystems, monomolecular basis expansion
+==============================================================================
+Running on 4 threads.
+Exchange-correlation functional of the subsystems: [101, 130]
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+  J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+Non-additive exchange-correlation functional: the same.
+Non-additive kinetic-energy functional: GGA_K_LC94
+  A. Lembarki and H. Chermette, Phys. Rev. A 50, 5328 (1994).
+
+141 atoms, 470 electrons, 1175 basis functions; subsystems with 25 to 25 basis functions; Cartesian basis functions.
+Density fitting: 3995 auxiliary functions; two-center integrals 0.08 s, Cholesky factorization 0.13 s.
+DF_algo=12: 3666 of 3666 shell pairs significant; far field: 61.5% of the 61023625 significant (ij|P) and 72.2% of their Rys work (413 branches in 148 boxes of 2.50 bohr, lmax=12, 7849 moment centres, 0.029 GB of branch-centred moments); near field: 23497719 elements (0.188 GB), cached 100.0% (0.188 GB)
+Grids: Treutler-Ahlrichs radial + Lebedev angular grids, region-wise angular pruning, Becke partitioning with Treutler atomic-size adjustment (CPU); level 3; (n_rad, n_ang) per element: O (75, 302), H (50, 302); 1583806 points.
+Grid: 1275997 points (307809 dropped where the starting density is negligible).
+Subsystem grid: 47 subsystems on 1275997 points in 8192 leaves (2048 chunks); basis functions per leaf: 135 on average, from at most 47 subsystems (at most 25 functions of one subsystem); 0.046 GB for the contributions of the chunks
+
+ cycle        total energy / Ha          change      |FDS-SDF|      time / s
+    1         -3581.884398625624      0.000e+00    1.850e+01         0.56
+    2         -3581.037413218197      8.470e-01    6.945e+00         0.51
+    3         -3577.761076155443      3.276e+00    9.186e+00         0.53
+    4         -3585.265022251142     -7.504e+00    3.406e-01         0.53
+    5         -3585.268550805544     -3.529e-03    2.865e-01         0.54
+    6         -3585.275423090203     -6.872e-03    4.123e-02         0.53
+    7         -3585.275564816763     -1.417e-04    6.623e-03         0.54
+    8         -3585.275566752221     -1.935e-06    4.906e-03         0.54
+    9         -3585.275568813268     -2.061e-06    4.315e-04         0.54
+   10         -3585.275568823220     -9.952e-09    3.134e-04         0.54
+   11         -3585.275568832265     -9.045e-09    5.926e-05         0.54
+   12         -3585.275568832528     -2.628e-10    1.834e-05         0.54
+ converged after 12 cycles.
+Harris energy: Kohn-Sham matrix of the whole system (1175 basis functions) in 3.74 s (integrals between the subsystems 0.50, exchange-correlation 0.56, eigenvalues 2.67).
+
+----------------------------------------------------------------------
+Energies (Hartree)
+----------------------------------------------------------------------
+Kinetic energy (all subsystems)                    3538.7405525055
+Electron-nuclear attraction                      -28004.3512669929
+Nuclear repulsion                                  9770.4572524270
+Coulomb energy                                    11543.1422867560
+Exchange-correlation (total density)               -434.0862663435
+Non-additive kinetic energy                           0.8218728155
+----------------------------------------------------------------------
+Total energy                                      -3585.2755688325
+----------------------------------------------------------------------
+Harris energy of the converged densities          -3585.7554933418
+  minus the total energy above                       -0.4799245093
+----------------------------------------------------------------------
+
+-------------------------------------------------------------
+Profiling (wall times in seconds)
+-------------------------------------------------------------
+Subsystem layout                                        0.00
+One-electron integrals                                  0.19
+Coulomb setup (two-center, plan / shell pairs)          0.58
+Starting densities                                      0.02
+Grid construction                                       0.80
+Grid partition (XC plan, pruning)                       0.46
+Coulomb matrices (all cycles)                           0.53
+XC and non-additive terms (all cycles)                  5.87
+DIIS and diagonalization (all cycles)                   0.05
+Harris energy (whole-system Kohn-Sham matrix)           3.75
+Complete calculation                                   12.25
+Density fitting: two-center 0.08, Cholesky 0.13, plan 0.34, gamma 0.23, solve 0.07, J 0.23

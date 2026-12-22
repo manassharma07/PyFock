@@ -410,7 +410,8 @@ class ChargeDeflationGPU:
             cuda.as_cuda_array(self.Lz, sync=False), cuda.as_cuda_array(D, sync=False))
         # E = Z^T V Z: the near part from the host, the far part E[I, J] = sum_{A in I} D[J, A]
         member = cpsp.csr_matrix(sp.csr_matrix((np.ones(natoms), (ab, np.arange(natoms))), shape=(nblk, natoms)))
-        E = host.E_near + cp.asnumpy(member @ cp.ascontiguousarray(D.T))
+        # (in C order: `asnumpy` of any other array makes the default stream the current one, CuPy 13.6)
+        E = host.E_near + cp.asnumpy(cp.ascontiguousarray(member @ cp.ascontiguousarray(D.T)))
         del D
         E = 0.5 * (E + E.T)
         try:

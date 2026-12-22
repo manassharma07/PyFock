@@ -341,7 +341,7 @@ Shared by both classes: `xc`, `xc_nadd`, `kedf`, `basis_expansion`, `conv_crit`,
 `max_memory_ints3c2e`, `sao`, `grids`, `gridsLevel`, `grids_scheme`, `grids_options`,
 `prune_grids`, `harris_step`, `use_gpu` (section 8), `verbose`. With `harris_step = True` both classes also return
 `Harris_energy` (in `energies['harris']` as well) and `harris`, a dictionary with the pieces of that
-energy and the timings of the step (section 6.1).
+energy and the timings of the step (sections 6.1 and 6.2).
 
 `FDE`: `active_atoms`, `charge_active`, `xc_env`, `auxbasis_exchange`, `fat_cycles`,
 `fat_conv_crit`, `max_itr`, `env_dmat`, `active_dmat`, `save_ao_values`,
@@ -361,7 +361,7 @@ the energy of the subsystem functional of all fragments (when `xc_nadd` is the f
 subsystems). The embedding potential and energy differences of the active subsystem are unaffected.
 
 `sDFT`: `subsystems`, `charges`, `max_cycles`, `diis_space`, `auxbasis_exchange`, `ao_cutoff`,
-`rho_cutoff`, `rho_cutoff_xc`, `dmats_guess`, and `fit_solver`, `fit_direct_max`, `fit_options` (the fit of
+`rho_cutoff`, `rho_cutoff_xc`, `dmats_guess`, `harris_direct` (section 6.2), and `fit_solver`, `fit_direct_max`, `fit_options` (the fit of
 the total density with the dense metric or without it, section 9). Results: `Total_energy`, `energies`, `dmats`,
 `mo_energies`, `mo_coefficients`, `bfs_of_subsystem`, `total_density_matrix()`. With a hybrid
 functional `energies['exact_exchange']` is the sum of `energies['exact_exchange_of_subsystems']`,
@@ -506,7 +506,7 @@ orbitals of the whole system, so the approximate kinetic-energy functional acts 
 through the density, and the error is of second order in the difference between the subsystem
 density and the Kohn-Sham density. The subsystem calculation itself is not touched: `Total_energy`,
 the densities, the orbitals and the embedding potential stay as they are, and the result is
-`Harris_energy` (`pyfock.Embedding_Helper.harris_energy` does the work; `examples/ex25`).
+`Harris_energy` (`examples/ex25`; section 6.2 describes how it is evaluated).
 
 Water clusters with def2-TZVP (PBE, LC94, monomolecular expansion, density fitting, level-3 grids),
 differences to Kohn-Sham DFT of the whole cluster in mHa:
@@ -517,9 +517,11 @@ differences to Kohn-Sham DFT of the whole cluster in mHa:
 | (H2O)10 | +12.21 | -0.11 |
 | (H2O)20 | +13.22 | -0.25 |
 | (H2O)32 | +24.59 | -0.22 |
-| (H2O)47 | +34.76 | -0.25 |
-| (H2O)76 | +64.71 | -0.59 |
-| (H2O)100 | +95.34 | -1.27 |
+| (H2O)47 | +34.76 | -0.22 |
+| (H2O)76 | +64.71 | -0.34 |
+| (H2O)100 | +95.34 | -0.67 |
+| (H2O)139 | +150.00 | -0.76 |
+| (H2O)300 | +188.80 | -2.05 |
 
 For 100 configurations of (H2O)20 from molecular dynamics at 300 K the energies relative to their mean
 deviate from Kohn-Sham DFT by 176-289 meV (rms, three sets of 25-50 configurations) with the
@@ -550,21 +552,86 @@ again in mHa:
   0.14-0.22 Ha for the water clusters above) means that the subsystem density is far from a
   Kohn-Sham density and the second-order argument is weak.
 * In `FDE` the step needs one functional for the whole system (`xc_env` equal to `xc`).
-* Cost: one Kohn-Sham matrix of the whole system, i.e. the three-center integrals between the
-  subsystems, the Coulomb and exchange-correlation matrices for all pairs of basis functions, and
-  the lowest eigenvalues of one matrix of the size of the whole basis. In the monomolecular
-  expansion this is about as much as the subsystem calculation itself. Wall times in seconds
-  (def2-TZVP, 2 x Xeon Gold 6140, 8 threads; `max_memory_ints3c2e` applies to the stored integrals
-  of the step as it does in `DFT`):
-
-  | system | basis functions | sDFT | Harris step | Kohn-Sham DFT |
-  |---|---|---|---|---|
-  | (H2O)20 | 960 | 5.8 | 5.6 | 22.5 (10 cycles) |
-  | (H2O)47 | 2256 | 19.6 | 24.2 | 115.0 (16 cycles) |
-  | (H2O)76 | 3648 | 38.1 | 57.0 | 284.6 (17 cycles) |
-  | (H2O)100 | 4800 | 54.7 | 89.6 | 422.4 (14 cycles) |
-
 * There are no forces for the Harris energy.
+
+### 6.2 How the Harris step is evaluated
+
+In the monomolecular expansion with density fitting (`harris_direct = True`, the default) the step uses what
+the last cycle of the subsystem calculation already knows (`pyfock/Harris_Helper.py`):
+
+* **Within the subsystems** the one-electron and Coulomb blocks of the last cycle are taken over.
+* **Between the subsystems** the fit coefficients of the total density are known, so `V_nuc + J` is the
+  matrix of one known potential, that of the fitted density and the nuclei
+  (`pyfock/Integrals/intersubsystem_matrix.py`). The potential is expanded in Hermite Gaussians and
+  contracted with the products of basis functions in one direct pass (L. E. McMurchie and E. R. Davidson,
+  J. Comput. Phys. 26, 218 (1978); C. A. White and M. Head-Gordon, J. Chem. Phys. 104, 2620 (1996)). Distant
+  sources enter through local multipole expansions in boxes, as in the continuous fast multipole method
+  (C. A. White et al., Chem. Phys. Lett. 230, 8 (1994)). No three-center integral is stored.
+* **Exchange-correlation**: one pass over the existing partition of the grid
+  (`pyfock/Integrals/eval_xc_whole.py`), the density from the subsystem blocks and the potential for all pairs
+  of functions. Products of functions below 1e-10 are left out.
+* **Eigenvalue sum**: the occupied orbitals of the subsystems nearly span the occupied space of the whole
+  system. That space is relaxed with preconditioned conjugate gradients (M. C. Payne et al., Rev. Mod. Phys.
+  64, 1045 (1992)) in four iterations for the water clusters; the lowest unoccupied level for the gap comes
+  from Davidson's method (J. Comput. Phys. 17, 87 (1975)). The result agrees with LAPACK to 1e-9 Ha. LAPACK
+  is used below 1000 basis functions and whenever the iterations do not converge or an unoccupied level lies
+  below the occupied ones.
+
+The GPU version (section 8.7) follows the same steps. With `harris_direct = False`, and always in FDE, in the
+supermolecular expansion and with four-center integrals, `pyfock.Embedding_Helper.harris_energy` (or its GPU
+version) evaluates everything anew.
+
+**Accuracy.** For (H2O)47, (H2O)76 and (H2O)100 with def2-TZVP, much tighter thresholds of the integrals between
+the subsystems change the energy by 1e-8 Ha or less; keeping products of functions down to 1e-14 in the
+exchange-correlation pass changes that of (H2O)47 by 2e-8 Ha. The convergence of the densities matters more:
+with `conv_crit = 1e-9` instead of 1e-7 the Harris energy changes by 1.6e-6 Ha for (H2O)47 with def2-TZVP, and
+by 1.3e-5 and 4.0e-5 Ha for (H2O)47 and (H2O)139 with def2-SVP. The two routes agree to 8.1e-6 Ha up to (H2O)139
+with def2-TZVP and to 3.8e-6 Ha up to (H2O)300 with def2-SVP, and to 1.3e-5 Ha for (H2O)300 with def2-TZVP.
+Against PySCF the largest error of an element of `T + V_nuc + J` between the molecules of (H2O)5 (def2-TZVP) is
+1.4e-8 Ha. The Harris energy of the water trimer agrees with PySCF's integrals and grid to 2.2e-9 Ha
+(`tests/short/h2o_trimer_sdft_pbe_lc94_svp_harris`).
+
+The strict Schwarz screening leaves pairs of functions out of the Coulomb matrix. `harris_energy` used to keep
+their attraction by the nuclei, so that the far field of a large cluster did not cancel: the error was below
+0.004 mHa up to (H2O)32, but 0.04, 0.25, 0.59 and 1.5 mHa for (H2O)47, 76, 100 and 139 with def2-TZVP. Both
+routines, on the CPU and on the GPU, now leave out the same pairs in both.
+
+**Timings.** PBE with LC94, `conv_crit = 1e-7`, 32 threads of a node with 2 x 24 cores (Xeon Platinum 8360Y) and 257 GB,
+one calculation per node, kernels compiled beforehand. Wall time of `scf()` in s and peak memory in GB:
+
+| basis | molecules | functions | sDFT | sDFT + step, anew | sDFT + step, direct | KS-DFT | step, anew | step, direct |
+|---|---|---|---|---|---|---|---|---|
+| def2-SVP | 47 | 1175 | 3.2, 1.2 | 6.0, 3.8 | 3.8, 1.3 | 22.6, 4.2 | 2.9 | 0.67 |
+| def2-SVP | 76 | 1900 | 5.8, 1.7 | 11.2, 6.7 | 6.9, 1.9 | 49.3, 7.8 | 5.5 | 1.2 |
+| def2-SVP | 100 | 2500 | 7.3, 2.2 | 16.4, 9.7 | 9.0, 2.4 | 72.8, 11.3 | 9.0 | 1.7 |
+| def2-SVP | 139 | 3475 | 11.7, 2.6 | 27.0, 13.7 | 14.1, 2.6 | 138.9, 18.0 | 15.5 | 2.7 |
+| def2-SVP | 300 | 7500 | 31.8, 5.0 | 92.7, 35.9 | 41.1, 5.0 | 758.5, 55.9 | 60.3 | 9.3 |
+| def2-SVP | 500 | 12500 | 66.6, 8.1 | 279.8, 72.8 | 89.6, 9.5 | not run | 168.0 | 23.9 |
+| def2-TZVP | 47 | 2256 | 4.6, 2.0 | 13.0, 10.1 | 6.1, 2.1 | 59.8, 11.2 | 8.3 | 1.3 |
+| def2-TZVP | 76 | 3648 | 8.6, 3.2 | 26.5, 19.4 | 10.9, 3.3 | 150.9, 22.1 | 17.9 | 2.4 |
+| def2-TZVP | 100 | 4800 | 10.9, 4.2 | 41.9, 28.8 | 14.1, 4.3 | 202.4, 33.4 | 31.1 | 3.4 |
+| def2-TZVP | 139 | 6672 | 17.1, 5.4 | 74.1, 42.8 | 23.3, 5.5 | 527.1, 51.1 | 56.6 | 6.1 |
+| def2-TZVP | 300 | 14400 | 44.9, 11.6 | 285.0, 114.8 | 70.6, 11.8 | 4260.7, 174.7 | 240.6 | 25.0 |
+
+(The columns "anew" were measured before the screening of the nuclear attraction was corrected, and the thread
+scaling below with the products of the exchange-correlation pass in single precision. Double precision, which
+the code now uses, takes 1.15 s instead of 0.92 s in this pass for (H2O)47 with def2-TZVP on 4 threads of an
+Apple M4.)
+
+Thread scaling of the step for (H2O)100 with def2-TZVP, wall time in s:
+
+| threads | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| step, anew | 307.4 | | 103.9 | | 41.3 | 31.1 |
+| step, direct | 30.6 | 16.8 | 9.2 | 5.7 | 4.0 | 3.6 |
+| speedup, efficiency | | 1.8, 91 % | 3.3, 83 % | 5.4, 67 % | 7.7, 48 % | 8.4, 26 % |
+| of it integrals and exchange-correlation | 25.2 | 12.6 | 6.5 | 3.4 | 1.9 | 1.2 |
+| speedup, efficiency | | 2.0, 100 % | 3.9, 97 % | 7.4, 92 % | 13.3, 83 % | 21.4, 67 % |
+| of it eigenvalue sum | 5.4 | 4.1 | 2.7 | 2.3 | 2.1 | 2.5 |
+
+The matrix is no longer the expensive part. The eigenvalue sum gains nothing beyond 8 to 16 threads, because the
+triangular solves of the preconditioner do not (0.12 s per iteration on 4 threads and 0.09 s on 16), and it is
+two thirds of the step at 100 molecules and four fifths at 300.
 
 ## 7. Timings
 
@@ -945,9 +1012,11 @@ Against the CPU code, on the RTX 5070 (the same tests pass on an A100 80GB):
 | FDE, 5 molecules (3 + 12 atoms): frozen environment, freeze-and-thaw, LDA/TF four-center, supermolecular, TPSS, PBE0 active / PBE environment, spherical functions, Harris step | total energy 1e-12 Ha in the same iterations of every SCF; embedding potential and the written `.npz`/text files 2e-12 |
 | sDFT, water clusters of 32 to 500 molecules, PBE/LC94 (section 8.6) | 1.5e-11 Ha ((H2O)139 of the paper set, 10 cycles on both) to 5e-10 Ha ((H2O)500, 12 cycles on both) |
 
-`tests/test_fde_sdft_gpu.py` (marked `gpu`, 33 tests, 26 s on the RTX 5070 with the kernels compiled) checks these with tolerances
-of 1e-9 Ha for the energies (1e-10 for the grid terms), the same numbers of cycles and iterations, and
-the embedding-potential files.
+`tests/test_fde_sdft_gpu.py` (marked `gpu`, 49 tests; an earlier set of 33 took 26 s on the RTX 5070 with the
+kernels compiled) checks these with tolerances of 1e-9 Ha for the energies (1e-10 for the grid terms), the same
+numbers of cycles and iterations, and the embedding-potential files. A calculation runs on the default CUDA
+stream and makes the stream of the caller current again afterwards, so that sDFT and FDE can follow any other
+GPU calculation in the same process.
 
 ### 8.6 Timings
 
@@ -1024,7 +1093,46 @@ Wall time of `scf()` in s:
 sDFT lies 8.2, 10.4 and 10.9 mHa per molecule above KS-DFT for 32, 139 and 300 molecules; with the Harris
 step 0.44, 0.45 and 0.47 mHa per molecule below it. The CPU and the A100 agree to 1.4e-9 Ha (800 molecules).
 
-### 8.7 Limitations
+### 8.7 The Harris step on the GPU
+
+`pyfock/Harris_Helper_cupy.py` follows section 6.2 step by step, with every matrix of the whole system on the
+device and at most two of them at a time:
+
+* **Between the subsystems** (`pyfock/Integrals/intersubsystem_matrix_cupy.py`): the significant products of
+  primitives are listed on the host, sorted by their total angular momentum and box, and each is evaluated by
+  one warp, whose lanes share the recurrences and run over the auxiliary primitives of the box, sorted by
+  angular momentum and by reach. The distant sources enter through the local expansion of the box.
+* **Exchange-correlation** (`pyfock/Integrals/eval_xc_whole_cupy.py`): the products are batched GEMMs. The
+  leaves of the grid are sorted by their padded size, because every size is a batched product of its own:
+  (H2O)47 with def2-TZVP has 51 sizes, but the size changes 6886 times in the spatial order, and sorting made
+  the products about ten times faster. When the device runs out of memory the pass goes on after the last
+  complete chunk with smaller ones.
+* **Eigenvalue sum**: the solver of the CPU with cuBLAS and cuSOLVER; below 1000 functions, or when the iterations
+  do not converge, the matrix is diagonalized with cuSOLVER.
+
+The exact exchange of a hybrid functional and the matrix of effective core potentials come from the host.
+
+**Accuracy.** With `conv_crit = 1e-7` the Harris energies of the clusters in the table differ from those of
+the CPU by 1.9e-8 to 9.4e-8 Ha. The exchange-correlation pass of the GPU keeps smaller products (down to 1e-12,
+on the CPU 1e-10), which makes 2e-8 Ha for (H2O)47 with def2-TZVP. For systems of 5 to 14 atoms (def2-SVP,
+`conv_crit = 1e-9`) with PBE, LDA, TPSS, PBE0, spherical functions, an effective core potential and `ao_cutoff`
+both agree to 5e-11 Ha.
+
+**Timings.** PBE with LC94, `conv_crit = 1e-7`, A100 with 40 GB and 8 threads of its node (ara), one calculation
+per process after a warm-up with 5 and 47 molecules. Wall time in s and the largest device memory in GB, which
+includes the blocks that CuPy keeps for reuse; "anew" is the previous GPU routine:
+
+| basis | molecules | functions | sDFT + step, anew | sDFT + step, direct | step, anew | step, direct | integrals / XC / eigenvalues |
+|---|---|---|---|---|---|---|---|
+| def2-SVP | 47 | 1175 | 2.9, 14.6 | 2.1, 17.4 | 1.12 | 0.28 | 0.10 / 0.07 / 0.10 |
+| def2-SVP | 139 | 3475 | 14.1, 22.2 | 12.5, 22.9 | 4.87 | 0.78 | 0.41 / 0.23 / 0.14 |
+| def2-SVP | 300 | 7500 | out of memory | 29.1, 17.9 | | 2.25 | 1.28 / 0.54 / 0.42 |
+| def2-TZVP | 47 | 2256 | 5.3, 19.6 | 3.5, 17.0 | 2.39 | 0.39 | 0.15 / 0.13 / 0.10 |
+| def2-TZVP | 100 | 4800 | 15.9, 36.4 | 8.6, 15.7 | 8.49 | 0.88 | 0.38 / 0.31 / 0.18 |
+| def2-TZVP | 139 | 6672 | out of memory | 16.1, 16.5 | | 1.33 | 0.61 / 0.46 / 0.26 |
+| def2-TZVP | 300 | 14400 | not run | 42.0, 30.5 | | 4.08 | 1.80 / 1.03 / 1.25 |
+
+### 8.8 Limitations
 
 * Meta-GGAs: the CuPy implementations of TPSS and r2SCAN dominate (4.2 s per evaluation for TPSS on the
   32 million pairs of 139 molecules on the RTX 5070, of 5.0 s); `rho_cutoff_xc` reduces the pairs.
@@ -1033,8 +1141,10 @@ step 0.44, 0.45 and 0.47 mHa per molecule below it. The CPU and the A100 agree t
   (`8 naux^2` bytes) and, before the work of section 9, two dense matrices of the whole basis on the device; a
   12 GB card runs about 150 to 200 water molecules with def2-SVP without paging (300 need 12.8 GB),
   (H2O)800 runs on an 80 GB card (80.7 GB in use at the peak), (H2O)1000 does not (the metric alone is
-  57.8 GB). The Harris step builds the DF_algo=12 plan of all pairs of the whole system: 300 molecules fit
-  on the 80 GB card, 500 on a CPU node with 125 GB.
+  57.8 GB).
+* The Harris step of FDE, of the supermolecular expansion and with `harris_direct = False` evaluates everything
+  anew and builds the DF_algo=12 plan of all pairs of the whole system: 300 molecules with def2-SVP fit on the
+  80 GB card, but not on one with 40 GB.
 * Setup steps that grow quadratically or run on the host dominate the largest systems (section 8.6).
 
 ## 9. Large systems: the fit of the total density without the dense metric

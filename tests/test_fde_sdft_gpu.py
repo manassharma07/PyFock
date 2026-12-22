@@ -11,6 +11,8 @@ The CPU code is the oracle:
   background against the CPU kernels, for LDA, GGA and meta-GGA subsystem functionals, the same or a
   different non-additive functional, with and without a kinetic functional, also with the work cut into
   many small chunks and in single precision;
+* the exchange-correlation matrix of the whole system for the Harris step, also when the device runs out of
+  memory in the middle of the pass;
 * complete sDFT and FDE runs: the total energy to 1e-9 Ha in the same number of cycles and iterations
   (density fitting and four-center integrals, both basis expansions, Cartesian and spherical functions, a
   hybrid, the Harris step), FDE's embedding potential and the files it writes.
@@ -39,7 +41,9 @@ from pyfock.XC import kinetic                                              # noq
 from pyfock.XC.kinetic_cuda import kedf_compute_cupy                       # noqa: E402
 from pyfock.Integrals import eval_xc_emb as emb                            # noqa: E402
 from pyfock.Integrals import eval_xc_emb_cupy as embg                      # noqa: E402
+from pyfock.Integrals import eval_xc_whole_cupy as wholeg                  # noqa: E402
 from pyfock.Integrals.eval_xc_3 import build_xc_plan                       # noqa: E402
+from pyfock.Integrals.eval_xc_whole import add_whole_system_xc             # noqa: E402
 
 WATER = [["O", 0.0, 0.0, 0.117], ["H", 0.0, 0.757, -0.467], ["H", 0.0, -0.757, -0.467]]
 TWO_WATERS = list(WATER) + [[s, x + 2.9, y + 0.3, z - 0.2] for s, x, y, z in WATER]
@@ -165,6 +169,57 @@ def test_subsystem_grid_terms_are_repeated_with_smaller_chunks_when_out_of_devic
         embg.eval_subsystems_cupy(sgg, Df, funcs, rho_sub=1e-10)
 
 
+@pytest.mark.parametrize("xc,kedf", [("LDA", "TF"), ("PBE", "LC94"), ("TPSS", "LC94")])
+def test_whole_system_grid_terms_match_the_cpu(xc, kedf):
+    # the exchange-correlation matrix of the Harris step
+    _mol, basis, plan, sh_sub, sgc, Df = _subsystem_setup(WATER_METHANE)
+    funcs = emb.EmbeddingFunctionals(xc, None, kedf)
+    F_c = np.zeros((basis.bfs_nao, basis.bfs_nao))
+    nelec_c, exc_c = add_whole_system_xc(sgc, Df, funcs, F_c, ncores=2)
+    F_g = cp.zeros(F_c.shape)
+    nelec_g, exc_g = wholeg.add_whole_system_xc_cupy(embg.SubsystemGridGPU(plan, sh_sub), Df, funcs, F_g)
+    assert abs(nelec_g - nelec_c) < 1e-10 and abs(exc_g - exc_c) < 1e-10
+    assert np.abs(np.tril(cp.asnumpy(F_g) - F_c)).max() < 1e-9
+
+
+def test_whole_system_grid_terms_go_on_with_smaller_chunks_when_out_of_device_memory(monkeypatch):
+    _mol, basis, plan, sh_sub, _sgc, Df = _subsystem_setup(THREE_WATERS)
+    funcs = emb.EmbeddingFunctionals('PBE', None, 'LC94')
+    monkeypatch.setattr(embg, 'MIN_BATCH_BYTES', 1024)
+    monkeypatch.setattr(wholeg, 'MIN_BATCH_BYTES', 1024)
+    shape = (basis.bfs_nao, basis.bfs_nao)
+
+    def grid():
+        sg = embg.SubsystemGridGPU(plan, sh_sub)
+        sg.gp.max_leaves_per_batch = 64
+        return sg
+
+    F_r = cp.zeros(shape)
+    nelec_r, exc_r = wholeg.add_whole_system_xc_cupy(grid(), Df, funcs, F_r)
+    sg = grid()
+    cap = sg.max_batch_bytes
+    assert len(sg.chunks(4, 8, pairs=False, fam=2, whole=True)) > 3
+    leaves = []
+    original = wholeg._eval_ao_fm
+
+    def failing(gp, ch, *args):
+        leaves.append(ch.count)
+        if len(leaves) in (3, 5):                          # after two complete chunks and once more after a third one
+            raise cp.cuda.memory.OutOfMemoryError(1, 0)
+        return original(gp, ch, *args)
+
+    monkeypatch.setattr(wholeg, '_eval_ao_fm', failing)
+    F_g = cp.zeros(shape)
+    nelec_g, exc_g = wholeg.add_whole_system_xc_cupy(sg, Df, funcs, F_g)
+    assert sum(leaves) - leaves[2] - leaves[4] == np.count_nonzero((np.asarray(plan.leaf_nbf) > 0) & (sg.leaf_k > 0))
+    assert sg.max_batch_bytes == cap
+    assert abs(nelec_g - nelec_r) < 1e-11 and abs(exc_g - exc_r) < 1e-11
+    assert float(cp.abs(cp.tril(F_g - F_r)).max()) < 1e-12
+    monkeypatch.setattr(wholeg, '_eval_ao_fm', lambda *args: (_ for _ in ()).throw(cp.cuda.memory.OutOfMemoryError(1, 0)))
+    with pytest.raises(cp.cuda.memory.OutOfMemoryError):
+        wholeg.add_whole_system_xc_cupy(sg, Df, funcs, F_g)
+
+
 @pytest.mark.parametrize("xc,kedf,pot_sub", [("PBE", "LC94", True), ("PBE", "LC94", False), ("TPSS", "LC94", True),
                                              ("LDA", "TF", True), ("BLYP", "APBEK", True)])
 def test_embedded_grid_terms_match_the_cpu(xc, kedf, pot_sub):
@@ -198,7 +253,7 @@ def test_embedded_grid_terms_match_the_cpu(xc, kedf, pot_sub):
 def _sdft(mol, basis, use_gpu, **options):
     settings = dict(xc='PBE', kedf='LC94', ncores=2, conv_crit=1e-9, gridsLevel=1)
     attributes = {}
-    for key in ('isDF', 'sao', 'harris_step', 'rho_cutoff_xc'):
+    for key in ('isDF', 'sao', 'harris_step', 'harris_direct', 'ao_cutoff', 'rho_cutoff_xc'):
         if key in options:
             attributes[key] = options.pop(key)
     settings.update(options)
@@ -218,10 +273,17 @@ def _sdft(mol, basis, use_gpu, **options):
     dict(sao=True),
     dict(xc='PBE0'),
     dict(harris_step=True),
+    dict(harris_step=True, harris_direct=False),
+    dict(harris_step=True, sao=True),
+    dict(harris_step=True, xc='LDA', kedf='TF'),
+    dict(harris_step=True, xc='TPSS'),
+    dict(harris_step=True, xc='PBE0'),
+    dict(harris_step=True, ao_cutoff=1e-6),
     dict(basis_expansion='supermolecular'),
     dict(basis_expansion='supermolecular', isDF=False, xc='LDA', kedf='TF'),
     dict(basis_expansion='supermolecular', sao=True, harris_step=True),
-], ids=['PBE', 'LDA-TF', 'TPSS', 'BP86-nadd', '4c', 'sao', 'PBE0', 'harris', 'super', 'super-4c', 'super-sao-harris'])
+], ids=['PBE', 'LDA-TF', 'TPSS', 'BP86-nadd', '4c', 'sao', 'PBE0', 'harris', 'harris-anew', 'harris-sao',
+        'harris-LDA', 'harris-TPSS', 'harris-PBE0', 'harris-ao-cutoff', 'super', 'super-4c', 'super-sao-harris'])
 def test_sdft_on_the_gpu_matches_the_cpu(options):
     atoms = TWO_WATERS if options.get('basis_expansion') == 'supermolecular' else WATER_METHANE
     mol, basis = _system(atoms)
@@ -238,6 +300,36 @@ def test_sdft_on_the_gpu_matches_the_cpu(options):
     if options.get('harris_step'):
         assert abs(gpu.Harris_energy - cpu.Harris_energy) < 1e-9
     assert np.allclose(gpu.total_density_matrix(), cpu.total_density_matrix(), rtol=0, atol=1e-7)
+
+
+def test_harris_step_with_an_effective_core_potential():
+    atoms = [["I", 0.0, 0.0, 0.0],
+             ["H", 0.0, 0.0, 1.609],
+             ["O", 0.3, 0.2, 4.117],
+             ["H", 0.3, 0.957, 3.533],
+             ["H", 0.3, -0.557, 3.533]]
+    mol, basis = _system(atoms)
+    assert basis.has_ecp
+    cpu = _sdft(mol, basis, False, harris_step=True)
+    gpu = _sdft(mol, basis, True, harris_step=True)
+    assert abs(gpu.Total_energy - cpu.Total_energy) < 1e-9
+    assert abs(gpu.Harris_energy - cpu.Harris_energy) < 1e-9
+    assert abs(gpu.harris['gap'] - cpu.harris['gap']) < 1e-6
+
+
+@pytest.mark.parametrize("sao", [False, True], ids=['cao', 'sao'])
+def test_occupied_eigenvalue_sum_without_a_diagonalization(sao, monkeypatch):
+    # the iterative solver, which small systems do not use by default, against the diagonalization
+    from pyfock import Harris_Helper_cupy as HHG
+    mol, basis = _system(WATER_METHANE)
+    dense = _sdft(mol, basis, True, harris_step=True, sao=sao)
+    solver = HHG.occupied_eigenvalue_sum_cupy
+    monkeypatch.setattr(HHG, 'occupied_eigenvalue_sum_cupy', lambda *a, **k: solver(*a, direct_below=0, **k))
+    iterative = _sdft(mol, basis, True, harris_step=True, sao=sao)
+    assert dense.harris['info']['solver'] == 'cuSOLVER'
+    assert iterative.harris['info']['solver'] == 'occupied space'
+    assert abs(iterative.Harris_energy - dense.Harris_energy) < 1e-8
+    assert abs(iterative.harris['gap'] - dense.harris['gap']) < 1e-6
 
 
 def test_sdft_in_spherical_functions_with_the_metric_on_the_device(monkeypatch):
@@ -268,6 +360,26 @@ def _fde(mol, basis, active, use_gpu, **options):
         setattr(fde, key, value)
     _quiet(fde.scf)
     return fde
+
+
+def test_calculations_on_a_stream_left_by_another_one():
+    """sDFT and FDE with the Harris step give the same energies when a non-blocking stream is current at the start."""
+    mol, basis = _system(THREE_WATERS)
+
+    def energies():
+        sdft = _sdft(mol, basis, True, harris_step=True)
+        fde = _fde(mol, basis, [0, 1, 2], True, fat_cycles=1, harris_step=True)
+        return [sdft.Total_energy, sdft.Harris_energy, fde.Total_energy, fde.Harris_energy]
+    ref = energies()
+    before = cp.cuda.get_current_stream()
+    stream = cp.cuda.Stream(non_blocking=True)
+    stream.use()
+    try:
+        E = energies()
+        assert cp.cuda.get_current_stream() == stream
+    finally:
+        before.use()
+    np.testing.assert_allclose(E, ref, atol=1e-9, rtol=0)
 
 
 @pytest.mark.parametrize("options", [

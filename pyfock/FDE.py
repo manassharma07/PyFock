@@ -813,6 +813,7 @@ class FDE:
         dmat : ndarray
             Density matrix of the active subsystem in its Cartesian basis functions.
         """
+        from .sDFT import _default_stream, _gpu_name, _require_gpu
         t_scf = timer()
         ncores = max(1, int(self.ncores))
         self.timings = {}
@@ -825,7 +826,6 @@ class FDE:
             self._print('=' * 78)
             self._print('Running on ' + str(numba.get_num_threads()) + ' threads.')
             if self.use_gpu:
-                from .sDFT import _gpu_name, _require_gpu
                 _require_gpu()
                 self._print('GPU: ' + _gpu_name() + '.')
             self.Harris_energy = None
@@ -834,42 +834,43 @@ class FDE:
                     and sorted(emb._resolve_xc(self.xc_env)) != sorted(emb._resolve_xc(self.xc)):
                 raise NotImplementedError('The Harris step evaluates one exchange-correlation functional for the '
                                           'whole system: xc_env has to be the functional of the active subsystem.')
-            self._setup()
-            A, B = self._A, self._B
-            self.fat_energies = []
-            if self.env_dmat is None:
-                self._scf(B, None, 'Isolated environment')
-                B.E_iso = self._tr(B.D, B.H_iso) + B.EJ + B.Exc_emb + B.Ex + B.Enn
-            E = self._scf(A, B, 'Active subsystem in the frozen density of the environment')
-            self.fat_energies.append(E)
-            self.fat_converged = None
-            if self.fat_cycles > 0:
-                self.fat_converged = False
-                for cycle in range(1, int(self.fat_cycles) + 1):
-                    self._scf(B, A, 'Freeze-and-thaw cycle ' + str(cycle) + ': environment in the frozen density '
-                              'of the active subsystem')
-                    E_new = self._scf(A, B, 'Freeze-and-thaw cycle ' + str(cycle) + ': active subsystem in the '
-                                      'frozen density of the environment')
-                    self.fat_energies.append(E_new)
-                    dE = E_new - E
-                    E = E_new
-                    self._print('\nFreeze-and-thaw cycle ' + str(cycle) + ': total energy ' + format(E, '.10f')
-                                + ' Ha, change ' + format(dE, '.3e') + ' Ha.')
-                    if abs(dE) < self.fat_conv_crit:
-                        self.fat_converged = True
-                        self._print('Freeze-and-thaw cycles converged.')
-                        break
-                if not self.fat_converged:
-                    self._print('Freeze-and-thaw cycles NOT converged after ' + str(self.fat_cycles) + ' cycles.')
-            self._finalize(E)
-            if self.harris_step:
-                self._harris()
-            if self.use_gpu:
-                # the device memory of the run (stored three-center integrals, the factor of the metric) is not kept
-                for X in (A, B):
-                    X.dfplan = None
-                if self.isDF:
-                    self._df.release()
+            with _default_stream(self.use_gpu):
+                self._setup()
+                A, B = self._A, self._B
+                self.fat_energies = []
+                if self.env_dmat is None:
+                    self._scf(B, None, 'Isolated environment')
+                    B.E_iso = self._tr(B.D, B.H_iso) + B.EJ + B.Exc_emb + B.Ex + B.Enn
+                E = self._scf(A, B, 'Active subsystem in the frozen density of the environment')
+                self.fat_energies.append(E)
+                self.fat_converged = None
+                if self.fat_cycles > 0:
+                    self.fat_converged = False
+                    for cycle in range(1, int(self.fat_cycles) + 1):
+                        self._scf(B, A, 'Freeze-and-thaw cycle ' + str(cycle) + ': environment in the frozen density '
+                                  'of the active subsystem')
+                        E_new = self._scf(A, B, 'Freeze-and-thaw cycle ' + str(cycle) + ': active subsystem in the '
+                                          'frozen density of the environment')
+                        self.fat_energies.append(E_new)
+                        dE = E_new - E
+                        E = E_new
+                        self._print('\nFreeze-and-thaw cycle ' + str(cycle) + ': total energy ' + format(E, '.10f')
+                                    + ' Ha, change ' + format(dE, '.3e') + ' Ha.')
+                        if abs(dE) < self.fat_conv_crit:
+                            self.fat_converged = True
+                            self._print('Freeze-and-thaw cycles converged.')
+                            break
+                    if not self.fat_converged:
+                        self._print('Freeze-and-thaw cycles NOT converged after ' + str(self.fat_cycles) + ' cycles.')
+                self._finalize(E)
+                if self.harris_step:
+                    self._harris()
+                if self.use_gpu:
+                    # the device memory of the run (stored three-center integrals, the factor of the metric) is not kept
+                    for X in (A, B):
+                        X.dfplan = None
+                    if self.isDF:
+                        self._df.release()
         finally:
             limiter.restore_original_limits()
         self.timings['total'] = timer() - t_scf

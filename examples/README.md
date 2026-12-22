@@ -116,6 +116,7 @@ Without them, `DFT`, `DFT_Grad`, `Grids` and the ASE calculator run on the CPU a
 | [gpu/ex20_Skala_neural_functional_gpu.py](gpu/ex20_Skala_neural_functional_gpu.py) | ex20 | Skala on the GPU |
 | [gpu/ex22_FDE_frozen_density_embedding_gpu.py](gpu/ex22_FDE_frozen_density_embedding_gpu.py) | ex22 | Frozen-density embedding |
 | [gpu/ex24_sDFT_water_cluster_gpu.py](gpu/ex24_sDFT_water_cluster_gpu.py) | ex24 | Subsystem DFT |
+| [gpu/ex25_sDFT_Harris_step_gpu.py](gpu/ex25_sDFT_Harris_step_gpu.py) | ex25 | The Harris energy after subsystem DFT |
 | [gpu/ex34_Integrals_one_electron_gpu.py](gpu/ex34_Integrals_one_electron_gpu.py) | ex34 | One-electron integrals as CuPy arrays |
 | [gpu/ex35_Integrals_two_electron_gpu.py](gpu/ex35_Integrals_two_electron_gpu.py) | ex35 | Three- and two-center integrals as CuPy arrays |
 

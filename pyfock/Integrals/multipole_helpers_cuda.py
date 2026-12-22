@@ -18,7 +18,7 @@ import math
 
 from numba import cuda
 
-__all__ = ['regular_harmonics', 'irregular_harmonics',
+__all__ = ['regular_harmonics', 'regular_harmonics_warp', 'irregular_harmonics',
            'irregular_harmonics_warp', 'irregular_harmonics_block']
 
 SQRT2 = 1.4142135623730951
@@ -53,6 +53,41 @@ def regular_harmonics(x, y, z, lmax, out, base):
                 if l - 2 >= m:
                     t -= rr * out[ppb - m]
                 out[b - m] = t * denom
+
+
+@cuda.jit(device=True, cache=True)
+def regular_harmonics_warp(x, y, z, lmax, out, base, lane):
+    """:func:`regular_harmonics` with the components of each degree spread over a warp (see
+    :func:`irregular_harmonics_warp`)."""
+    rr = x * x + y * y + z * z
+    if lane == 0:
+        out[base] = 1.0
+        if lmax > 0:
+            out[base + 1] = -y * SQRT2 * 0.5
+            out[base + 2] = z
+            out[base + 3] = -x * SQRT2 * 0.5
+    cuda.syncwarp()
+    for l in range(2, lmax + 1):
+        b = base + l * l + l
+        pb = base + (l - 1) * (l - 1) + (l - 1)
+        ppb = base + (l - 2) * (l - 2) + (l - 2)
+        if lane == 0:
+            re_p = out[pb + (l - 1)]
+            im_p = out[pb - (l - 1)]
+            out[b + l] = -(x * re_p - y * im_p) / (2.0 * l)
+            out[b - l] = -(x * im_p + y * re_p) / (2.0 * l)
+        for m in range(lane, l, 32):
+            denom = 1.0 / ((l - m) * (l + m))
+            t = (2.0 * l - 1.0) * z * out[pb + m]
+            if l - 2 >= m:
+                t -= rr * out[ppb + m]
+            out[b + m] = t * denom
+            if m > 0:
+                t = (2.0 * l - 1.0) * z * out[pb - m]
+                if l - 2 >= m:
+                    t -= rr * out[ppb - m]
+                out[b - m] = t * denom
+        cuda.syncwarp()
 
 
 @cuda.jit(device=True, cache=True)

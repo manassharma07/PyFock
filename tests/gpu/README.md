@@ -17,6 +17,10 @@ the CPU case has PySCF values, the GPU case checks the same numbers.
 
 Every natively implemented functional has a case, because each has its own CuPy kernel.
 
+The Harris step has two cases for its two solvers: `h2o_trimer_sdft_*_harris` diagonalizes the
+Kohn-Sham matrix, and `h2o_47_sdft_*_harris` is large enough for the eigenvalue sum without a
+diagonalization. `h2o_dimer_fde_*_harris` covers the step of FDE, which evaluates every integral anew.
+
 Most cases use the GPU defaults: `XC_algo` 4, and `DF_algo` 12 (11 with exact exchange). The
 older paths are kept by:
 

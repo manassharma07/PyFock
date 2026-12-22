@@ -41,6 +41,14 @@ CHECKS = [
         "match": r"^Harris energy of the converged densities\s+" + NUMBER,
         "tol": 1.0e-7,
     },
+    # The Harris functional of the same density with PySCF's integrals and grid and a full diagonalization:
+    # tests/pyscf_references/h2o_trimer_sdft_harris_pbe_cao_svp.py
+    {
+        "name": "Harris energy (PySCF integrals)",
+        "match": r"^Harris energy of the converged densities\s+" + NUMBER,
+        "value": -228.8151298060,
+        "tol": 1.0e-7,
+    },
 ]
 
 

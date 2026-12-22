@@ -4,7 +4,7 @@
 # kinetic-energy functional. With harris_step the Kohn-Sham energy functional of the whole cluster is evaluated
 # once on the converged subsystem densities (one Kohn-Sham matrix of the whole system and its occupied
 # eigenvalues, no further self-consistency). That energy is much closer to a Kohn-Sham calculation of the
-# whole cluster; the step costs about as much as the subsystem calculation itself.
+# whole cluster, and the step takes less time than the subsystem calculation itself.
 from pyfock import Basis, Mol, sDFT
 
 mol = Mol(coordfile='water_cluster_20.xyz')

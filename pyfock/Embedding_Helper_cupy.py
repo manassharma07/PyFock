@@ -617,6 +617,13 @@ class BlockSpacesGPU:
             D.append(2.0 * cp.matmul(Co, Co.transpose(0, 2, 1)))
         return eps, C, D
 
+    def orbitals_to_cao(self, C):
+        """Orbitals working -> CAO representation: ``T^T C`` per block in SAO mode, so that ``C^T A C`` is the same
+        for an operator in either representation (:meth:`work`)."""
+        if not self.sao:
+            return C
+        return [cp.matmul(g['T'].transpose(0, 2, 1), Cg) for g, Cg in zip(self.groups, C)]
+
     def density_factors(self, C):
         """Per subsystem (host arrays): ``L`` (CAO, one column per occupied orbital) with ``L L^T`` the density
         matrix of the orbitals ``C`` (list over the batches, working representation)."""
@@ -656,13 +663,14 @@ class BlockSpacesGPU:
 # ---------------------------------------------------------------------------------------
 # Harris energy of a sum of subsystem densities
 # ---------------------------------------------------------------------------------------
-def _one_electron_cupy(basis, mol, stream):
+def _one_electron_cupy(basis, mol, stream, sqrt_diag=None):
     """Overlap, kinetic and nuclear-attraction matrices of the whole basis on the device (the GPU integral
-    routines, on ``stream``; the current stream is restored afterwards)."""
+    routines, on ``stream``; the current stream is restored afterwards). With the Schwarz factors ``sqrt_diag``
+    the attraction leaves out the pairs of functions that the strict screening drops from the Coulomb matrix."""
     try:
         S = Integrals.overlap_mat_symm_cupy(basis, cp_stream=stream)
         T = Integrals.kin_mat_symm_cupy(basis, cp_stream=stream)
-        V = Integrals.nuc_mat_symm_cupy(basis, mol, cp_stream=stream)
+        V = Integrals.nuc_mat_symm_cupy(basis, mol, None, stream, sqrt_diag)
     finally:
         stream.use()
     return S, T, V
@@ -680,6 +688,7 @@ def harris_energy_cupy(mol, basis, dmat, coords, weights, xc, auxbasis=None, df=
     of the grid) and the occupied eigenvalues (cuSOLVER) on the device. Four-center integrals (``isDF``
     False) and the exact exchange of a hybrid with density fitting are evaluated on the host.
     """
+    from .Integrals import df_algo10_helpers_cupy
     from .Integrals import eval_xc_emb as emb
     from .Integrals import eval_xc_emb_cupy as embg
     from .Integrals.eval_xc_3 import build_xc_plan
@@ -699,7 +708,16 @@ def harris_energy_cupy(mol, basis, dmat, coords, weights, xc, auxbasis=None, df=
 
     # ---- one-electron part
     t0 = timer()
-    S, T, V = _one_electron_cupy(basis, mol, stream)
+    # the strict Schwarz screening leaves pairs of functions out of the Coulomb matrix; the attraction by the
+    # nuclei has to leave out the same ones, or the far field of a large neutral system does not cancel
+    sqrt_diag = None
+    if isDF:
+        if max(int(sh) for sh in basis.shells) - 1 > 4:
+            sqrt_diag = cp.asarray(np.sqrt(np.abs(Integrals.schwarz_helpers.eri_4c2e_diag(basis))))
+        else:
+            sqrt_diag = cp.sqrt(cp.abs(df_algo10_helpers_cupy.eri_4c2e_diag_cupy(basis, cp_stream=stream)))
+            stream.use()
+    S, T, V = _one_electron_cupy(basis, mol, stream, sqrt_diag if strict_schwarz else None)
     H = T + V
     del T, V
     if getattr(basis, 'has_ecp', False):
@@ -712,7 +730,6 @@ def harris_energy_cupy(mol, basis, dmat, coords, weights, xc, auxbasis=None, df=
     t0 = timer()
     K = None
     if isDF:
-        from .Integrals import df_algo10_helpers_cupy
         own_timings = None
         if df is None:
             if auxbasis is None:
@@ -723,13 +740,8 @@ def harris_energy_cupy(mol, basis, dmat, coords, weights, xc, auxbasis=None, df=
         else:
             own_timings = dict(df.timings)
         if dfplan is None:
-            if max(int(sh) for sh in basis.shells) - 1 > 4:
-                sqrt_diag = np.sqrt(np.abs(Integrals.schwarz_helpers.eri_4c2e_diag(basis)))
-            else:
-                sqrt_diag = cp.sqrt(cp.abs(df_algo10_helpers_cupy.eri_4c2e_diag_cupy(basis, cp_stream=stream)))
-                stream.use()
             dfplan = df.make_plan(basis, sqrt_diag, verbose=False)
-            del sqrt_diag
+        del sqrt_diag
         gamma = df.gamma(dfplan, D)
         coeff = df.solve(gamma)
         J = df.J(dfplan, coeff)

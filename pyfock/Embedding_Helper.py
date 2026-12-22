@@ -866,7 +866,11 @@ def harris_energy(mol, basis, dmat, coords, weights, xc, auxbasis=None, df=None,
     # ---- one-electron part
     t0 = timer()
     S = Integrals.overlap_mat_symm(basis)
-    H = Integrals.kin_mat_symm(basis) + Integrals.nuc_mat_symm(basis, mol)
+    # the strict Schwarz screening leaves pairs of functions out of the Coulomb matrix; the attraction by the
+    # nuclei has to leave out the same ones, or the far field of a large neutral system does not cancel
+    sqrt_diag = schwarz_factors(basis) if isDF else None
+    H = Integrals.kin_mat_symm(basis) + Integrals.nuc_mat_symm(basis, mol, None,
+                                                               sqrt_diag if strict_schwarz else None)
     if getattr(basis, 'has_ecp', False):
         H = H + Integrals.ecp_mat_symm(basis)
     Enn = nuclear_repulsion(mol)
@@ -875,7 +879,6 @@ def harris_energy(mol, basis, dmat, coords, weights, xc, auxbasis=None, df=None,
     # ---- Coulomb (and, without density fitting, the exact exchange from the same integrals)
     t0 = timer()
     K = None
-    sqrt_diag = schwarz_factors(basis) if isDF else None
     if isDF:
         own_timings = None
         if df is None:
