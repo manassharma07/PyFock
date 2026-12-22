@@ -16,7 +16,7 @@ auxbasis = Basis(mol, {"all": Basis.load(mol=mol, basis_name="def2-universal-jfi
 dft = DFT(
     mol, basis, auxbasis,
     xc="SPZMOD",
-    conv_crit=1.0e-9,
+    conv_crit=1.0e-11,
     save_ao_values=True,
     use_gpu=True,
     ncores=ncores,
