@@ -1156,6 +1156,18 @@ functions, `max_memory_ints3c2e = 10`; sizes tried in steps of 50 molecules with
 | def2-SVP | `partition_radius = 18` | 1050 | at least 1250 | 31 250 | 217 s | 31.8 s | 13.9 GB |
 | def2-TZVP | `partition_radius = 18` | 525 | at least 750 | 36 000 | 202 s | 22.3 s | 11.1 GB |
 
+On one A100 with 80 GB (draco), with the release, the default grid and the same settings:
+
+| basis | largest | first that fails | functions | sDFT + step | step | host memory |
+|---|---|---|---|---|---|---|
+| def2-SVP | 1800 | 1850 | 45 000 | 490 s | 60.2 s | 22.1 GB |
+| def2-TZVP | 1075 | 1100 | 51 600 | 362 s | 46.4 s | 19.4 GB |
+
+These sizes were searched with `partition_radius = 18` and `conv_crit = 1e-4`, and the largest one was repeated with
+the default grid and `conv_crit = 1e-7`. The sizes that fail run out of memory in the relaxation of the occupied
+space. The matrices of the whole system set the limit, so it grows with the square root of the memory: twice the
+memory runs 1.4 times as many molecules.
+
 Below the limit nothing else changes: for 300 molecules the energy and the time of the step stay the same (4.09 s
 with def2-TZVP, 2.2 s with def2-SVP), while the peak of the device memory during the step falls from 30.5 to 19.8 GB
 and from 17.9 to 13.0 GB.
