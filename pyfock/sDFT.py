@@ -1209,6 +1209,7 @@ class sDFT:
                  for I in range(nsub)])
         sync()
         tm['setup_linear_algebra'] = timer() - t0
+        EHG.release_reserved_memory()              # the stacks of the kernels of the setup
 
         rho_xc = float(self.rho_cutoff if self.rho_cutoff_xc is None else self.rho_cutoff_xc)
         diis = EHG.DIISGPU(self.diis_space)

@@ -125,6 +125,41 @@ class AOCache:
         return self.data.nbytes
 
 
+MASK_BYTES = 256 * 1024 ** 2
+"""Largest table of leaves and shells held at a time by :func:`_shells_of_leaves`."""
+
+
+def _shells_of_leaves(coords, leaf_lo, leaf_hi, sd, screen, leaves_per_macro):
+    """The shells of every leaf (those with a point of the leaf within their radial cutoff, or all of them without
+    ``screen``) and of every macro block (those of any of its leaves), each as (pointers, indices). The table of all
+    leaves and all shells grows with the square of the system (12.6 GB for 2000 water molecules in def2-SVP), so it is
+    made for one run of macro blocks at a time."""
+    nleaf = leaf_lo.shape[0]
+    nsh = sd['nsh']
+    lpm = leaves_per_macro
+    block = max(1, MASK_BYTES // max(1, nsh * lpm)) * lpm
+    empty = np.zeros(0, dtype=np.int64)
+    leaf_counts, leaf_shells, macro_counts, macro_shells = [np.zeros(1, np.int64)], [empty], [np.zeros(1, np.int64)], [empty]
+    for a in range(0, nleaf, block):
+        b = min(nleaf, a + block)
+        mask = np.zeros((b - a, nsh), dtype=np.uint8)
+        if screen:
+            _screen_leaves_mask(coords, leaf_lo[a:b], leaf_hi[a:b], sd['sh_coords'], sd['sh_rcut'], mask)
+        else:
+            mask[:] = 1
+        ptr, idx = _mask_to_csr_parallel(mask)
+        leaf_counts.append(np.diff(ptr))
+        leaf_shells.append(idx)
+        lo = np.arange(0, b - a, lpm, dtype=np.int64)
+        macro = np.empty((lo.shape[0], nsh), dtype=np.uint8)
+        _macro_mask(mask, lo, np.minimum(lo + lpm, b - a), macro)
+        ptr, idx = _mask_to_csr_parallel(macro)
+        macro_counts.append(np.diff(ptr))
+        macro_shells.append(idx)
+    return (np.cumsum(np.concatenate(leaf_counts)), np.concatenate(leaf_shells),
+            np.cumsum(np.concatenate(macro_counts)), np.concatenate(macro_shells))
+
+
 class XCPlan:
     """Partition of a grid into leaves and macro blocks with their shell lists, for a basis.
 
@@ -152,7 +187,6 @@ class XCPlan:
         self.shell = sd
         self.nbf = sd['nbf']
         self.nsh = sd['nsh']
-        nsh = self.nsh
         # ---- spatial ordering into leaves
         nthreads = max(1, min(int(ncores), int(numba.config.NUMBA_NUM_THREADS)))
         perm, leaf_lo, leaf_hi = kd_order_parallel(coords, self.leaf_size, nthreads)
@@ -165,23 +199,16 @@ class XCPlan:
         nleaf = leaf_lo.shape[0]
         self.nleaf = nleaf
         # ---- shells per leaf
-        mask = np.zeros((nleaf, nsh), dtype=np.uint8)
-        if self.screen:
-            _screen_leaves_mask(self.coords, leaf_lo, leaf_hi, sd['sh_coords'], sd['sh_rcut'], mask)
-        else:
-            mask[:] = 1
-        self.leaf_sh_ptr, self.leaf_sh = _mask_to_csr_parallel(mask)
+        lpm = max(1, self.leaves_per_macro)
+        self.leaf_sh_ptr, self.leaf_sh, self.macro_sh_ptr, self.macro_sh = _shells_of_leaves(
+            self.coords, leaf_lo, leaf_hi, sd, self.screen, lpm)
         leaf_bf_ptr, _ = _expand_shells_to_bf_parallel(self.leaf_sh_ptr, self.leaf_sh, sd['sh_bf0'], sd['sh_nbf'])
         self.leaf_nbf = np.diff(leaf_bf_ptr)
         # ---- macro blocks: runs of consecutive leaves
-        lpm = max(1, self.leaves_per_macro)
         nmacro = (nleaf + lpm - 1) // lpm
         self.nmacro = nmacro
         self.macro_leaf_lo = np.arange(nmacro, dtype=np.int64) * lpm
         self.macro_leaf_hi = np.minimum(self.macro_leaf_lo + lpm, nleaf)
-        mmask = np.empty((nmacro, nsh), dtype=np.uint8)
-        _macro_mask(mask, self.macro_leaf_lo, self.macro_leaf_hi, mmask)
-        self.macro_sh_ptr, self.macro_sh = _mask_to_csr_parallel(mmask)
         self.macro_bf_ptr, self.macro_bf = _expand_shells_to_bf_parallel(self.macro_sh_ptr, self.macro_sh,
                                                                          sd['sh_bf0'], sd['sh_nbf'])
         self.macro_nbf = np.diff(self.macro_bf_ptr)

@@ -317,19 +317,43 @@ def test_harris_step_with_an_effective_core_potential():
     assert abs(gpu.harris['gap'] - cpu.harris['gap']) < 1e-6
 
 
-@pytest.mark.parametrize("sao", [False, True], ids=['cao', 'sao'])
-def test_occupied_eigenvalue_sum_without_a_diagonalization(sao, monkeypatch):
+@pytest.mark.parametrize("sao, short_of_memory", [(False, False), (True, False), (True, True)],
+                         ids=['cao', 'sao', 'sao-few-factors'])
+def test_occupied_eigenvalue_sum_without_a_diagonalization(sao, short_of_memory, monkeypatch):
     # the iterative solver, which small systems do not use by default, against the diagonalization
     from pyfock import Harris_Helper_cupy as HHG
+    if short_of_memory:
+        monkeypatch.setattr(HHG, '_free_memory', lambda: 0)
     mol, basis = _system(WATER_METHANE)
     dense = _sdft(mol, basis, True, harris_step=True, sao=sao)
     solver = HHG.occupied_eigenvalue_sum_cupy
     monkeypatch.setattr(HHG, 'occupied_eigenvalue_sum_cupy', lambda *a, **k: solver(*a, direct_below=0, **k))
     iterative = _sdft(mol, basis, True, harris_step=True, sao=sao)
     assert dense.harris['info']['solver'] == 'cuSOLVER'
-    assert iterative.harris['info']['solver'] == 'occupied space'
+    info = iterative.harris['info']
+    assert info['solver'] == 'occupied space'
+    # without memory for all factors some of them are computed again in every iteration
+    assert (info['factorizations'] > info['groups']) == short_of_memory
     assert abs(iterative.Harris_energy - dense.Harris_energy) < 1e-8
     assert abs(iterative.harris['gap'] - dense.harris['gap']) < 1e-6
+
+
+def test_harris_step_without_a_gap_and_without_memory_says_why(monkeypatch):
+    # the solver stops when the gap closes; a large matrix may then not fit on the device for a diagonalization
+    from pyfock import Harris_Helper_cupy as HHG
+
+    def no_gap(*args, **kwargs):
+        raise HHG._NotApplicable('an unoccupied level lies below the occupied ones')
+
+    def no_memory(*args, **kwargs):
+        raise cp.cuda.memory.OutOfMemoryError(1, 1)
+    solver = HHG.occupied_eigenvalue_sum_cupy
+    monkeypatch.setattr(HHG, 'occupied_eigenvalue_sum_cupy', lambda *a, **k: solver(*a, direct_below=0, **k))
+    monkeypatch.setattr(HHG, '_relax', no_gap)
+    monkeypatch.setattr(HHG, '_diagonalize', no_memory)
+    mol, basis = _system(WATER_METHANE)
+    with pytest.raises(MemoryError, match='an unoccupied level lies below the occupied ones'):
+        _sdft(mol, basis, True, harris_step=True)
 
 
 def test_sdft_in_spherical_functions_with_the_metric_on_the_device(monkeypatch):

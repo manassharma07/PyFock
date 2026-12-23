@@ -1133,10 +1133,29 @@ includes the blocks that CuPy keeps for reuse; "anew" is the previous GPU routin
 | def2-TZVP | 300 | 14400 | not run | 42.0, 30.5 | | 4.08 | 1.80 / 1.03 / 1.25 |
 
 **Memory and the largest systems.** The step needs matrices of the whole system, so it runs out of device memory
-long before the subsystem calculation does. The transformation to the orbitals of the subsystems holds three of
-them at a time; the relaxation of the occupied space holds two in the space of the unoccupied orbitals, their
-factors in single precision and about ten arrays of occupied times unoccupied orbitals. Two kinds of memory that no
-array uses are given back to the device before and during the step:
+long before the subsystem calculation does. They are symmetric, and only one triangle of each is stored:
+
+* The Kohn-Sham matrix and the overlap matrix share one square of `n (n + 1)` double-precision numbers, one in the
+  triangle below the diagonal and the other in the one above it. The transformation to the orbitals of the
+  subsystems overwrites this square block by block.
+* The two matrices of the unoccupied orbitals, which the relaxation of the occupied space needs, share the first
+  part of the same memory in the same way. The rest of it takes two of the factors in single precision, again as two
+  triangles of one square, where it is large enough (it is for water with def2-SVP and def2-TZVP).
+* The relaxation uses one factor per group of orbital energies (four for water). They are all kept if there is
+  memory for them; otherwise some are computed again in every iteration.
+* The other arrays of the relaxation (occupied times unoccupied orbitals) are reduced to six, two of them in single
+  precision; everything else is computed in batches of orbitals.
+
+Nothing is neglected, and the energies are those of the version with full matrices to all printed digits. On a P100,
+for 700 molecules with def2-SVP, the arrays of the step take at most 5.5 GB instead of 11.8 GB, and the step takes
+27.8 s instead of 28.6 s; for 400 molecules with def2-TZVP it takes 17.4 s instead of 17.6 s.
+
+The partition of the grid needs a table of the leaves and the shells on the host. It is made in blocks of 256 MB: for
+2000 molecules with def2-SVP (67 million points, 524 288 leaves, 24 000 shells) the partition takes at most 7.3 GB of
+host memory instead of 19.8 GB.
+
+Two kinds of memory that no array uses are given back to the device, once between the setup and the cycles of `sDFT`
+and before and during the Harris step:
 
 * *Stacks of the kernels.* The driver reserves the stack of the most demanding kernel for every thread the device
   can hold (221 184 on an A100) and keeps it: 4.1 GB after the nuclear attraction integrals (17 kB per thread),
@@ -1146,31 +1165,29 @@ array uses are given back to the device before and during the step:
   given back. Every large matrix is freed as soon as it is not needed, and its block returned before the next
   allocation.
 
-Largest clusters of water that run on one A100 with 40 GB (spheres cut from a snapshot of liquid water, spherical
-functions, `max_memory_ints3c2e = 10`; sizes tried in steps of 50 molecules with def2-SVP and 25 with def2-TZVP):
+Largest clusters of water that run on one A100 (spheres cut from a snapshot of liquid water, `sao = True`, the default
+grid, `max_memory_ints3c2e = 10`, `conv_crit = 1e-7`; sizes tried in steps of 50 molecules with def2-SVP and 25 with
+def2-TZVP), before and after the storage of single triangles. The functions are Cartesian, because the matrices are
+stored in them also with `sao = True`:
 
-| basis | grid | without the release | with it | functions | sDFT + step | step | host memory |
-|---|---|---|---|---|---|---|---|
-| def2-SVP | default | 1200 | 1250 | 31 250 | 286 s | 36.5 s | 14.2 GB |
-| def2-TZVP | default | 625 | 750 | 36 000 | 207 s | 22.0 s | 11.2 GB |
-| def2-SVP | `partition_radius = 18` | 1050 | at least 1250 | 31 250 | 217 s | 31.8 s | 13.9 GB |
-| def2-TZVP | `partition_radius = 18` | 525 | at least 750 | 36 000 | 202 s | 22.3 s | 11.1 GB |
-
-On one A100 with 80 GB (draco), with the release, the default grid and the same settings:
-
-| basis | largest | first that fails | functions | sDFT + step | step | host memory |
-|---|---|---|---|---|---|---|
-| def2-SVP | 1800 | 1850 | 45 000 | 490 s | 60.2 s | 22.1 GB |
-| def2-TZVP | 1075 | 1100 | 51 600 | 362 s | 46.4 s | 19.4 GB |
+| card | basis | full matrices | triangles | first that fails | Cartesian functions | sDFT + step | step | host memory |
+|---|---|---|---|---|---|---|---|---|
+| 40 GB | def2-SVP | 1250 | 1950 | 2000 | 48 750 | 650 s | 96.6 s | 20.9 GB |
+| 40 GB | def2-TZVP | 750 | 1200 | 1225 | 57 600 | 518 s | 87.9 s | 18.2 GB |
+| 80 GB | def2-SVP | 1800 | 2800 | 2850 | 70 000 | 1252 s | 239 s | 37.3 GB |
+| 80 GB | def2-TZVP | 1075 | 1725 | 1750 | 82 800 | 917 s | 207 s | 25.9 GB |
 
 These sizes were searched with `partition_radius = 18` and `conv_crit = 1e-4`, and the largest one was repeated with
-the default grid and `conv_crit = 1e-7`. The sizes that fail run out of memory in the relaxation of the occupied
-space. The matrices of the whole system set the limit, so it grows with the square root of the memory: twice the
-memory runs 1.4 times as many molecules.
+the default grid and `conv_crit = 1e-7`. The matrices of the whole system set the limit, so it grows with the square
+root of the memory: twice the memory runs 1.4 times as many molecules.
 
-Below the limit nothing else changes: for 300 molecules the energy and the time of the step stay the same (4.09 s
-with def2-TZVP, 2.2 s with def2-SVP), while the peak of the device memory during the step falls from 30.5 to 19.8 GB
-and from 17.9 to 13.0 GB.
+The iterative solver needs a gap between the occupied and the unoccupied levels of the whole system. For spheres cut from
+liquid water it is small with PBE and changes from one size to the next (0.007 to 0.029 Ha between 1325 and 1725
+molecules with def2-TZVP); for 1400 molecules it is closed. The step then diagonalizes the whole matrix, which needs
+several full matrices, and stops with an error message when they do not fit.
+
+Near the limit the step takes longer, because there is no memory for all factors: with 1200 molecules and def2-TZVP
+(or 1725 on the larger card) 16 factorizations are needed instead of four, with 2800 molecules and def2-SVP 19.
 
 The Harris energies of 1000 molecules with def2-SVP and of 500 with def2-TZVP (`partition_radius = 18`) differ from
 those of the CPU by 4.4e-7 and 1.9e-7 Ha.

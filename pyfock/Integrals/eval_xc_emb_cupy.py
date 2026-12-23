@@ -438,6 +438,15 @@ class SubsystemGridGPU:
         self._chunks = {}
         self._chunk_bytes = {}
 
+    def free(self):
+        """Give up all arrays on the device, also those of the plan (points, function lists): no grid pass is possible
+        afterwards, the layout of the blocks stays (:meth:`pack`, :meth:`unpack`)."""
+        self.release()
+        self.gp = None
+        self.device = {}
+        self.nb = {}
+        self.plan._gpu_data = None
+
     def compact(self, keep_plan):
         """Drop the points of the plan where ``keep_plan`` (plan order) is False (:func:`compact_plan`; the
         segments of the leaves do not change). Returns the mask in the order of the original grid."""

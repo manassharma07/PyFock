@@ -34,7 +34,24 @@ from .Basis_cupy import spherical_projection_inplace_cupy, spherical_complement_
 
 __all__ = ['cholesky_inplace_cupy', 'cholesky_solve_cupy', 'DensityFitGPU', 'DensityFitSparseGPU', 'DIISGPU',
            'OrbitalSpaceGPU', 'BlockSpacesGPU', 'block_one_electron_cupy', 'harris_energy_cupy', 'inner_product',
-           'double_precision_is_fast']
+           'double_precision_is_fast', 'release_reserved_memory']
+
+
+def release_reserved_memory():
+    """
+    Give the device memory back that no array uses: the stacks of the kernels and the unused blocks of CuPy's pool.
+
+    The driver reserves the stack of the most demanding kernel for every thread the device can hold and keeps it: 4 GB
+    on an A100 after the nuclear attraction integrals, 11 GB after a grid with ``partition_radius``. Setting the limit
+    of the stack to CUDA's initial value frees that memory; a kernel that needs more gets it when it is launched. The
+    unused blocks of the pool are freed too, because that launch fails when the pool holds all the remaining memory.
+    Called between the setup and the cycles of ``sDFT``, and before and during its Harris step.
+    """
+    runtime = cp.cuda.runtime
+    runtime.deviceSynchronize()
+    if runtime.deviceGetLimit(runtime.cudaLimitStackSize) > 1024:
+        runtime.deviceSetLimit(runtime.cudaLimitStackSize, 1024)
+    cp.get_default_memory_pool().free_all_blocks()
 
 
 def double_precision_is_fast():

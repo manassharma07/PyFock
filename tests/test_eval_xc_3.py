@@ -156,6 +156,20 @@ def _reference_xc2(basis, dmat, weights, coords, funcid, use_libxc=False):
                                list_nonzero_indices=lni, count_nonzero_indices=cni, print_nelec=False)
 
 
+@pytest.mark.parametrize("screen", [True, False])
+def test_shell_lists_do_not_depend_on_the_block_size(grid_system, screen, monkeypatch):
+    # large systems take the leaves in blocks; small ones fit in a single block
+    basis, grids = grid_system[1], grid_system[2]
+    whole = m3.build_xc_plan(basis, grids.coords, grids.weights, ncores=2, screen=screen)
+    monkeypatch.setattr(m3, 'MASK_BYTES', 2 * whole.leaves_per_macro * whole.nsh)
+    blocks = m3.build_xc_plan(basis, grids.coords, grids.weights, ncores=2, screen=screen)
+    assert whole.nmacro > 2
+    for name in ('leaf_sh_ptr', 'leaf_sh', 'leaf_nbf', 'macro_sh_ptr', 'macro_sh'):
+        a, b = getattr(whole, name), getattr(blocks, name)
+        assert a.dtype == b.dtype
+        assert np.array_equal(a, b)
+
+
 @pytest.mark.parametrize("funcname", ["LDA", "PBE", "BLYP", "B3LYP", "R2SCAN", "TPSS"])
 def test_energy_and_potential_match_algorithm_2(grid_system, funcname):
     mol, basis, grids = grid_system
