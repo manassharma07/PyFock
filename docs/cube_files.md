@@ -109,28 +109,46 @@ The peak memory of the process was 1.2 to 2.3 GB before and is 0.19 GB now, of w
 four threads the density calls run 2.7 to 3.3 times faster than on one (parallel efficiency 69 to 81 %), the orbital
 calls 2.3 to 3.0 times.
 
-Intel Xeon E5-2650 v4 (2.2 GHz) and Tesla P100, 100 x 100 x 100 points, times in seconds:
+Two Intel Xeon E5-2650 v4 (2.2 GHz, 24 cores together; a whole node, one thread per core) and a Tesla P100,
+100 x 100 x 100 points, times in seconds:
 
 | system | functions | threads | density, before | density, now | orbital, before | orbital, now |
 |---|---|---|---|---|---|---|
-| decane, def2-TZVP | 492 | 1 | 34.7 | 1.49 | 8.19 | 0.457 |
-| | | 4 | 13.1 | 0.521 | 3.79 | 0.178 |
-| | | 16 | 6.39 | 0.310 | 2.58 | 0.102 |
+| decane, def2-TZVP | 492 | 1 | 34.8 | 1.48 | 8.30 | 0.447 |
+| | | 4 | 12.4 | 0.481 | 3.59 | 0.127 |
+| | | 16 | 4.44 | 0.167 | 1.98 | 0.051 |
+| | | 24 | 3.54 | 0.121 | 1.82 | 0.060 |
 | | | GPU | | 0.122 | | 0.075 |
-| 20 waters, def2-SVP | 500 | 1 | 14.1 | 0.627 | 5.95 | 0.379 |
-| | | 4 | 6.32 | 0.238 | 2.90 | 0.143 |
-| | | 16 | 3.47 | 0.134 | 2.21 | 0.097 |
+| 20 waters, def2-SVP | 500 | 1 | 14.7 | 0.623 | 5.92 | 0.345 |
+| | | 4 | 6.49 | 0.200 | 2.78 | 0.106 |
+| | | 16 | 2.77 | 0.083 | 1.71 | 0.048 |
+| | | 24 | 2.28 | 0.057 | 1.78 | 0.037 |
 | | | GPU | | 0.099 | | 0.072 |
-| 47 waters, def2-SVP | 1175 | 1 | 33.4 | 0.944 | 10.0 | 0.510 |
-| | | 4 | 14.7 | 0.320 | 4.29 | 0.206 |
-| | | 16 | 6.99 | 0.184 | 3.08 | 0.124 |
+| 47 waters, def2-SVP | 1175 | 1 | 33.5 | 0.927 | 10.3 | 0.479 |
+| | | 4 | 13.4 | 0.291 | 3.97 | 0.157 |
+| | | 16 | 5.11 | 0.106 | 2.25 | 0.078 |
+| | | 24 | 3.89 | 0.093 | 1.95 | 0.054 |
 | | | GPU | | 0.110 | | 0.079 |
-| 100 waters, def2-SVP | 2500 | 1 | | 1.52 | | 0.740 |
-| | | 16 | | 0.280 | | 0.164 |
+| 100 waters, def2-SVP | 2500 | 1 | | 1.51 | | 0.748 |
+| | | 4 | | 0.529 | | 0.252 |
+| | | 16 | | 0.187 | | 0.110 |
+| | | 24 | | 0.154 | | 0.091 |
 | | | GPU | | 0.134 | | 0.086 |
 
-The GPU rows write the file with 8 CPU threads. The peak memory of the process was 4.4 GB before for 500 functions and
-9.8 GB for 1175, and is 0.33 to 0.43 GB now on the CPU.
+The peak memory of the process was 4.3 GB before for 500 functions and 9.7 GB for 1175, and is 0.23 to 0.35 GB now on
+the CPU.
 
-On this node the density calls run 2.6 to 3.0 times faster on 4 threads than on one (66 to 74 % efficiency) and 4.7 to 5.4
-times on 16 (29 to 34 %), the orbital calls 3.9 to 4.5 times on 16.
+The density calls run 2.9 to 3.2 times faster on 4 threads than on one (parallel efficiency 71 to 80 %), 7.5 to 8.9 times on
+16 (47 to 56 %) and 9.8 to 12.3 times on 24 (41 to 51 %); the orbital calls 6.1 to 8.8 times on 16. The evaluation itself
+scales further: the density of 20 waters takes 489 ms on one thread, 47 ms on 16 (65 %) and 33 ms on 24 (62 %). The rest is
+mostly the serial writing of the file (13 MB), about 35 ms with any number of threads. The sum for the printed line, 3 ms,
+is not included in this table.
+
+For whole calls the P100 is worth about 8 to 24 of these cores, more for larger systems. The GPU rows format and write the file with 8 CPU threads, which
+is most of their time: the evaluation of the density of 20 waters takes 31 ms and that of the orbital 10 ms. A larger
+grid does not change this much. 47 waters on 200 x 200 x 200 points:
+
+| | 1 thread | 8 threads | 16 threads | 24 threads | GPU |
+|---|---|---|---|---|---|
+| density | 5.43 | 1.11 | 0.743 | 0.611 | 0.642 |
+| orbital | 2.58 | 0.631 | 0.483 | 0.401 | 0.519 |
