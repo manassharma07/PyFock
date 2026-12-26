@@ -2,7 +2,7 @@
 #
 # Gaussian cube files hold a quantity on a regular grid of points around the molecule, for viewers such
 # as VMD, Avogadro or VESTA. nx, ny and nz set the number of points along each axis (the file grows with
-# their product).
+# their product). With use_gpu=True the values are evaluated on a GPU, see gpu/ex14_Properties_cube_files_gpu.py.
 import numpy as np
 
 from pyfock import Basis, DFT, Mol, Utils

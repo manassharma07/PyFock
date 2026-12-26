@@ -99,7 +99,7 @@ Extras that some examples need are listed in the last column. Install them with
 ## GPU examples
 
 They need an NVIDIA GPU and CuPy for its CUDA version (for example `pip install cupy-cuda12x`).
-Without them, `DFT`, `DFT_Grad`, `Grids` and the ASE calculator run on the CPU and print a message.
+Without them, `DFT`, `DFT_Grad`, `Grids`, the cube file functions and the ASE calculator run on the CPU and print a message.
 `FDE`, `sDFT` and the `*_cupy` integral functions stop with an error instead.
 
 | Example | Mirrors | Shows |
@@ -111,6 +111,7 @@ Without them, `DFT`, `DFT_Grad`, `Grids` and the ASE calculator run on the CPU a
 | [gpu/ex09_DFT_XC_grids_gpu.py](gpu/ex09_DFT_XC_grids_gpu.py) | ex09 | Integration grids built on the GPU |
 | [gpu/ex11_DFT_ECP_gpu.py](gpu/ex11_DFT_ECP_gpu.py) | ex11 | Effective core potentials |
 | [gpu/ex12_DFT_performance_options_gpu.py](gpu/ex12_DFT_performance_options_gpu.py) | ex12 | Dynamic precision |
+| [gpu/ex14_Properties_cube_files_gpu.py](gpu/ex14_Properties_cube_files_gpu.py) | ex14 | Cube files of the density, HOMO and LUMO |
 | [gpu/ex16_Gradients_analytical_gpu.py](gpu/ex16_Gradients_analytical_gpu.py) | ex16 | Analytical forces, compared with the CPU |
 | [gpu/ex17_ASE_geometry_optimization_gpu.py](gpu/ex17_ASE_geometry_optimization_gpu.py) | ex17 | Geometry optimization with ASE |
 | [gpu/ex20_Skala_neural_functional_gpu.py](gpu/ex20_Skala_neural_functional_gpu.py) | ex20 | Skala on the GPU |

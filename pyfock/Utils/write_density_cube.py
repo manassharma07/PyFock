@@ -1,29 +1,38 @@
-import numba
 import numpy as np
-from opt_einsum import contract
+
 from pyfock import Integrals
-from .Cube import generate_cube_coords, write_cube_file
-import os
+from pyfock.Grids_cupy import gpu_available
 
-def write_density_cube(mol, basis, dmat, cube_file, nx=100, ny=100, nz=100, ncores=1):
-    """Write the electron density of a molecule as a cube file."""
-    numba.set_num_threads(ncores)
-    os.environ['OMP_NUM_THREADS'] = str(ncores)
-    os.environ["OPENBLAS_NUM_THREADS"] = str(ncores) # export OPENBLAS_NUM_THREADS=4 
-    os.environ["MKL_NUM_THREADS"] = str(ncores) # export MKL_NUM_THREADS=4
-    os.environ["VECLIB_MAXIMUM_THREADS"] = str(ncores) # export VECLIB_MAXIMUM_THREADS=4
-    os.environ["NUMEXPR_NUM_THREADS"] = str(ncores) # export NUMEXPR_NUM_THREADS=4
+from .Cube import cube_axes, write_cube_file
 
 
-    # Generate a grid of coordinates for the cube file
-    coords, origin, spacing = generate_cube_coords(mol, nx=nx, ny=ny, nz=nz, padding=5.0)  # shape: (ncoord, 3)
-    # Calculate ao and density values at these coordinates
-    bf_values = Integrals.bf_val_helpers.eval_bfs(basis, coords, parallel=True, non_zero_indices=None) # shape: (ncoord, nao)
-    dens_values = Integrals.bf_val_helpers.eval_rho(bf_values, dmat) # shape: (ncoord, 1)
-    # dens_values = contract('mj,mj->m', bf_values @ dmat, bf_values)
+def write_density_cube(mol, basis, dmat, cube_file, nx=100, ny=100, nz=100, ncores=1, use_gpu=False):
+    """
+    Write the electron density of a molecule as a cube file.
 
-    # Write the cube file
-    write_cube_file(cube_file, mol, dens_values, origin, spacing, nx, ny, nz)
-
-
-    
+    Parameters
+    ----------
+    mol : Mol
+    basis : Basis
+    dmat : (nbf, nbf) array
+        Density matrix in the Cartesian AO basis, as returned by ``DFT.scf()`` (NumPy or CuPy).
+    cube_file : str
+        Name of the file.
+    nx, ny, nz : int
+        Number of points along each axis. The box leaves 5 Bohr of space around the atoms.
+    ncores : int
+        Number of CPU threads.
+    use_gpu : bool
+        Evaluate the density on the GPU. Without CuPy or a CUDA device it is evaluated on the CPU.
+    """
+    axes, origin, spacing = cube_axes(mol, nx, ny, nz)
+    if use_gpu and gpu_available():
+        rho = Integrals.density_on_regular_grid_cupy(basis, dmat, *axes, ncores=ncores)
+    else:
+        if use_gpu:
+            print('No CUDA device is available. The density is evaluated on the CPU.', flush=True)
+        dmat = dmat.get() if hasattr(dmat, 'get') else dmat
+        rho = Integrals.density_on_regular_grid(basis, dmat, *axes, ncores=ncores)
+    write_cube_file(cube_file, mol, rho, origin, spacing, nx, ny, nz, ncores=ncores)
+    print(f'Cube file {cube_file}: {nx} x {ny} x {nz} points, integral of the density '
+          f'{np.sum(rho) * np.prod(spacing):.8f}', flush=True)

@@ -21,6 +21,9 @@ The Harris step has two cases for its two solvers: `h2o_trimer_sdft_*_harris` di
 Kohn-Sham matrix, and `h2o_47_sdft_*_harris` is large enough for the eigenvalue sum without a
 diagonalization. `h2o_dimer_fde_*_harris` covers the step of FDE, which evaluates every integral anew.
 
+`h2o_pbe_sao_svp_cube` covers the density and the orbitals on the regular grid of a cube file, which have kernels of
+their own (`pyfock/Integrals/eval_regular_grid_cupy.py`).
+
 Most cases use the GPU defaults: `XC_algo` 4, and `DF_algo` 12 (11 with exact exchange). The
 older paths are kept by:
 

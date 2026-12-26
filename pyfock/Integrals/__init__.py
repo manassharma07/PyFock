@@ -92,6 +92,8 @@ from .eval_xc_2_cupy import eval_xc_2_cupy
 from .eval_xc_3_cupy import eval_xc_3_cupy
 from . import eval_xc_4_cupy as eval_xc_4_cupy_module  # the module (bound before the function of the same name below)
 from .eval_xc_4_cupy import eval_xc_4_cupy
+from .eval_regular_grid import density_on_regular_grid, orbital_on_regular_grid
+from .eval_regular_grid_cupy import density_on_regular_grid_cupy, orbital_on_regular_grid_cupy
 from .eval_xc_skala_cupy import eval_xc_skala_cupy
 from . import bf_val_helpers
 from . import rys_helpers
@@ -147,7 +149,8 @@ __all__ = ['integral_helpers', 'mmd_nuc_mat_symm', 'nuc_mat_symm', 'ecp_mat_symm
          'rys_3c2e_grad_contract', 'rys_2c2e_grad_contract', 'rys_nuc_grad_contract', 'eval_xc_grad_2', 'eval_xc_grad_3', 'eval_xc_grad_skala',\
          'overlap_mat_grad_r_symm_cupy', 'kin_mat_grad_r_symm_cupy', 'nuc_mat_grad_r_symm_cupy', 'ecp_grad_contract',
          'rys_3c2e_grad_contract_cupy', 'rys_2c2e_grad_contract_cupy', 'rys_nuc_grad_contract_cupy',
-         'eval_xc_grad_2_cupy', 'eval_xc_grad_4_cupy', 'eval_xc_4_cupy', 'rys_3c2e_gamma_contract_cupy', 'eval_xc_grad_skala_cupy', 'cuda_stream']
+         'eval_xc_grad_2_cupy', 'eval_xc_grad_4_cupy', 'eval_xc_4_cupy', 'rys_3c2e_gamma_contract_cupy', 'eval_xc_grad_skala_cupy', 'cuda_stream',
+         'density_on_regular_grid', 'orbital_on_regular_grid', 'density_on_regular_grid_cupy', 'orbital_on_regular_grid_cupy']
 
 # # This code will import all of the modules in the library directory and expose all of 
 # # the functions in those modules to the user. The user can then use the functions just 

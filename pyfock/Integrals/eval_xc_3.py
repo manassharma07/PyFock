@@ -110,6 +110,21 @@ def shell_data(basis):
                 sh_atom=sh_atom, bf_lmn=bf_lmn, bf_coef=bf_coef, nbf=nbf, nsh=nsh)
 
 
+def longest_first_bins(cost, nthreads):
+    """Distribute blocks of work with the estimated costs ``cost`` over ``nthreads`` threads, longest first,
+    each to the thread with the least work so far. Returns ``(ptr, blocks)``: thread ``t`` takes
+    ``blocks[ptr[t]:ptr[t + 1]]``."""
+    heap = [(0.0, t) for t in range(nthreads)]
+    bins = [[] for _ in range(nthreads)]
+    for ib in np.argsort(-cost, kind='stable'):
+        load, t = heapq.heappop(heap)
+        bins[t].append(int(ib))
+        heapq.heappush(heap, (load + float(cost[ib]), t))
+    ptr = np.zeros(nthreads + 1, dtype=np.int64)
+    ptr[1:] = np.cumsum([len(b) for b in bins])
+    return ptr, np.array([ib for b in bins for ib in b], dtype=np.int64)
+
+
 class AOCache:
     """Values (``nd = 1``) or values and gradients (``nd = 4``) of the basis functions on every
     leaf of a plan, stored leaf by leaf in the layout the kernel reads."""
@@ -291,19 +306,7 @@ class XCPlan:
             return self._bins[key]
         # with the basis functions cached the linear part is only the gather and the elementwise work
         alpha = 12.0 if cached else 60.0
-        cost = self._macro_gemm + alpha * self._macro_lin
-        order = np.argsort(-cost, kind='stable')
-        heap = [(0.0, t) for t in range(nthreads)]
-        heapq.heapify(heap)
-        bins = [[] for _ in range(nthreads)]
-        for ib in order:
-            load, t = heapq.heappop(heap)
-            bins[t].append(int(ib))
-            heapq.heappush(heap, (load + float(cost[ib]), t))
-        bin_ptr = np.zeros(nthreads + 1, dtype=np.int64)
-        bin_ptr[1:] = np.cumsum([len(b) for b in bins])
-        bin_blocks = np.array([ib for b in bins for ib in b], dtype=np.int64) if self.nmacro > 0 else np.zeros(0, np.int64)
-        self._bins[key] = (bin_ptr, bin_blocks)
+        self._bins[key] = longest_first_bins(self._macro_gemm + alpha * self._macro_lin, nthreads)
         return self._bins[key]
 
 

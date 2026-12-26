@@ -140,6 +140,7 @@
 - ✅ **Analytical gradients & forces**: Fast analytical nuclear gradients for density-fitted DFT — one-electron (overlap/kinetic/nuclear), DF Coulomb (3c2e + 2c2e), and XC for LDA, GGA and meta-GGA (native or LibXC) — matching PySCF forces and faster
 - ✅ **ASE Calculator**: Optional ASE interface (geometry optimization and the wider ASE ecosystem), using analytical forces by default
 - ✅ **XC integration grids**: Treutler-Ahlrichs radial and Lebedev angular grids with region-wise angular pruning and Becke partitioning (levels 0-9), built by a parallel Numba kernel that screens the partitioning (the grid of a 139-water cluster, 4.7 million points, in 7 s on 4 cores) or on the GPU (same grid); numgrid grids remain available as an alternative scheme
+- ✅ **Cube files of the density and of orbitals**: evaluated box by box with shell screening and factorized Gaussians, on the CPU or the GPU (the density of decane/def2-TZVP on 80 x 80 x 80 points in 0.10 s on 4 cores, file included), without storing the basis functions on the grid ([docs/cube_files.md](docs/cube_files.md))
 - ✅ **SANO initial guess**: superposition of atomic natural-orbital densities (ANO-RCC-MB natural orbitals projected onto the calculation basis, no atomic SCF needed) as the default SCF starting point; it roughly halves the number of SCF iterations relative to the core-Hamiltonian guess and prunes the XC grid accurately
 - ✅ **Extrapolated starting densities in geometry optimizations**: `density_guess='extrapolate'` in the ASE calculator carries the converged densities of the last steps along with the atoms and extrapolates them to the new geometry (adapting the density projection/extrapolation code contributed by Prof. Vincenzo Barone), for 16-18 % fewer SCF iterations along the same optimization path
 - ✅ **Frozen-density embedding (FDE)**: an active subsystem in the frozen density of an environment, with freeze-and-thaw cycles, about thirty kinetic-energy functionals for the non-additive kinetic term (LC94/PW91k, TF, APBEK, TW02, ...), LDA, GGA, meta-GGA and global hybrid functionals for the subsystems, monomolecular or supermolecular basis expansion, with or without density fitting; the embedding potential is saved for wave-function-in-DFT calculations with other programs (`pyfock.FDE`, [docs/fde_sdft.md](docs/fde_sdft.md))
@@ -874,9 +875,18 @@ would be wrong by ~1e-2 Ha/Bohr, the size of the forces themselves.
 ```python
 from pyfock import Utils
 
-# Generate cube files for molecular orbitals and density
-Utils.write_density_cube(dftObj, filename='benzene_density.cube')
+# After energy, dmat = dft.scf()
+Utils.write_density_cube(mol, basis, dmat, 'density.cube', nx=100, ny=100, nz=100, ncores=4)
+
+# Any molecular orbital, here the highest occupied one
+homo = mol.nelectrons // 2 - 1
+Utils.write_orbital_cube(mol, basis, dft.mo_coefficients[:, homo], 'homo.cube', nx=100, ny=100, nz=100, ncores=4)
 ```
+
+The box leaves 5 Bohr of space around the atoms. `use_gpu=True` evaluates the values on the GPU. See
+[ex14_Properties_cube_files.py](examples/ex14_Properties_cube_files.py), its
+[GPU version](examples/gpu/ex14_Properties_cube_files_gpu.py), and [docs/cube_files.md](docs/cube_files.md) for the
+method and timings.
 
 ## Graphical User Interface
 

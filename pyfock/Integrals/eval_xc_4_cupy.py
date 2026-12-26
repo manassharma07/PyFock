@@ -250,33 +250,10 @@ class GPUPlanData:
         leaf: the leaves with points and functions, sorted by their padded size ``(npad, kpad)`` (plan order,
         i.e. spatially close leaves together, within one size) and cut into chunks that stay within the
         memory budget (and ``max_leaves_per_batch``). Memoized under ``key``."""
-        if key in self._batches:
-            return self._batches[key]
-        free, _total = cp.cuda.runtime.memGetInfo()
-        avail = free + cp.get_default_memory_pool().free_bytes()
-        budget = max(64 * 1024 ** 2, min(self.max_batch_bytes, int(0.3 * avail)))
-        n = self.leaf_nbf_host
-        k = self.leaf_k_host
-        use = np.flatnonzero((n > 0) & (k > 0))
-        npad = _ceil_to(n[use], ALIGN)
-        kpad = _ceil_to(k[use], ALIGN)
-        order = np.lexsort((use, kpad, npad))
-        use, npad, kpad = use[order], npad[order], kpad[order]
-        per_leaf = np.broadcast_to(np.asarray(bytes_per_leaf(kpad, npad), dtype=np.int64), use.shape)
-        out = []
-        start = 0
-        total = use.shape[0]
-        largest = 0
-        while start < total:
-            cum = np.cumsum(per_leaf[start:])
-            stop = start + max(1, int(np.searchsorted(cum, budget, side='right')))
-            stop = min(stop, start + self.max_leaves_per_batch, total)
-            out.append(Chunk(use[start:stop], kpad[start:stop], npad[start:stop]))
-            largest = max(largest, int(cum[stop - start - 1]))
-            start = stop
-        self._batches[key] = out
-        self._chunk_bytes[key] = largest
-        return out
+        if key not in self._batches:
+            self._batches[key], self._chunk_bytes[key] = make_chunks(
+                self.leaf_k_host, self.leaf_nbf_host, bytes_per_leaf, self.max_batch_bytes, self.max_leaves_per_batch)
+        return self._batches[key]
 
     def chunk_points(self, ch):
         """The points of chunk ``ch`` in a contiguous order of their own: leaf ``b`` of the chunk owns the points
@@ -395,6 +372,32 @@ class Chunk:
         if with_kpad:
             return nb['leaves'], nb['kpad'], nb['npad'], nb['off']
         return nb['leaves'], nb['npad'], nb['offnn']
+
+
+def make_chunks(leaf_k, leaf_nbf, bytes_per_leaf, max_bytes=MAX_BATCH_BYTES, max_leaves=65535):
+    """The chunks of :meth:`GPUPlanData.batches` for leaves of ``leaf_k`` points and ``leaf_nbf`` functions, and the
+    bytes of the largest one. A chunk takes at most ``max_bytes`` and 30% of the free device memory."""
+    free, _total = cp.cuda.runtime.memGetInfo()
+    avail = free + cp.get_default_memory_pool().free_bytes()
+    budget = max(64 * 1024 ** 2, min(max_bytes, int(0.3 * avail)))
+    use = np.flatnonzero((leaf_nbf > 0) & (leaf_k > 0))
+    npad = _ceil_to(leaf_nbf[use], ALIGN)
+    kpad = _ceil_to(leaf_k[use], ALIGN)
+    order = np.lexsort((use, kpad, npad))
+    use, npad, kpad = use[order], npad[order], kpad[order]
+    per_leaf = np.broadcast_to(np.asarray(bytes_per_leaf(kpad, npad), dtype=np.int64), use.shape)
+    out = []
+    start = 0
+    total = use.shape[0]
+    largest = 0
+    while start < total:
+        cum = np.cumsum(per_leaf[start:])
+        stop = start + max(1, int(np.searchsorted(cum, budget, side='right')))
+        stop = min(stop, start + max_leaves, total)
+        out.append(Chunk(use[start:stop], kpad[start:stop], npad[start:stop]))
+        largest = max(largest, int(cum[stop - start - 1]))
+        start = stop
+    return out, largest
 
 
 MAX_GEMM_BATCH = 65535

@@ -1,21 +1,38 @@
-import numpy as np
+import math
+
 import numba
+import numpy as np
+from numba import njit, prange
+
+SLAB_VALUES = 2 ** 22
+"""Number of values formatted at a time by :func:`write_cube_file`."""
+
+_POWERS = np.array([float('1e' + str(p)) for p in range(-110, 111)])
+"""Powers of ten, ``_POWERS[110 + p] = 10^p``."""
+
+
+def cube_axes(mol, nx=100, ny=100, nz=100, padding=5.0):
+    """
+    Axes of the grid of a cube file: a box around the atoms with ``padding`` Bohr of space on every side.
+
+    Returns
+    -------
+    axes : list of three ndarrays, shapes (nx,), (ny,), (nz,)
+        Coordinates of the points along x, y and z in Bohr.
+    origin, spacing : ndarray, shape (3,)
+    """
+    low = np.min(mol.coordsBohrs, axis=0) - padding
+    high = np.max(mol.coordsBohrs, axis=0) + padding
+    axes = [np.linspace(low[c], high[c], n) for c, n in enumerate((nx, ny, nz))]
+    return axes, low, (high - low) / np.maximum(1, np.array([nx, ny, nz]) - 1)
+
 
 def generate_cube_coords(mol, nx=100, ny=100, nz=100, padding=5.0):
     """
-    Generate coordinates for a cube file centered at molecule's COM.
-    
-    Parameters:
-    -----------
-    mol : molecule object
-        Molecule with get_center_of_charge() method and atomic coordinates
-    nx, ny, nz : int
-        Number of grid points in each direction
-    padding : float
-        Extra space around molecule in Bohr
-        
-    Returns:
-    --------
+    Coordinates of all points of the grid of :func:`cube_axes`, z running fastest.
+
+    Returns
+    -------
     coords : ndarray, shape (nx*ny*nz, 3)
         Grid coordinates in Bohr
     origin : ndarray, shape (3,)
@@ -23,79 +40,122 @@ def generate_cube_coords(mol, nx=100, ny=100, nz=100, padding=5.0):
     spacing : ndarray, shape (3,)
         Grid spacing in each direction
     """
-    COM = mol.get_center_of_charge(units='bohrs') # Center of Charge in Bohrs
-    
-    # Get molecular extents
-    atom_coords = mol.coordsBohrs # Atomic coordinates in Bohrs
-    min_coords = np.min(atom_coords, axis=0)
-    max_coords = np.max(atom_coords, axis=0)
-    
-    # Calculate cube dimensions with padding
-    extents = max_coords - min_coords + 2 * padding
-    
-    # Grid spacing
-    spacing = extents / np.array([nx-1, ny-1, nz-1])
-    
-    # Origin such that COM is at center
-    origin = COM - extents / 2.0
-    
-    # Generate grid coordinates
-    x = np.linspace(origin[0], origin[0] + extents[0], nx)
-    y = np.linspace(origin[1], origin[1] + extents[1], ny)
-    z = np.linspace(origin[2], origin[2] + extents[2], nz)
-    
-    # Create meshgrid and flatten
-    X, Y, Z = np.meshgrid(x, y, z, indexing='ij')
-    coords = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
-    
-    return coords, origin, spacing
+    axes, origin, spacing = cube_axes(mol, nx, ny, nz, padding)
+    X, Y, Z = np.meshgrid(*axes, indexing='ij')
+    return np.column_stack([X.ravel(), Y.ravel(), Z.ravel()]), origin, spacing
 
 
-def write_cube_file(filename, mol, density_values, origin, spacing, nx, ny, nz):
+@njit(cache=True, nogil=True)
+def _format_field(value, powers, out):
+    """``value`` as a ``13.5E`` field into ``out[:13]``. Returns False, with nothing written, where the digits
+    need exact arithmetic (a tie of the rounding) or the exponent has three digits."""
+    a = abs(value)
+    e = 0
+    digits = 0
+    if a != 0.0:
+        if not (1.0e-98 < a < 1.0e98):
+            return False
+        e = int(math.floor(math.log10(a)))
+        if a < powers[110 + e]:
+            e -= 1
+        elif a >= powers[111 + e]:
+            e += 1
+        scaled = a * powers[115 - e]
+        digits = int(scaled)
+        rest = scaled - digits
+        if abs(rest - 0.5) < 1.0e-8:
+            return False
+        if rest > 0.5:
+            digits += 1
+        if digits == 1000000:
+            digits = 100000
+            e += 1
+    out[0] = 32
+    out[1] = 45 if math.copysign(1.0, value) < 0.0 else 32
+    for i in range(8, 3, -1):
+        out[i] = 48 + digits % 10
+        digits //= 10
+    out[3] = 46
+    out[2] = 48 + digits
+    out[9] = 69
+    out[10] = 45 if e < 0 else 43
+    e = abs(e)
+    out[11] = 48 + e // 10
+    out[12] = 48 + e % 10
+    return True
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _format_values(values, powers, out, incomplete):
+    """The lines of a cube file for ``values[nx, ny, nz]``, six values per line and a new line for every
+    ``(x, y)``. The fields have a fixed width, so every ``(x, y)`` has its place ``out[ix * ny + iy]``. A field that
+    :func:`_format_field` leaves out starts with the byte 0, and ``incomplete`` is set for its ``(x, y)``."""
+    nx, ny, nz = values.shape
+    for row in prange(nx * ny):
+        o = 0
+        for k in range(nz):
+            if not _format_field(values[row // ny, row % ny, k], powers, out[row, o:o + 13]):
+                out[row, o:o + 13] = 32
+                out[row, o] = 0
+                incomplete[row] = True
+            o += 13
+            if k % 6 == 5 or k == nz - 1:
+                out[row, o] = 10
+                o += 1
+
+
+def _format_slab(values):
+    nx, ny, nz = values.shape
+    out = np.empty((nx * ny, 13 * nz + (nz + 5) // 6), dtype=np.uint8)
+    incomplete = np.zeros(nx * ny, dtype=np.bool_)
+    _format_values(values, _POWERS, out, incomplete)
+    for row in np.flatnonzero(incomplete):
+        for o in np.flatnonzero(out[row] == 0):
+            k = o // 79 * 6 + o % 79 // 13         # a full line has 6 * 13 characters and the line end
+            field = f"{values[row // ny, row % ny, k]:13.5E}"
+            out[row, o:o + 13] = np.frombuffer(field.encode('ascii'), dtype=np.uint8)
+    return out
+
+
+def write_cube_file(filename, mol, density_values, origin, spacing, nx, ny, nz, ncores=1):
     """
-    Write a cube file with density values.
-    
+    Write a cube file.
+
     Parameters:
     -----------
     filename : str
         Output cube file name
     mol : molecule object
         Molecule with atomic information
-    density_values : ndarray, shape (nx*ny*nz,)
-        Density values at grid points
+    density_values : ndarray, shape (nx*ny*nz,) or (nx, ny, nz)
+        Values at the grid points, z running fastest
     origin : ndarray, shape (3,)
         Origin coordinates
     spacing : ndarray, shape (3,)
         Grid spacing
     nx, ny, nz : int
         Number of grid points in each direction
+    ncores : int
+        Number of threads that format the values
     """
-    atoms = mol.atomicSpecies  # Assuming returns list of atoms
-    coords = mol.coordsBohrs  # Atomic coordinates in Angstroms
-    
-    with open(filename, 'w') as f:
-        # Header lines
-        f.write("Cube file\n")
-        f.write("Generated by PyFock\n")
-        
-        # Number of atoms and origin
-        f.write(f"{mol.natoms:5d} {origin[0]:12.6f} {origin[1]:12.6f} {origin[2]:12.6f}\n")
-        
-        # Grid dimensions and spacing
-        f.write(f"{nx:5d} {spacing[0]:12.6f} {0.0:12.6f} {0.0:12.6f}\n")
-        f.write(f"{ny:5d} {0.0:12.6f} {spacing[1]:12.6f} {0.0:12.6f}\n")
-        f.write(f"{nz:5d} {0.0:12.6f} {0.0:12.6f} {spacing[2]:12.6f}\n")
-        
-        # Atomic information
-        for i in range(mol.natoms):
-            atomic_num = mol.Zcharges[i]  # Assuming atom object has this
-            charge = float(atomic_num)  # Nuclear charge
-            f.write(f"{atomic_num:5d} {charge:12.6f} {coords[i,0]:12.6f} {coords[i,1]:12.6f} {coords[i,2]:12.6f}\n")
-        
-        # Density values
-        density_3d = density_values.reshape(nx, ny, nz)
-        for i in range(nx):
-            for j in range(ny):
-                for k in range(0, nz, 6):  # 6 values per line
-                    line_vals = density_3d[i, j, k:k+6]
-                    f.write("".join(f"{val:13.5E}" for val in line_vals) + "\n")
+    # the element of an atom with an ECP, whose Zcharges entry is the charge without the core electrons
+    numbers = getattr(mol, 'Zcharges_all_electron', mol.Zcharges)
+    header = ["Cube file", "Generated by PyFock",
+              f"{mol.natoms:5d} {origin[0]:12.6f} {origin[1]:12.6f} {origin[2]:12.6f}",
+              f"{nx:5d} {spacing[0]:12.6f} {0.0:12.6f} {0.0:12.6f}",
+              f"{ny:5d} {0.0:12.6f} {spacing[1]:12.6f} {0.0:12.6f}",
+              f"{nz:5d} {0.0:12.6f} {0.0:12.6f} {spacing[2]:12.6f}"]
+    for number, charge, (x, y, z) in zip(numbers, mol.Zcharges, mol.coordsBohrs):
+        header.append(f"{int(number):5d} {float(charge):12.6f} {x:12.6f} {y:12.6f} {z:12.6f}")
+
+    values = np.ascontiguousarray(density_values, dtype=np.float64).reshape(nx, ny, nz)
+    step = max(1, SLAB_VALUES // (ny * nz))
+    before = numba.get_num_threads()
+    numba.set_num_threads(max(1, min(int(ncores), int(numba.config.NUMBA_NUM_THREADS))))
+    try:
+        with open(filename, 'wb') as f:
+            f.write(("\n".join(header) + "\n").encode('ascii'))
+            for i in range(0, nx, step):
+                f.write(_format_slab(values[i:i + step]))
+    finally:
+        numba.set_num_threads(before)
