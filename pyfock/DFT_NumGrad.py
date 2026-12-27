@@ -95,6 +95,7 @@ class DFT_NumGrad:
         displaced_dft.auxbasis = auxbasis
         if not self.use_fixed_grids:
             displaced_dft.grids = None
+            displaced_dft.nlc_grids = None
         displaced_dft.KSmats = []
         displaced_dft.errVecs = []
         displaced_dft.dmat = dmat_guess

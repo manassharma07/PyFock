@@ -65,7 +65,8 @@ import numba
 from numba import njit, prange
 from scipy.special import erfcinv
 
-from .rys_helpers import Roots, Recur_3c2e_new
+from .rys_attenuation import attenuation_theta, roots_attenuated
+from .rys_helpers import Recur_3c2e_new
 from .df_algo10_helpers import pack_basis_arrays, aux_shell_arrays, MAX_RYS_ROOTS
 from .df_algo11_helpers import _bf_coef_table
 from .parallel_helpers import fetch_increment
@@ -95,9 +96,11 @@ def _table(lmax):
 # Two-center integrals of one shell pair
 # ----------------------------------------------------------------------------------------
 @njit(nogil=True, cache=True, fastmath=True, error_model='numpy', boundscheck=False)
-def _shell_pair_block(K, L, coords, lmn, nprim, expnts, coef, off, nbf, lsh, roots, weights, gx, gy, gz, tmp, blk):
+def _shell_pair_block(K, L, coords, lmn, nprim, expnts, coef, off, nbf, lsh, roots, weights, gx, gy, gz, tmp, blk,
+                      omega2=0.0):
     """``blk[ia, ic] = (a|c)`` for the Cartesian functions ``a`` of auxiliary shell ``K`` and ``c`` of shell
-    ``L`` (Rys quadrature; ``coef``: contraction coefficient times the norms, per function and primitive)."""
+    ``L`` (Rys quadrature; ``coef``: contraction coefficient times the norms, per function and primitive;
+    ``omega2 > 0``: of the operator ``erf(omega r) / r``)."""
     nA = nbf[K]
     nC = nbf[L]
     a0 = off[K]
@@ -120,7 +123,7 @@ def _shell_pair_block(K, L, coords, lmn, nprim, expnts, coef, off, nbf, lsh, roo
         for kp in range(nprim[c0]):
             gam = expnts[c0, kp]
             rho = alpha * gam / (alpha + gam)
-            Roots(nroots, rho * rsq, roots, weights)
+            roots_attenuated(nroots, rho * rsq, attenuation_theta(rho, omega2), roots, weights)
             pref = 2.0 * np.sqrt(rho / PI)
             gsq = np.sqrt(alpha * gam)
             for ia in range(nA):

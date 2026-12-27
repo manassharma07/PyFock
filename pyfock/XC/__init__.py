@@ -8,6 +8,8 @@ for GPU computation.
 Available functionals:
 - LDA exchange and correlation (X: lda_x, C: lda_c_vwn, lda_c_pw, lda_c_pw_mod)
 - GGA exchange and correlation (X: gga_x_pbe, gga_x_b88; C: gga_c_pbe, gga_c_lyp)
+- Meta-GGAs (TPSS, M06-L, SCAN, r2SCAN, TASK, B97M-V), hybrids and range-separated hybrids (B3LYP, PBE0, SCAN0,
+  CAM-B3LYP, the wB97 family, wB97M-V) and functionals with VV10/rVV10 nonlocal correlation, through `func_compute`
 - CuPy variants for GPU-accelerated computation (e.g., lda_x_cupy, gga_c_pbe_cupy)
 
 Also includes utility functions:
@@ -41,6 +43,7 @@ from .mgga_r2scan_task import mgga_x_task, mgga_x_task_cupy
 from .xcfunc_handler import check_implemented, func_compute, get_functional_id, resolve_functional, get_implemented_ids
 from .xcfunc_handler import get_family, get_functional_citation
 from .xcfunc_handler import is_hybrid, get_exx_coefficient, get_hybrid_components, get_semilocal_family
+from .xcfunc_handler import is_range_separated, get_exact_exchange, get_nonlocal_correlation, nonlocal_correlation_citation, empirical_dispersion_note, is_pyfock_only
 from .xcfunc_handler import xc_semilocal_family, LIBXC_FAMILY_TO_SEMILOCAL
 from . import kinetic
 from .kinetic import kedf_compute, resolve_kedf, get_kedf_id, get_kedf_name, get_kedf_citation, KEDF_IDS
@@ -74,6 +77,8 @@ __all__ = [
     'check_implemented', 'func_compute', 'get_functional_id', 'get_implemented_ids',
     'resolve_functional', 'get_functional_citation', 'get_family',
     'is_hybrid', 'get_exx_coefficient', 'get_hybrid_components', 'get_semilocal_family',
+    'is_range_separated', 'get_exact_exchange', 'get_nonlocal_correlation', 'nonlocal_correlation_citation',
+    'empirical_dispersion_note', 'is_pyfock_only',
     'xc_semilocal_family', 'LIBXC_FAMILY_TO_SEMILOCAL',
     'kinetic', 'kedf_compute', 'resolve_kedf', 'get_kedf_id', 'get_kedf_name', 'get_kedf_citation', 'KEDF_IDS',
     'is_skala', 'canonical_skala_name', 'load_skala', 'SkalaFunctional', 'SKALA_FUNCTIONALS',

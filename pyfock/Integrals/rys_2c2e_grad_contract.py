@@ -2,12 +2,13 @@ import numpy as np
 import numba
 from numba import njit, prange
 
-from .rys_helpers import Roots, Recur_3c2e_new
+from .rys_attenuation import attenuation_theta, roots_attenuated
+from .rys_helpers import Recur_3c2e_new
 from .df_algo10_helpers import pack_basis_arrays, aux_shell_arrays
 from .df_algo11_helpers import _lpt_bins, _bf_coef_table
 
 
-def rys_2c2e_grad_contract(auxbasis, df_coeff=None, ncores=None, threshold=1e-14, weights=None):
+def rys_2c2e_grad_contract(auxbasis, df_coeff=None, ncores=None, threshold=1e-14, weights=None, omega=0.0):
     """
     Contracted nuclear gradient of two-center two-electron (2c2e) integrals.
 
@@ -38,6 +39,8 @@ def rys_2c2e_grad_contract(auxbasis, df_coeff=None, ncores=None, threshold=1e-14
         Skip shell pairs whose largest ``|W_PQ|`` is below this threshold.
     weights : ndarray (naux, naux), optional
         Symmetric weight matrix ``W`` (Cartesian auxiliary functions).
+    omega : float, optional
+        Differentiate the integrals of the long-range operator ``erf(omega r) / r`` (0: the Coulomb operator).
 
     Returns
     -------
@@ -78,13 +81,13 @@ def rys_2c2e_grad_contract(auxbasis, df_coeff=None, ncores=None, threshold=1e-14
             * (12 + shell_nbf[pair_K] * shell_nbf[pair_L])).astype(np.float64)
     nthreads = numba.get_num_threads()
     bin_off, bin_items = _lpt_bins(np.arange(pair_K.shape[0]), cost, nthreads)
-    return _grad_2c2e_pass(bin_off, bin_items, pair_K, pair_L, coeff, W, use_matrix, float(threshold),
+    return _grad_2c2e_pass(bin_off, bin_items, pair_K, pair_L, coeff, W, use_matrix, float(threshold), float(omega) ** 2,
                            coords, lmn, expnts, coef, nprim, shell_off, shell_nbf, shell_l, shell_atom,
                            natoms, int(shell_l.max()), int(shell_nbf.max()))
 
 
 @njit(parallel=True, cache=True, fastmath=True, nogil=True, error_model="numpy", boundscheck=False)
-def _grad_2c2e_pass(bin_off, bin_items, pair_K, pair_L, coeff, W, use_matrix, threshold,
+def _grad_2c2e_pass(bin_off, bin_items, pair_K, pair_L, coeff, W, use_matrix, threshold, omega2,
                     coords, lmn, expnts, coef, nprim, shell_off, shell_nbf, shell_l, shell_atom,
                     natoms, lmax, maxnbf):
     """Bins of shell pairs ``(K, L)`` -> ``sum_PQ W_PQ d(P|Q)/dR`` as ``(natoms, 3)``."""
@@ -139,7 +142,7 @@ def _grad_2c2e_pass(bin_off, bin_items, pair_K, pair_L, coeff, W, use_matrix, th
                     gamma_q = expnts[l0, il]
                     rho = alpha * gamma_q / (alpha + gamma_q)
                     gpq_sqrt = np.sqrt(alpha * gamma_q)
-                    Roots(norder, rho * pqsq, roots, rweights)
+                    roots_attenuated(norder, rho * pqsq, attenuation_theta(rho, omega2), roots, rweights)
                     pref = 2.0 * np.sqrt(rho / pi)
                     for ir in range(norder):
                         t = roots[ir]

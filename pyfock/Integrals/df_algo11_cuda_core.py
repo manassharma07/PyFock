@@ -18,19 +18,21 @@ otherwise have to reproduce the host's Gaussian-product pre-screen decision
 exactly, and a one-ulp disagreement would shift every later branch of that shell
 pair. Pairs the host dropped carry a branch whose row is far field everywhere, so
 they are skipped here too even if this pre-screen keeps them. Both callers pass
-arrays of the same dtypes, so one specialization is compiled.
+arrays of the same dtypes, so one specialization is compiled. ``omega2 > 0``
+evaluates the integrals of ``erf(omega r) / r`` (rys_attenuation_cuda).
 """
 import math
 
 from numba import cuda, float64
 
 from .df_algo10_helpers import EXP_ARG_CUTOFF, STRICT_PAIR_CUTOFF
+from .rys_attenuation_cuda import attenuate, attenuation_theta
 from .rys_helpers_cuda import Roots, Recur_3c2e, Shift_3c2e
 
 
 @cuda.jit(device=True, cache=True)
 def evaluate_item(item, lane, stride, cooperative, orbital, auxiliary, shells,
-                  aux_shells, pairs, items, offsets, values, data_x, data_w, masked, mask,
+                  aux_shells, pairs, items, offsets, values, data_x, data_w, masked, mask, omega2,
                   roots, weights, gx, gy, gz, sx, sy, sz, accum, tmp):
     coords, lmn, nprim, expnts, coef = orbital
     pp_off, pp_branch, ff = mask
@@ -72,7 +74,10 @@ def evaluate_item(item, lane, stride, cooperative, orbital, auxiliary, shells,
                 pref = 2.0 * math.sqrt(rho / math.pi)
                 gpq = math.sqrt(gp * gq)
                 if lane == 0:
-                    Roots(nr, rho * pq2, data_x, data_w, roots, weights)
+                    theta = attenuation_theta(rho, omega2)
+                    Roots(nr, theta * rho * pq2, data_x, data_w, roots, weights)
+                    if omega2 > 0.0:
+                        attenuate(nr, theta, roots, weights)
                 if cooperative:
                     cuda.syncthreads()
                 for e in range(lane, nelem, stride):

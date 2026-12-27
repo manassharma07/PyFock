@@ -205,7 +205,7 @@ def _build_batch(plan, batch, offsets, values):
         kernel[(batch.low_count + threads - 1) // threads, threads, plan.nb_stream](
             plan.orbital, plan.auxiliary, plan.shells, plan.aux_shells, plan.pairs,
             cuda.as_cuda_array(batch.items[:batch.low_count], sync=False),
-            nb_offsets, nb_values, nb_x, nb_w, plan.masked, plan.mask)
+            nb_offsets, nb_values, nb_x, nb_w, plan.masked, plan.mask, plan.omega2)
     for cls, start, end in batch.groups:
         if end <= batch.low_count:
             continue
@@ -215,7 +215,7 @@ def _build_batch(plan, batch, offsets, values):
         kernel[blocks, threads, plan.nb_stream](
             plan.orbital, plan.auxiliary, plan.shells, plan.aux_shells, plan.pairs,
             cuda.as_cuda_array(items, sync=False), nb_offsets, nb_values, nb_x, nb_w,
-            plan.masked, plan.mask)
+            plan.masked, plan.mask, plan.omega2)
     if plan.sao and batch.items.shape[0]:
         project_items[batch.items.shape[0], 64, plan.nb_stream](
             batch.items, plan.pairs, plan.aux_shells, offsets, values, plan.device['projectors'])
@@ -228,7 +228,7 @@ def _build_batch(plan, batch, offsets, values):
 
 def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e,
                     threshold, strict_schwarz, sao=False, max_memory_gb=None,
-                    cp_stream=None, *, batch_memory_gb=None, debug=False):
+                    cp_stream=None, *, batch_memory_gb=None, debug=False, omega=0.0):
     """Build CPU-identical metadata and evaluate cached row blocks on the GPU.
 
     ``batch_memory_gb`` optionally limits extra direct workspace (default: at most
@@ -236,6 +236,7 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e,
     must fit in that workspace. Inputs may be NumPy or CuPy arrays. Shell angular
     momenta 0..6 are supported on both sides. ``debug`` verifies device screening,
     column offsets/counts and finiteness after every build, including direct batches.
+    ``omega`` evaluates the integrals of ``erf(omega r) / r`` instead of the Coulomb ones.
     """
     if cp is None:
         raise ImportError('DF_algo=11 on the GPU requires CuPy')
@@ -254,6 +255,7 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e,
         raise ValueError('DF_algo=11 CUDA item indices exceed int32 capacity')
     plan = DFAlgo11GPUPlan()
     plan.__dict__.update(host.__dict__)
+    plan.omega2 = float(omega) ** 2
     plan.device_id = cp.cuda.Device().id
     plan.stream = cp.cuda.get_current_stream() if cp_stream is None else cp_stream
     plan.nb_stream = cuda.external_stream(plan.stream.ptr)

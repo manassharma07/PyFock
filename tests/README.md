@@ -93,12 +93,12 @@ Most cases use the production settings, that is, the defaults:
 
 The cases vary:
 
-- the functional: HF, and every natively implemented functional (LDA, GGA, meta-GGA, hybrids),
-  each checked against PySCF;
+- the functional: HF, and every natively implemented functional (LDA, GGA, meta-GGA, global and
+  range-separated hybrids, VV10 and rVV10 nonlocal correlation), each checked against PySCF;
 - Cartesian or spherical AOs, and the basis set;
 - energy, gradient or dipole moment;
 - effective core potentials and charge;
-- density fitting or four-center integrals (Rys and Obara-Saika, stored and direct);
+- density fitting or four-center integrals (McMurchie-Davidson, Rys and Obara-Saika, stored and direct);
 - ghost atoms and ASE optimizations.
 
 Subsystem DFT and FDE cases cover:

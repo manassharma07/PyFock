@@ -229,7 +229,8 @@ auxiliary functions of 47 water molecules on four cores, the values agree with
 `Integrals.rys_2c2e_symm` to 2e-12.
 
 With `isDF = False` the Coulomb matrices come from four-center integrals evaluated in every
-iteration for the change of the density (`Integrals.jk_4c2e` with the shell pairs restricted to
+iteration for the change of the density (`Integrals.jk_4c2e`, see
+[four_center_integrals.md](four_center_integrals.md), with the shell pairs restricted to
 pairs within a subsystem, and, in `FDE`, with the quartets restricted to those within the active
 subsystem while the other is frozen).
 

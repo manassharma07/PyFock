@@ -768,7 +768,7 @@ class FourCenterCoulomb:
 
     def __init__(self, basis, shell_groups=None, threshold=1e-11, rys=True, verbose=True):
         t0 = timer()
-        self.plan = jk_4c2e.build_plan(basis, threshold=threshold, scheme='rys' if rys else 'os')
+        self.plan = jk_4c2e.build_plan(basis, threshold=threshold, scheme='md' if rys else 'os')
         if shell_groups is not None:
             jk_4c2e.restrict_pairs(self.plan, np.asarray(shell_groups, dtype=np.int64))
         self.nao = int(basis.bfs_nao)

@@ -89,7 +89,7 @@ def _rho_sigma_tau(n=400, seed=1):
     return rho, sigma, tau
 
 
-@pytest.mark.parametrize("fid", sorted(pw.POINTWISE_IDS - {134}))
+@pytest.mark.parametrize("fid", sorted(pw.POINTWISE_IDS - pw.POINTWISE_GGA_IDS))
 def test_pointwise_mgga_matches_array_version(fid):
     rho, sigma, tau = _rho_sigma_tau()
     ref = XC.func_compute(fid, rho, sigma=sigma, tau=tau, use_gpu=False)
@@ -100,18 +100,21 @@ def test_pointwise_mgga_matches_array_version(fid):
         assert np.abs(mine - theirs).max() <= 1e-11 * np.abs(theirs).max()
 
 
-def test_pointwise_pw91_matches_array_version():
+@pytest.mark.parametrize("fid", sorted(pw.POINTWISE_GGA_IDS))
+def test_pointwise_gga_matches_array_version(fid):
     rho, sigma, _ = _rho_sigma_tau()
-    ref = XC.func_compute(134, rho, sigma=sigma, use_gpu=False)
+    ref = XC.func_compute(fid, rho, sigma=sigma, use_gpu=False)
     e, vr, vs = (np.zeros_like(rho) for _ in range(3))
-    pw.eval_pointwise_gga(134, 1.0, rho, sigma, e, vr, vs)
+    pw.eval_pointwise_gga(fid, 1.0, rho, sigma, e, vr, vs)
     for mine, theirs in ((e, ref[0]), (vr, ref[1]), (vs, ref[2])):
         assert np.abs(mine - theirs).max() <= 1e-12 * np.abs(theirs).max()
 
 
 def test_inkernel_functional_set():
     assert pw.POINTWISE_IDS <= m3.INKERNEL_FUNCTIONALS
-    assert set(XC.get_implemented_ids()) - {402, 406, 475} <= m3.INKERNEL_FUNCTIONALS
+    # hybrids and other sums of functionals are taken apart before the grid kernel
+    components = {part for fid in XC.get_implemented_ids() for _, part in XC.get_hybrid_components(fid)}
+    assert components <= m3.INKERNEL_FUNCTIONALS
 
 
 # ---------------------------------------------------------------------------------------
@@ -194,6 +197,26 @@ def test_energy_and_potential_match_algorithm_2(grid_system, funcname):
     e3t, v3t = Integrals.eval_xc_3(basis, dmat, weights, coords, funcid, ncores=2, plan=plan, print_nelec=False,
                                    force_two_pass=True)
     assert abs(e3t - e3) < 1e-10 and np.abs(v3t - v3).max() < 1e-10
+
+
+@pytest.mark.parametrize("funcname", ["LDA", "PBE", "R2SCAN"])
+def test_density_from_orbitals_matches_the_density_matrix(grid_system, funcname):
+    # one orbital, so that the leaves of all three families take the density from it
+    mol, basis, grids = grid_system
+    coords, weights = np.asarray(grids.coords), np.asarray(grids.weights)
+    factor = 0.3 * np.random.default_rng(2).normal(size=(basis.bfs_nao, 1))
+    dmat = factor @ factor.T
+    funcid = XC.resolve_functional(funcname)
+    plan = m3.build_xc_plan(basis, coords, weights, ncores=1, leaf_size=64, leaves_per_macro=4)
+    family = XC.xc_semilocal_family(funcid)
+    assert m3.density_from_orbitals_mask(family, plan.leaf_nbf, 1).any()
+    for two_pass in (False, True):
+        e_d, v_d = Integrals.eval_xc_3(basis, dmat, weights, coords, funcid, ncores=2, plan=plan, print_nelec=False,
+                                       force_two_pass=two_pass)
+        e_o, v_o = Integrals.eval_xc_3(basis, dmat, weights, coords, funcid, ncores=2, plan=plan, print_nelec=False,
+                                       force_two_pass=two_pass, density_factor=factor)
+        assert abs(e_o - e_d) < 1e-11 * max(1.0, abs(e_d))
+        assert np.abs(v_o - v_d).max() < 1e-10 * max(1.0, np.abs(v_d).max())
 
 
 def test_plan_is_memoized_and_rebuilt_for_new_arrays(grid_system):

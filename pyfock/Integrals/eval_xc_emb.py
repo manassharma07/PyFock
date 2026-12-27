@@ -108,6 +108,13 @@ class EmbeddingFunctionals:
 
     def __init__(self, xc, xc_nadd=None, kedf='LC94', hybrid=False):
         self.xc_ids = _resolve_xc(xc)
+        if any(XC.is_range_separated(fid) for fid in self.xc_ids):
+            raise NotImplementedError('Range-separated hybrids are not supported by FDE and sDFT; use a global hybrid '
+                                      'or a functional without exact exchange.')
+        for ids in (self.xc_ids, [] if xc_nadd is None else _resolve_xc(xc_nadd)):
+            if XC.get_nonlocal_correlation(ids) is not None:
+                raise NotImplementedError('Functionals with VV10 or rVV10 nonlocal correlation are not supported by '
+                                          'FDE and sDFT.')
         self.exx = float(sum(XC.get_exx_coefficient(fid) for fid in self.xc_ids
                              if XC.is_hybrid(fid)))
         if self.exx != 0.0 and not hybrid:

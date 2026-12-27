@@ -1090,6 +1090,39 @@ def _density_matrix_factor_cupy(dmat, tol=1e-10):
     return vec[:, keep] * cp.sqrt(occ[keep])
 
 
+def long_range_exchange_rows(dftObj, basis, auxbasis, omega, sqrt_ints4c2e_diag, threshold_schwarz, strict_schwarz):
+    """
+    The three-center rows of ``erf(omega r) / r`` for the long-range exchange of a range-separated hybrid
+    (Integrals.long_range_exchange, on the GPU Integrals.long_range_exchange_cupy). ``sqrt_ints4c2e_diag`` is the
+    Schwarz diagonal of the Coulomb integrals, or None when the DF algorithm has not evaluated it.
+    """
+    start = timer()
+    print('\n\nLong-range exchange: three-center integrals of erf(omega r)/r with omega = %.4f...' % omega, flush=True)
+    if dftObj.use_gpu:
+        build = Integrals.long_range_exchange_cupy.build_long_range_exchange_cupy
+    else:
+        build = Integrals.long_range_exchange.build_long_range_exchange
+        if sqrt_ints4c2e_diag is None or np.ndim(sqrt_ints4c2e_diag) != 2:
+            sqrt_ints4c2e_diag = np.sqrt(np.abs(Integrals.schwarz_helpers.eri_4c2e_diag(basis)))
+    rows = build(basis, auxbasis, sqrt_ints4c2e_diag, omega, threshold_schwarz, strict_schwarz, sao=dftObj.sao)
+    print('%d of %d auxiliary functions selected for the fit; three-center rows: %.3f GB'
+          % (rows.fit.nfit, rows.fit.naux, rows.memory_gb), flush=True)
+    print('Time taken for the three-center integrals of the long-range exchange: ', round(timer() - start, 2), flush=True)
+    return rows
+
+
+def Kmat_from_rows(exchange, dmat, dmat_factor=None, dtype=None):
+    """The exchange matrix from orthonormalized three-center rows (of the Coulomb or the attenuated operator); the
+    arguments are those of :func:`Kmat_from_density_fitting`."""
+    if isinstance(exchange, Integrals.df_algo11_exchange_cupy.DFAlgo11ExchangeGPU):
+        if dmat_factor is None:
+            dmat_factor = _density_matrix_factor_cupy(dmat)
+        return Integrals.df_algo11_exchange_cupy.K_from_exchange_cupy(exchange, dmat_factor, dtype=dtype)
+    if dmat_factor is None:
+        dmat_factor = _density_matrix_factor(dmat)
+    return Integrals.df_algo11_exchange.K_from_exchange(exchange, dmat_factor)
+
+
 def Kmat_from_density_fitting(dmat, DF_algo, df_coeff0, Qpq, ints3c2e, ints2c2e, dmat_factor=None, dtype=None):
     """
     Build the RI Hartree-Fock exchange matrix for full-tensor DF algorithms.

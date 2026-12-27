@@ -24,6 +24,10 @@ diagonalization. `h2o_dimer_fde_*_harris` covers the step of FDE, which evaluate
 `h2o_pbe_sao_svp_cube` covers the density and the orbitals on the regular grid of a cube file, which have kernels of
 their own (`pyfock/Integrals/eval_regular_grid_cupy.py`).
 
+The range-separated hybrids (`*camb3lyp*`, `*lcblyp*`, `*wb97*`) add the long-range exchange, with density fitting and
+from four-center integrals (`*_no_df*`, which evaluate the Coulomb and exchange matrices and their gradient with the
+kernels of `pyfock/Integrals/jk_4c2e_cupy.py`), and `*mv*`, `*mrv*`, `*vv10*` the double sum of the nonlocal correlation.
+
 Most cases use the GPU defaults: `XC_algo` 4, and `DF_algo` 12 (11 with exact exchange). The
 older paths are kept by:
 

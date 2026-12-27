@@ -57,12 +57,13 @@ except Exception as e:
 from pyfock.DFT_Helper_Coulomb import density_fitting_prelims_for_DFT_development
 from pyfock.DFT_Helper_Coulomb import Jmat_from_density_fitting
 from pyfock.DFT_Helper_Coulomb import Kmat_from_density_fitting
+from pyfock.DFT_Helper_Coulomb import Kmat_from_rows, long_range_exchange_rows
 
 
 def default_auxbasis_name(xc):
     """
     Default auxiliary basis for the functional ``xc`` (as passed to :class:`DFT`):
-    'def2-universal-jkfit' for HF and global hybrids, whose exact exchange is density-fitted as well,
+    'def2-universal-jkfit' for HF and hybrid functionals, whose exact exchange is density-fitted as well,
     'def2-universal-jfit' otherwise. Hybrids that only pylibxc knows are recognized when it is installed.
     """
     return 'def2-universal-jkfit' if _uses_exact_exchange(xc) else 'def2-universal-jfit'
@@ -90,9 +91,8 @@ def _uses_exact_exchange(xc):
             return True
         if fid not in XC.get_implemented_ids():
             try:
-                import pylibxc
-                fn = pylibxc.LibXCFunctional(fid, 'unpolarized')
-                if fn.get_family() in (32, 64, 128) and fn.get_hyb_exx_coef() > 0:  # HYB_GGA, HYB_MGGA, HYB_LDA
+                short, long, _ = XC.get_exact_exchange(fid, use_libxc=True)
+                if short != 0.0 or long != 0.0:
                     return True
             except Exception:
                 pass
@@ -164,7 +164,11 @@ class DFT:
         matrix (RI-K: DF_algo 1, 2, 3 or 11 on the CPU with XC_algo 2 or 3; DF_algo 11 on the GPU with
         XC_algo 3 or 4, the defaults; the default DF_algo=12 falls back to 11), or, with ``isDF=False``,
         through the exchange matrix of the four-center integrals (``direct_scf`` or ``coul_algo``
-        1 and 2, with ``rys=True`` or ``rys=False``). Range-separated hybrids are not supported.
+        1 and 2, with ``rys=True`` or ``rys=False``). Range-separated hybrids (``'CAM-B3LYP'``, ``'LC-BLYP'``,
+        ``'WB97X'``, ``'WB97X-V'``, ``'WB97M-V'``, ...) use a second, long-range exchange matrix in the same way,
+        and functionals with nonlocal correlation (``'WB97M-V'``, ``'B97M-V'``, ``'VV10'``, ``'RVV10'``,
+        ``'SCAN-RVV10'``, ...) add it self-consistently (see the ``nlc`` attribute):
+        docs/range_separated_hybrids_and_vv10.md.
 
     grids : object, optional
         Precomputed numerical integration grids (a PyFock `Grids` object or any object with `coords` and
@@ -413,8 +417,8 @@ class DFT:
             self._default_auxbasis = self.auxbasis
 
         self.rys = True
-        """ Use rys quadrature for the evaluation of two electron integrals (with and without DF)
-        In case of DF, only rys quadrature based evaluation of ERIs is supported."""
+        """ Use rys quadrature for the evaluation of two electron integrals with DF, where nothing else is supported.
+        Without DF the integral scheme is chosen with ``scheme_4c2e``; ``rys=False`` is the same as ``scheme_4c2e='os'``."""
 
         self.DF_algo = 12
         """ This is only for developers. Users should not change it.
@@ -582,8 +586,14 @@ class DFT:
         """ Only relevant for calculations without DF. If True, the 4c2e integrals are recalculated at every SCF iteration.
         Extremely memory efficient. The 4c2e tensor is never stored in memory and is contracted with the density matrix
         (from the second iteration on: with its change since the previous iteration) on the fly to compute the J matrix
-        and, for HF and hybrid functionals, the exchange matrix K, by shell-quartet Rys quadrature (``rys=True``) or
-        the Obara-Saika scheme (``rys=False``); see ``Integrals.jk_4c2e``."""
+        and, for HF and hybrid functionals, the exchange matrix K, with the integral scheme ``scheme_4c2e``; see
+        ``Integrals.jk_4c2e``. On the GPU this is always the case (with the scheme 'md')."""
+
+        self.scheme_4c2e = None
+        """ Integral scheme of the four-center integrals (``isDF=False``). 'md': the batched McMurchie-Davidson kernels,
+        by far the fastest; 'rys': Rys quadrature; 'os': Obara-Saika recurrences. None (default): 'md', or 'os' with
+        ``rys=False``. The matrices of the three agree to the screening threshold. On the GPU 'md' stands for the device
+        kernels of ``Integrals.jk_4c2e_cupy``; the other two are evaluated on the CPU. """
 
         self.max_memory_4c2e = None
         """ Memory budget in GB for the stored four-center integrals (``isDF=False`` and ``direct_scf=False``, i.e.
@@ -597,11 +607,23 @@ class DFT:
         the beginning and stored in memory. J (and K) are rebuilt from the stored integrals in every iteration.
         2: Only the blocks that pass the Schwarz test are stored, and J (and K) are built from the change of the
         density matrix in every iteration.
-        Both support HF and hybrid functionals. The integrals are evaluated (Rys quadrature with ``rys=True``, the
-        Obara-Saika scheme with ``rys=False``), stored and contracted by ``Integrals.jk_4c2e``, and
+        Both support HF and hybrid functionals. The integrals are evaluated (with the scheme ``scheme_4c2e``), stored and
+        contracted by ``Integrals.jk_4c2e``, and
         ``threshold_4c2e`` controls the screening. A store larger than ``max_memory_4c2e`` is not built: the SCF
         then runs with ``direct_scf``.
         """
+
+        self.nlc = None
+        """ Nonlocal correlation (VV10, rVV10). None (default): the one that belongs to the functional, e.g. VV10 for
+        wB97X-V and wB97M-V, rVV10 for SCAN-RVV10. False leaves it out. A tuple ``(kernel, b, C)`` with the kernel
+        'vv10' or 'rvv10' adds that term to any other functional, e.g. ``dft.nlc = ('vv10', 5.9, 0.0093)``. """
+        self.nlc_grids_level = 1
+        """ Level of the grid of the nonlocal correlation, which has a grid of its own: its integrand is much smoother
+        than that of the semilocal functionals and its cost grows with the square of the number of points. Level 1 is
+        within about 3e-7 Hartree per atom of level 3 (see docs/range_separated_hybrids_and_vv10.md). """
+        self.nlc_grids = None
+        """ A `Grids` object for the nonlocal correlation instead of the one generated for `nlc_grids_level`. After
+        the SCF it holds the grid that was used. """
 
         # GPU acceleration
         self.use_gpu = use_gpu
@@ -610,7 +632,8 @@ class DFT:
         """ Whether to keep the atomic orbitals for XC evaluation in GPU memory or CPU memory. Only relevant if save_ao_values = True. """
         self.use_libxc = False
         """ Whether to use LibXC's version of XC functionals or PyFock implementations. 
-        The native set includes the global hybrids B3LYP (402, VWN-RPA as in LibXC/PySCF), B3LYP5 (475) and PBE0 (406).
+        The native set includes the global hybrids B3LYP (402, VWN-RPA as in LibXC/PySCF), B3LYP5 (475) and PBE0 (406),
+        and the range-separated hybrids CAM-B3LYP (433), wB97X (464), wB97X-V (466), wB97M-V (531) and others.
         For GPU calculations it is recommended to use PyFock 
         implementation as it avoids CPU-GPU transfers."""
         self.n_streams = 1
@@ -1384,7 +1407,7 @@ class DFT:
         durationXCpreprocessing = 0
         durationDF = 0
         durationK = 0
-        dmat_factor = None  # (nao, nocc) factor of dmat from the last diagonalization (RI-HF exchange)
+        dmat_factor = None  # (nao, nocc) factor of dmat from the last diagonalization (exact exchange, density on the grid)
         durationKS = 0
         durationSCF = 0
         durationgrids_prune_rho = 0
@@ -1482,6 +1505,9 @@ class DFT:
             #                 print('Meta-GGA functionals are currently supported only through pylibxc. Turning on pylibxc support.', flush=True)
             #                 import pylibxc
             if isinstance(xc, list) and all(isinstance(v, int) for v in xc):
+                if self.use_libxc and any(XC.is_pyfock_only(v) for v in xc):
+                    print('This functional is not part of LibXC: using the native implementation.', flush=True)
+                    self.use_libxc = False
                 native_ids = set(XC.get_implemented_ids())
                 missing = [v for v in xc if v not in native_ids]
                 if missing:
@@ -1496,7 +1522,12 @@ class DFT:
 
         # Fraction of exact (Hartree-Fock) exchange: 1 for HF, the hybrid coefficient for a
         # global hybrid functional (e.g. 0.2 for B3LYP, 0.25 for PBE0), 0 for pure functionals.
+        # The exchange matrix of a range-separated hybrid is exx_coef K[1/r] + exx_coef_lr K[erf(omega r)/r]:
+        # exx_coef is then the fraction at short range and exx_coef + exx_coef_lr the one at long range.
         exx_coef = 0.0
+        exx_coef_lr = 0.0
+        exx_omega = 0.0
+        nlc = None      # (kernel, b, C) of the nonlocal correlation
         if xc == 'HF':
             exx_coef = 1.0
         elif skala is not None:
@@ -1509,20 +1540,23 @@ class DFT:
             if not (isinstance(xc, list) and len(xc) in (1, 2) and all(isinstance(v, int) for v in xc)):
                 raise ValueError(f'Cannot interpret the functional specification {xc!r}: expected a name, '
                                  'one xc functional ID, or an [exchange, correlation] pair of IDs.')
-            if self.use_libxc:
-                for fid in xc:
-                    fn = pylibxc.LibXCFunctional(fid, 'unpolarized')
-                    if getattr(fn, '_have_cam', 0):
-                        raise NotImplementedError('Range-separated hybrid functionals are not supported (only global hybrids).')
-                    if fn.get_family() in (32, 64, 128):  # HYB_GGA, HYB_MGGA, HYB_LDA
-                        exx_coef += fn.get_hyb_exx_coef()
-            else:
-                exx_coef = sum(XC.get_exx_coefficient(fid) for fid in xc)
+            exx_short, exx_long, exx_omega = XC.get_exact_exchange(xc, self.use_libxc)
+            exx_coef = exx_short
+            exx_coef_lr = exx_long - exx_short if exx_omega > 0 else 0.0
+            nlc = XC.get_nonlocal_correlation(xc, self.use_libxc)
+        if self.nlc is not None:
+            if self.nlc is not False and (xc == 'HF' or skala is not None):
+                raise ValueError('The nonlocal correlation (nlc) can only be added to a semilocal or hybrid functional.')
+            nlc = None if self.nlc is False else (str(self.nlc[0]).lower(), float(self.nlc[1]), float(self.nlc[2]))
+        has_exx = exx_coef != 0 or exx_coef_lr != 0
         self.exx_coef = exx_coef
+        self.exx_coef_lr = exx_coef_lr
+        self.exx_omega = exx_omega
+        self.nlc_parameters = nlc
         if isDF and self.auxbasis is getattr(self, '_default_auxbasis', None):
             # The default auxiliary basis follows the functional, which may have been set after the
             # object was created: J+K fitting when exact exchange is density-fitted too.
-            auxbasis_name = 'def2-universal-jkfit' if exx_coef > 0 else 'def2-universal-jfit'
+            auxbasis_name = 'def2-universal-jkfit' if has_exx else 'def2-universal-jfit'
             if auxbasis_name != self._default_auxbasis_name:
                 self.auxbasis = Basis(mol, {'all': Basis.load(mol=mol, basis_name=auxbasis_name)})
                 self._default_auxbasis = self.auxbasis
@@ -1545,7 +1579,7 @@ class DFT:
             print('ERROR: RI exact exchange (HF and hybrid functionals) on the GPU is implemented for DF_algo=11 (and the default 12, which falls back to 11) only!')
             print('!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!')
             exit()
-        if xc != 'HF' and skala is None and (exx_coef > 0 or len(xc) == 1):
+        if xc != 'HF' and skala is None and (has_exx or len(xc) == 1):
             # The semilocal part of a hybrid (or any single xc functional ID) is a sum of components:
             # supported by the functional-list drivers eval_xc_2 and eval_xc_3 (CPU) and eval_xc_3_cupy and
             # eval_xc_4_cupy (GPU).
@@ -1613,7 +1647,7 @@ class DFT:
                     dynamic_precision = False
                 # What the precision switch applies to: the XC term and, for HF and hybrids, the RI-K exchange
                 # contraction (Integrals.df_algo11_exchange_cupy; the stored rows stay in double precision).
-                dyn_terms = ('the XC term' if exx_coef == 0 else
+                dyn_terms = ('the XC term' if not has_exx else
                              ('the RI-K exchange matrix' if xc == 'HF' else 'the XC term and the RI-K exchange matrix'))
                 if dynamic_precision:
                     print('\n\nWill use dynamic precision (the default for GPU runs; set dynamic_precision=False to disable).')
@@ -1813,22 +1847,37 @@ class DFT:
             print("\n\nUser requested to use Obara-Saika Algorithm for the evaluation of ERIs")
 
         if not isDF: # 4c2e ERI case
-            # J and, for HF and hybrid functionals, K from shell-quartet integrals (Integrals.jk_4c2e) by
-            # Rys quadrature or the Obara-Saika scheme: evaluated in every iteration (direct_scf) or stored
-            # once (coul_algo=1: every unique block, coul_algo=2: the Schwarz-significant blocks).
+            # J and, for HF and hybrid functionals, K from shell-quartet integrals (Integrals.jk_4c2e):
+            # evaluated in every iteration (direct_scf) or stored once (coul_algo=1: every unique block,
+            # coul_algo=2: the Schwarz-significant blocks).
             start_4c2e = timer()
             threshold_4c2e = self.threshold_4c2e
+            scheme_4c2e = self.scheme_4c2e or ('md' if rys else 'os')
             print('\n\nShell pairs and Schwarz factors of the four-center integrals (' +
-                  ('Rys quadrature' if rys else 'Obara-Saika scheme') + ')...', flush=True)
+                  {'md': 'McMurchie-Davidson scheme', 'rys': 'Rys quadrature', 'os': 'Obara-Saika scheme'}[scheme_4c2e] +
+                  ')...', flush=True)
             startSchwarz = timer()
-            jk_plan = Integrals.jk_4c2e.build_plan(basis, threshold=threshold_4c2e, scheme='rys' if rys else 'os')
+            # The batched scheme evaluates the whole exchange operator of a range-separated hybrid at once.
+            combined_exchange = scheme_4c2e == 'md' and exx_coef_lr != 0
+            jk_plan = Integrals.jk_4c2e.build_plan(basis, threshold=threshold_4c2e, scheme=scheme_4c2e,
+                                                   exchange=(exx_coef, exx_coef_lr, exx_omega) if combined_exchange else None)
+            jk_plan_lr = None
+            if exx_coef_lr != 0 and not combined_exchange:
+                # the long-range operator erf(omega r)/r has shell pairs and Schwarz factors of its own
+                jk_plan_lr = Integrals.jk_4c2e.build_plan(basis, threshold=threshold_4c2e, scheme=scheme_4c2e, omega=exx_omega)
+            jk_plans = [plan4 for plan4 in (jk_plan, jk_plan_lr) if plan4 is not None]
+            # On the GPU the integrals are evaluated in every iteration and need no store.
+            device_4c2e = self.use_gpu and scheme_4c2e == 'md'
             durationSchwarz = timer() - startSchwarz
             print(f'{jk_plan.npairs} of {jk_plan.npairs_total} shell pairs kept, screening threshold {threshold_4c2e:.1e}; '
                   f'time taken: {durationSchwarz:.2f} seconds.', flush=True)
+            if device_4c2e:
+                direct_scf = True
+                print('The four-center integrals are evaluated on the GPU in every iteration.', flush=True)
             if not direct_scf:
                 dense_4c2e = (coul_algo == 1)
-                store_gb = Integrals.jk_4c2e.store_size_gb(jk_plan, dense=dense_4c2e,
-                                                            threshold_store=0.1 * threshold_4c2e)
+                store_gb = sum(Integrals.jk_4c2e.store_size_gb(plan4, dense=dense_4c2e, threshold_store=0.1 * threshold_4c2e)
+                               for plan4 in jk_plans)
                 if self.max_memory_4c2e is None:
                     available_gb = psutil.virtual_memory().available / 1e9
                     budget_gb = 0.8 * available_gb
@@ -1845,7 +1894,26 @@ class DFT:
                 else:
                     print('\nCalculating and storing ' + ('every unique' if dense_4c2e else 'the Schwarz-significant') +
                           f' four-center integral block: {store_gb:.3f} GB of memory.', flush=True)
-                    Integrals.jk_4c2e.store_integrals(jk_plan, dense=dense_4c2e, threshold_store=0.1 * threshold_4c2e)
+                    for plan4 in jk_plans:
+                        Integrals.jk_4c2e.store_integrals(plan4, dense=dense_4c2e, threshold_store=0.1 * threshold_4c2e)
+
+            def four_center_jk(density):
+                # The Coulomb matrix and, for HF and hybrid functionals, the exchange matrix with its coefficients
+                if device_4c2e:
+                    build = Integrals.jk_4c2e_cupy.direct_jk_cupy
+                else:
+                    build = Integrals.jk_4c2e.direct_jk if direct_scf else Integrals.jk_4c2e.stored_jk
+                if combined_exchange:
+                    return build(jk_plan, density, with_k=True)
+                if exx_coef != 0:
+                    Jmat, Kmat = build(jk_plan, density, with_k=True)
+                    Kmat *= exx_coef
+                else:
+                    Jmat, Kmat = build(jk_plan, density, with_k=False), 0.0
+                if exx_coef_lr != 0:
+                    Kmat = Kmat + exx_coef_lr * build(jk_plan_lr, density, with_k='only')
+                return Jmat, Kmat
+
             durationCoulomb = timer() - start_4c2e
             if not direct_scf:
                 print('Time taken for 4c2e integral evaluation (including Schwarz Screening): '+str(round(durationCoulomb, 2))+' seconds.\n', flush=True)
@@ -1860,6 +1928,23 @@ class DFT:
                 V = V_temp
             if cholesky:
                 durationDF += durationDF_cholesky
+            exchange_lr = None
+            if exx_coef_lr != 0:
+                start_lr = timer()
+                exchange_lr = long_range_exchange_rows(self, basis, auxbasis, exx_omega, sqrt_ints4c2e_diag, threshold_schwarz,
+                                                       strict_schwarz)
+                durationCoulomb += timer() - start_lr
+
+            def fitted_k(density, factor):
+                # The exchange matrix of HF and hybrid functionals by density fitting, with its coefficients
+                dtype_k = precision_XC if self.use_gpu else None
+                Kmat = 0.0
+                if exx_coef != 0:
+                    Kmat = exx_coef * Kmat_from_density_fitting(density, DF_algo, df_coeff0, Qpq, ints3c2e, ints2c2e,
+                                                                dmat_factor=factor, dtype=dtype_k)
+                if exx_coef_lr != 0:
+                    Kmat = Kmat + exx_coef_lr * Kmat_from_rows(exchange_lr, density, dmat_factor=factor, dtype=dtype_k)
+                return Kmat
 
             
             
@@ -1867,6 +1952,7 @@ class DFT:
         
         scf_converged = False
         durationgrids = 0
+        nonlocal_term = None
         if xc!='HF':
             print('\n\n------------------------------------------------------', flush=True)
             print('Numerical Integration for XC Term')
@@ -2100,6 +2186,39 @@ class DFT:
                     durationAO_values = timer() - startAO_values
                     print('Time taken '+str(round(durationAO_values, 2))+' seconds.\n', flush=True)
             
+            if nlc is not None:
+                # The nonlocal correlation has a (coarser) grid of its own.
+                startXCpreprocessing = timer()
+                print('\nGrid of the nonlocal correlation...', flush=True)
+                if self.nlc_grids is None or (self.nlc_grids is getattr(self, '_default_nlc_grids', None)
+                                              and self._default_nlc_grids_level != self.nlc_grids_level):
+                    print('Grids level: ', self.nlc_grids_level)
+                    nlc_grids = Grids(mol, level=self.nlc_grids_level, ncores=ncores, scheme='treutler', use_gpu=self.use_gpu)
+                    keep = self.grid_pruning_mask(nlc_grids, basis, dmat if dmat_grid_pruning is None else dmat_grid_pruning,
+                                                  cp_stream=streams[0] if self.use_gpu else None)
+                    nlc_grids.prune_by_mask(keep)
+                    self.nlc_grids = self._default_nlc_grids = nlc_grids
+                    self._default_nlc_grids_level = self.nlc_grids_level
+                print('No. of grid points of the nonlocal correlation: ', self.nlc_grids.coords.shape[0], flush=True)
+                # a coarser grid for the iterations of the SCF, unless the grid is itself that small
+                coarse_grids = Grids(mol, level=0, ncores=ncores, scheme='treutler', use_gpu=self.use_gpu)
+                keep = self.grid_pruning_mask(coarse_grids, basis, dmat if dmat_grid_pruning is None else dmat_grid_pruning,
+                                              cp_stream=streams[0] if self.use_gpu else None)
+                coarse_grids.prune_by_mask(keep)
+                nonlocal_term = None
+                for nonlocal_grids in (coarse_grids, self.nlc_grids):
+                    if nonlocal_grids is coarse_grids and 2*coarse_grids.coords.shape[0] > self.nlc_grids.coords.shape[0]:
+                        continue
+                    if self.use_gpu:
+                        nonlocal_term = Integrals.NonlocalCorrelationGPU(basis, nonlocal_grids.coords, nonlocal_grids.weights, *nlc,
+                                                                         ncores=ncores, coarse=nonlocal_term, cp_stream=streams[0])
+                    else:
+                        nonlocal_term = Integrals.NonlocalCorrelation(basis, nonlocal_grids.coords, nonlocal_grids.weights, *nlc,
+                                                                      ncores=ncores, coarse=nonlocal_term)
+                self.nonlocal_term = nonlocal_term
+                print('done!', flush=True)
+                durationXCpreprocessing += timer() - startXCpreprocessing
+
             if self.use_gpu:
                 grids.coords = cp.asarray(grids.coords, dtype=cp.float64)
                 grids.weights = cp.asarray(grids.weights, dtype=cp.float64)
@@ -2138,8 +2257,18 @@ class DFT:
             else:
                 for fid in funcid:
                     print(XC.get_functional_citation(fid))
-            if exx_coef > 0:
+            if exx_coef_lr != 0:
+                print(f'\nRange-separated hybrid functional: exact exchange is added to the semilocal part, {exx_coef:.4f} of it at short '
+                      f'range and {exx_coef + exx_coef_lr:.4f} at long range (omega = {exx_omega:.4f} 1/bohr).', flush=True)
+            elif exx_coef > 0:
                 print(f'\nGlobal hybrid functional: {exx_coef:.4f} of exact (RI) exchange is added to the semilocal part.', flush=True)
+            if nlc is not None:
+                print(f"\nNonlocal correlation: {'rVV10' if nlc[0] == 'rvv10' else 'VV10'} with b = {nlc[1]:.4f}, C = {nlc[2]:.4f}.", flush=True)
+                print(XC.nonlocal_correlation_citation(nlc[0]), flush=True)
+            if skala is None:
+                dispersion_note = XC.empirical_dispersion_note(funcid)
+                if dispersion_note and dispersion_method is None:
+                    print('\n' + dispersion_note, flush=True)
             print('------------------------------------------------------\n', flush=True)
             print('\n\n', flush=True)
         #-------XC Stuff end----------------------
@@ -2156,6 +2285,8 @@ class DFT:
         Ecoul_temp = 0.0
 
         durationxc = 0
+        durationnlc = 0
+        energy_change = float('inf')
 
         startKS = timer()
         if self.sao:
@@ -2205,21 +2336,14 @@ class DFT:
                     # (direct_scf) or from the stored integrals (coul_algo 1 and 2).
                     if direct_scf:
                         print('\nCalculating four centered two electron integrals (ERIs)...\n\n', flush=True)
-                        JK = Integrals.jk_4c2e.direct_jk(jk_plan, dmat, with_k=exx_coef > 0)
-                    else:
-                        JK = Integrals.jk_4c2e.stored_jk(jk_plan, dmat, with_k=exx_coef > 0)
-                    if exx_coef > 0:
-                        J, K = JK
-                    else:
-                        J = JK
+                    J, K = four_center_jk(dmat)
                     durationCoulomb += timer() - start_4c2e
                     print('Cumulative time taken to evaluate Coulomb matrix: '+str(round(durationCoulomb, 2))+' seconds.\n', flush=True)
                 else:
                     J, durationDF, durationDF_coeff, durationDF_gamma, durationDF_Jtri, Ecoul_temp = Jmat_from_density_fitting(dmat, DF_algo, cholesky, cho_decomp_ints2c2e, df_coeff0, Qpq, ints3c2e, ints2c2e, indices_dmat_tri, indices_dmat_tri_2, indicesA, indicesB, indicesC, offsets_3c2e, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold_schwarz, strict_schwarz, basis, auxbasis, self.use_gpu, self.keep_ints3c2e_in_gpu, durationDF_gamma, ncores, durationDF_coeff, durationDF_Jtri, durationDF)
-                    if exx_coef > 0:
+                    if has_exx:
                         startK = timer()
-                        K = Kmat_from_density_fitting(dmat_cp if self.use_gpu else dmat, DF_algo, df_coeff0, Qpq, ints3c2e, ints2c2e,
-                                                      dmat_factor=dmat_factor, dtype=(precision_XC if self.use_gpu else None))
+                        K = fitted_k(dmat_cp if self.use_gpu else dmat, dmat_factor)
                         durationK += timer() - startK
 
 
@@ -2235,37 +2359,28 @@ class DFT:
                         # density-weighted screening skips more and more blocks as the SCF converges.
                         if direct_scf:
                             print('\nCalculating four centered two electron integrals (ERIs)...\n\n', flush=True)
-                            JK = Integrals.jk_4c2e.direct_jk(jk_plan, dmat_diff, with_k=exx_coef > 0)
-                        else:
-                            JK = Integrals.jk_4c2e.stored_jk(jk_plan, dmat_diff, with_k=exx_coef > 0)
+                        J_diff, K_diff = four_center_jk(dmat_diff)
                         # the four-center J and K are built on the host; on a GPU run the accumulated
                         # matrices already live on the device (see below)
                         to_dev = cp.asarray if self.use_gpu else (lambda a: a)
-                        if exx_coef > 0:
-                            J += to_dev(JK[0])
-                            K += to_dev(JK[1])
-                        else:
-                            J += to_dev(JK)
+                        J += to_dev(J_diff)
+                        if has_exx:
+                            K += to_dev(K_diff)
                     else: # coul_algo==1: rebuilt from the complete set of stored integrals
-                        JK = Integrals.jk_4c2e.stored_jk(jk_plan, dmat, with_k=exx_coef > 0)
-                        if exx_coef > 0:
-                            J, K = JK
-                        else:
-                            J = JK
+                        J, K = four_center_jk(dmat)
                     durationCoulomb += timer() - start_4c2e
                     print('Cumulative time taken to evaluate Coulomb matrix difference: '+str(round(durationCoulomb, 2))+' seconds.\n', flush=True)
                         
                 else:
                     J, durationDF, durationDF_coeff, durationDF_gamma, durationDF_Jtri, Ecoul_temp = Jmat_from_density_fitting(dmat, DF_algo, cholesky, cho_decomp_ints2c2e, df_coeff0, Qpq, ints3c2e, ints2c2e, indices_dmat_tri, indices_dmat_tri_2, indicesA, indicesB, indicesC, offsets_3c2e, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold_schwarz, strict_schwarz, basis, auxbasis, self.use_gpu, self.keep_ints3c2e_in_gpu, durationDF_gamma, ncores, durationDF_coeff, durationDF_Jtri, durationDF)
-                    if exx_coef > 0:
+                    if has_exx:
                         startK = timer()
-                        K = Kmat_from_density_fitting(dmat_cp if self.use_gpu else dmat, DF_algo, df_coeff0, Qpq, ints3c2e, ints2c2e,
-                                                      dmat_factor=dmat_factor, dtype=(precision_XC if self.use_gpu else None))
+                        K = fitted_k(dmat_cp if self.use_gpu else dmat, dmat_factor)
                         durationK += timer() - startK
                 # J += J_diff
             if self.use_gpu:
                 J = cp.asarray(J, dtype=cp.float64)
-                if exx_coef > 0 and not isDF:
+                if has_exx and not isDF:
                     K = cp.asarray(K, dtype=cp.float64)    # the four-center K comes from the host
                 streams[0].synchronize()
                 cp.cuda.Stream.null.synchronize()
@@ -2311,11 +2426,8 @@ class DFT:
                     elif XC_algo==3:
                         # Default for CPUs: compact leaves of the grid, one Numba parallel region (see Integrals.eval_xc_3)
                         Exc, Vxc = Integrals.eval_xc_3(basis, dmat, grids.weights, grids.coords, funcid, self.use_libxc, ncores=ncores,
-                                                       list_ao_values=list_ao_values, plan=xc_plan, debug=debug)
+                                                       list_ao_values=list_ao_values, plan=xc_plan, debug=debug, density_factor=dmat_factor)
                 else: # GPU
-                    if self.use_libxc:
-                        funcx = pylibxc.LibXCFunctional(funcid[0], "unpolarized")
-                        funcc = pylibxc.LibXCFunctional(funcid[1], "unpolarized")
                     if XC_algo==1:
                         Exc, Vxc = Integrals.eval_xc_1_cupy(basis, dmat_cp, grids.weights, grids.coords, funcid, blocksize=blocksize, debug=debug, \
                                                     list_nonzero_indices=list_nonzero_indices, count_nonzero_indices=count_nonzero_indices, \
@@ -2344,6 +2456,13 @@ class DFT:
 
                 durationxc = durationxc + timer() - startxc
 
+                if nonlocal_term is not None:
+                    startnlc = timer()
+                    Enlc, Vnlc = nonlocal_term.scf_energy_and_potential(dmat_cp if self.use_gpu else dmat, energy_change, 0.01*conv_crit)
+                    Vxc = Vxc + Vnlc
+                    del Vnlc
+                    durationnlc += timer() - startnlc
+
             
             dmat_old = dmat # This is in CAO basis
 
@@ -2355,8 +2474,8 @@ class DFT:
                     Eecp = contract('ij,ji->', dmat_cp, V_ecp)
                 Ekin = contract('ij,ji->', dmat_cp, T)
                 Ecoul = contract('ij,ji->', dmat_cp, J)*0.5
-                if exx_coef > 0:
-                    Eexchange = -exx_coef*contract('ij,ji->', dmat_cp, K)*0.25
+                if has_exx:
+                    Eexchange = -contract('ij,ji->', dmat_cp, K)*0.25    # K contains the coefficients
             else:
                 with threadpool_limits(limits=ncores, user_api='blas'):
                     # print('Energy contractions', controller.info())
@@ -2366,21 +2485,24 @@ class DFT:
                         Eecp = contract('ij,ji->', dmat, V_ecp)
                     Ekin = contract('ij,ji->', dmat, T)
                     Ecoul = contract('ij,ji->', dmat, J)*0.5
-                    if exx_coef > 0:
-                        Eexchange = -exx_coef*contract('ij,ji->', dmat, K)*0.25
+                    if has_exx:
+                        Eexchange = -contract('ij,ji->', dmat, K)*0.25    # K contains the coefficients
             if isDF and (DF_algo in (6, 10, 11, 12)):
                 Ecoul = Ecoul*2 - 0.5*Ecoul_temp # This is the correct formula for Coulomb energy with DF
             
             Etot_new = Enuc + Eecp + Ekin + Enn + Ecoul
             if xc!='HF':
                 Etot_new = Etot_new + Exc
-            if exx_coef > 0:
+                if nonlocal_term is not None:
+                    Etot_new = Etot_new + Enlc
+            if has_exx:
                 Etot_new = Etot_new + Eexchange
             self.scf_energies.append(Etot_new)
             self.Total_energy = Etot_new
             if xc!='HF':
                 self.XC_energy = Exc
-            if exx_coef > 0:
+                self.NLC_energy = Enlc if nonlocal_term is not None else 0.0
+            if has_exx:
                 self.Exx_energy = Eexchange
             self.Kinetic_energy = Ekin
             self.Nuclear_repulsion_energy = Enn
@@ -2402,7 +2524,9 @@ class DFT:
             print(f"{'Coulomb Energy':<{label_w}}{num_fmt.format(Ecoul)}")
             if xc!='HF':
                 print(f"{'Exchange-Correlation Energy':<{label_w}}{num_fmt.format(Exc)}")
-                if exx_coef > 0:
+                if nonlocal_term is not None:
+                    print(f"{'Nonlocal Correlation Energy':<{label_w}}{num_fmt.format(Enlc)}")
+                if has_exx:
                     print(f"{'Exact Exchange Energy':<{label_w}}{num_fmt.format(Eexchange)}")
             else:
                 print(f"{'Exchange Energy':<{label_w}}{num_fmt.format(Eexchange)}")
@@ -2431,6 +2555,7 @@ class DFT:
                 print('-------------------------------------\n\n', flush=True)
                 break
 
+            energy_change = abs(Etot_new-Etot)
             Etot = Etot_new
             itr = itr + 1
             
@@ -2444,8 +2569,8 @@ class DFT:
                 KS = H + J
                 if xc!='HF':
                     KS = KS + Vxc
-                if exx_coef > 0:
-                    KS = KS - 0.5*exx_coef*K
+                if has_exx:
+                    KS = KS - 0.5*K
                 if self.sao:
                     # The following gets rid of the extra information in the CAO basis KS matrix by going to SAO and then back to CAO.
                     # This way even though the matrix dimensions would be that of CAO but the information would be the same as SAO
@@ -2497,7 +2622,7 @@ class DFT:
                     dmat = cp.asnumpy(dmat)
                     streams[0].synchronize()
                     cp.cuda.Stream.null.synchronize()
-                    if exx_coef > 0 and isDF:
+                    if has_exx and isDF:
                         # Low-rank factor of the new density (dmat = factor @ factor.T, CAO basis) for the RI-K exchange
                         occ_idx = mo_occ > 0
                         dmat_factor = eigvectors[:, occ_idx] * cp.sqrt(mo_occ[occ_idx])
@@ -2522,8 +2647,9 @@ class DFT:
                             eigvalues, eigvectors = self.solve(KS, S, orthogonalize=orthogonalize, x=x_ortho)
                     mo_occ = self.getOcc(mol, eigvalues, eigvectors)
                     dmat = self.gen_dm(eigvectors, mo_occ)
-                    if exx_coef > 0 and isDF:
+                    if (has_exx and isDF) or XC_algo == 3:
                         # Low-rank factor of the new density (dmat = factor @ factor.T, CAO basis) for the RI-HF exchange
+                        # and for the density on the grid
                         occ_idx = mo_occ > 0
                         dmat_factor = eigvectors[:, occ_idx] * np.sqrt(mo_occ[occ_idx])
                         if self.sao:
@@ -2619,7 +2745,7 @@ class DFT:
                 print('    DF (Jtri)                          ', round(durationDF_Jtri, 2), flush=True)
                 if cholesky:
                     print('    DF (Cholesky)                      ', round(durationDF_cholesky, 2), flush=True)
-        if isDF and exx_coef > 0:
+        if isDF and has_exx:
             print('Exchange matrix (RI-K)                 ', round(durationK, 2), flush=True)
         print('DIIS                                   ', round(durationDIIS, 2), flush=True)
         print('KS matrix diagonalization              ', round(durationKS, 2), flush=True)
@@ -2630,8 +2756,12 @@ class DFT:
             print('Coulomb Integrals (4c2e)               ', round(durationCoulomb-durationSchwarz, 2), flush=True)
         print('Grids construction                     ', round(durationgrids, 2), flush=True)
         print('Exchange-Correlation Term              ', round(durationxc, 2), flush=True)
+        if nonlocal_term is not None:
+            print('Nonlocal Correlation                   ', round(durationnlc, 2), flush=True)
+            print('    on the full grid in                ', nonlocal_term.evaluations, 'of', self.niter, 'iterations', flush=True)
+            nonlocal_term.forget()
         totalTime = round(durationXCpreprocessing + durationAO_values + duration1e + durationCoulomb - durationDF_cholesky + \
-            durationgrids + durationxc + durationDF + durationK + durationKS + durationDIIS + durationgrids_prune_rho, 2)
+            durationgrids + durationxc + durationnlc + durationDF + durationK + durationKS + durationDIIS + durationgrids_prune_rho, 2)
         print('Misc.                                  ', round(durationSCF - totalTime, 2), flush=True)
         print('Complete SCF                           ', round(durationSCF, 2), flush=True)
 

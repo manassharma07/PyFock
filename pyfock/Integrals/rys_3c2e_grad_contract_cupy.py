@@ -32,6 +32,7 @@ try:
 except Exception:                                  # pragma: no cover - CPU-only install
     cp = None
 
+from .rys_attenuation_cuda import attenuate, attenuation_theta
 from .rys_helpers_cuda import Recur_3c2e, Roots, DATA_X, DATA_W
 from .rys_3c2e_symm import _pack_basis
 from .cuda_stream import gradient_stream
@@ -554,7 +555,7 @@ def _get_rows_kernel(g_rows, g_cols, nroots_max):
                 aux_bfs_coords, aux_bfs_contr_prim_norms, aux_bfs_lmn, aux_bfs_nprim,
                 aux_bfs_coeffs, aux_bfs_prim_norms, aux_bfs_expnts,
                 aux_shell_l, aux_shell_bfs_offset, aux_bfs_nbfshell, aux_bfs_atoms,
-                weights, row_of, col0, DATA_X_, DATA_W_, pp_off, pp_branch, ff, grad_partial):
+                weights, row_of, col0, omega2, DATA_X_, DATA_W_, pp_off, pp_branch, ff, grad_partial):
         comb = cuda.const.array_like(_COMB)
 
         itask = cuda.grid(1)
@@ -652,7 +653,10 @@ def _get_rows_kernel(g_rows, g_cols, nroots_max):
                     x = rho * pqsq
                     gamma_pq_sqrt = math.sqrt(gamma_p * gamma_q)
 
-                    Roots(nroots, x, DATA_X_, DATA_W_, roots, weights_r)
+                    theta = attenuation_theta(rho, omega2)
+                    Roots(nroots, theta * x, DATA_X_, DATA_W_, roots, weights_r)
+                    if omega2 > 0.0:
+                        attenuate(nroots, theta, roots, weights_r)
 
                     rys_prefactor = 2.0 * math.sqrt(rho / pi)
                     for iroot in range(nroots):
@@ -849,9 +853,11 @@ class RowsGradContext:
         ``far_field=False`` (exchange contracts the integrals themselves).
     cp_stream : cupy.cuda.Stream or None
         Stream of all device work (default: the shared gradient stream).
+    omega : float
+        Differentiate the integrals of ``erf(omega r) / r`` (0: the Coulomb operator).
     """
 
-    def __init__(self, basis, auxbasis, plan, cp_stream=None):
+    def __init__(self, basis, auxbasis, plan, cp_stream=None, omega=0.0):
         if cp is None:
             raise RuntimeError('CuPy is required for RowsGradContext.')
         if plan.far_field and plan.n_entries:
@@ -896,6 +902,7 @@ class RowsGradContext:
         ff_mask = np.ascontiguousarray(
             np.vstack([plan.ff_eff, np.ones((1, plan.ff_eff.shape[1]), dtype=np.bool_)]))
         self.threshold = float(plan.threshold)
+        self.omega2 = float(omega) ** 2
         sig_mask = np.zeros(self.n_ab, dtype=np.bool_)
         sig_mask[plan.sig] = True
         # A triplet with all three centers on one atom has zero total derivative.
@@ -1008,7 +1015,7 @@ class RowsGradContext:
                     nb['aux_bfs_nprim'], nb['aux_bfs_coeffs'], nb['aux_bfs_prim_norms'],
                     nb['aux_bfs_expnts'], nb['aux_shell_l'], nb['aux_shell_bfs_offset'],
                     nb['aux_bfs_nbfshell'], nb['aux_bfs_atoms'],
-                    weights_nb, row_of_nb, c0, nb['DATA_X'], nb['DATA_W'],
+                    weights_nb, row_of_nb, c0, self.omega2, nb['DATA_X'], nb['DATA_W'],
                     nb['pp_off'], nb['pp_branch'], nb['ff'], self.nb_grad_partial)
 
     def gradient(self):

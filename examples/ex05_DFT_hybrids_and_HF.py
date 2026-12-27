@@ -2,11 +2,12 @@
 #
 # The exact exchange of B3LYP, PBE0 and Hartree-Fock is fitted like the Coulomb term. That needs an
 # auxiliary basis set made for exchange as well: def2-universal-jkfit (the J-fitting sets are too small).
-# Hartree-Fock without density fitting is in ex07.
+# Hartree-Fock without density fitting is in ex07, range-separated hybrids such as CAM-B3LYP and wB97M-V in ex43.
 from pyfock import Basis, DFT, Mol
 
 xc = 'B3LYP'
 # xc = 'PBE0'
+# xc = 'SCAN0'
 # xc = 'HF'
 
 basis_name = 'def2-SVP'

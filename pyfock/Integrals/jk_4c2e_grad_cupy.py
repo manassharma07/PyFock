@@ -44,6 +44,7 @@ except Exception:                                  # pragma: no cover - CPU-only
     cp = None
 
 from .jk_4c2e import MAX_ROOTS, PRIM_FACTOR, TWO_PI_52, _shell_dmax
+from .rys_attenuation_cuda import attenuate, attenuation_theta
 from .rys_helpers_cuda import Roots, DATA_X, DATA_W
 from .cuda_stream import gradient_stream
 
@@ -88,7 +89,7 @@ def _get_kernel(lmax):
         return acc
 
     @cuda.jit(fastmath=True, cache=False)
-    def _kernel(tasks, npair, exx, threshold, pair_sh, pair_pp0, pair_ppn, pair_ab,
+    def _kernel(tasks, npair, cj, exx, omega2, threshold, pair_sh, pair_pp0, pair_ppn, pair_ab,
                 pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, pp_a,
                 sh_l, sh_off, sh_nbf, sh_cen, sh_atom, bfs_lmn, comp_scale, dmat, dsh,
                 DATA_X_, DATA_W_, grad_partial):
@@ -127,7 +128,7 @@ def _get_kernel(lmax):
             s *= 0.5
         if i == j:
             s *= 0.5
-        dm = max(4.0 * dsh[X, Y] * dsh[Z, W], exx * (dsh[X, Z] * dsh[Y, W] + dsh[X, W] * dsh[Y, Z]))
+        dm = max(4.0 * cj * dsh[X, Y] * dsh[Z, W], abs(exx) * (dsh[X, Z] * dsh[Y, W] + dsh[X, W] * dsh[Y, Z]))
         thr_prim = PRIM_FACTOR * threshold / dm
         lbra = lx + ly + 1              # bra order, one above the quartet for the X and Y derivatives
         lket = lz + lw + 1 if needz else lz + lw
@@ -206,8 +207,12 @@ def _get_kernel(lmax):
                 pqx = px - qx
                 pqy = py - qy
                 pqz = pz - qz
-                Roots(nroots, p * q * inv_pq * (pqx * pqx + pqy * pqy + pqz * pqz), DATA_X_, DATA_W_,
+                rho = p * q * inv_pq
+                theta = attenuation_theta(rho, omega2)
+                Roots(nroots, theta * rho * (pqx * pqx + pqy * pqy + pqz * pqz), DATA_X_, DATA_W_,
                       roots, weights)
+                if omega2 > 0.0:
+                    attenuate(nroots, theta, roots, weights)
                 pref = TWO_PI_52 / (p * q * math.sqrt(pq)) * ca * pp_c[b]
                 two_gamma = 2.0 * pp_a[b]
                 qcx = qx - Zx
@@ -272,7 +277,7 @@ def _get_kernel(lmax):
                             by_ = bfs_lmn[iy, 1]
                             bz_ = bfs_lmn[iy, 2]
                             sxy = s * comp_scale[ix] * comp_scale[iy]
-                            dxy4 = 4.0 * dmat[ix, iy]
+                            dxy4 = 4.0 * cj * dmat[ix, iy]
                             for z in range(nZ):
                                 iz = z0 + z
                                 cx_ = bfs_lmn[iz, 0]
@@ -358,7 +363,7 @@ def _get_kernel(lmax):
 
 
 @cuda.jit(cache=True)
-def _quartet_tasks(offsets, lo, npair, Q, pair_sh, pair_ppn, sh_l, sh_atom, dsh, exx, threshold, tasks, keys):
+def _quartet_tasks(offsets, lo, npair, Q, pair_sh, pair_ppn, sh_l, sh_atom, dsh, cj, exx, threshold, tasks, keys):
     """
     Candidate ``k`` of a chunk of bra pairs ``lo, lo + 1, ...`` (``offsets``: running count of their
     ket ranges ``j = i, i + 1, ...``) is the quartet ``(i, j)``; screen it.  ``tasks[k]`` is ``-1``
@@ -388,7 +393,7 @@ def _quartet_tasks(offsets, lo, npair, Q, pair_sh, pair_ppn, sh_l, sh_atom, dsh,
     Z = pair_sh[j, 0]
     W = pair_sh[j, 1]
     qq = Q[i] * Q[j]
-    dm = max(4.0 * dsh[X, Y] * dsh[Z, W], exx * (dsh[X, Z] * dsh[Y, W] + dsh[X, W] * dsh[Y, Z]))
+    dm = max(4.0 * cj * dsh[X, Y] * dsh[Z, W], abs(exx) * (dsh[X, Z] * dsh[Y, W] + dsh[X, W] * dsh[Y, Z]))
     if qq * dm < threshold:
         return
     aX = sh_atom[X]
@@ -407,18 +412,21 @@ def _quartet_tasks(offsets, lo, npair, Q, pair_sh, pair_ppn, sh_l, sh_atom, dsh,
                    * 1048576 + nprim)
 
 
-def grad_4c2e_cupy(plan, dmat, exx_coef=0.0, threshold=None, cp_stream=None):
+def grad_4c2e_cupy(plan, dmat, exx_coef=0.0, threshold=None, cp_stream=None, coulomb_coef=1.0):
     """
     GPU counterpart of :func:`pyfock.Integrals.jk_4c2e_grad.grad_4c2e`: ``sum_abcd Gamma_abcd
-    d(ab|cd)/dR`` for the two-electron energy ``1/2 sum D_ab D_cd (ab|cd) - exx_coef/4 sum D_ac D_bd
-    (ab|cd)`` of a symmetric density matrix ``dmat`` (Cartesian AO basis, NumPy or CuPy), with the
-    shell pairs and screening of a :func:`~pyfock.Integrals.jk_4c2e.build_plan` plan (either scheme:
-    the derivatives always use Rys quadrature).  ``threshold`` defaults to the plan's.
+    d(ab|cd)/dR`` for the two-electron energy ``coulomb_coef/2 sum D_ab D_cd (ab|cd) - exx_coef/4 sum
+    D_ac D_bd (ab|cd)`` of a symmetric density matrix ``dmat`` (Cartesian AO basis, NumPy or CuPy), with the
+    shell pairs and screening of a :func:`~pyfock.Integrals.jk_4c2e.build_plan` plan with ``scheme`` ``'rys'`` or
+    ``'os'`` (the derivatives always use Rys quadrature).  ``threshold`` defaults to the plan's.  With the plan of
+    an attenuated operator (``omega``) and ``coulomb_coef=0`` it is the gradient of a long-range exchange energy.
 
     Returns a NumPy ``(natoms, 3)`` array in Hartree/Bohr.
     """
     if cp is None:
         raise RuntimeError('CuPy is required for grad_4c2e_cupy.')
+    if plan.scheme == 'md':
+        raise ValueError("The device kernel needs a plan with scheme='rys' or 'os'.")
     dmat_h = np.ascontiguousarray(cp.asnumpy(dmat) if isinstance(dmat, cp.ndarray) else dmat, dtype=np.float64)
     thr = plan.threshold if threshold is None else float(threshold)
     lmax = int(plan.lmax)
@@ -432,8 +440,10 @@ def grad_4c2e_cupy(plan, dmat, exx_coef=0.0, threshold=None, cp_stream=None):
     npair = int(plan.npairs)
     Q = np.ascontiguousarray(plan.Q, dtype=np.float64)
     # ket ranges: as the pairs are sorted by decreasing Q, the ket loop of bra pair i ends at the first
-    # pair with Q_i Q_j 4 max|D|^2 below the threshold (the CPU kernel's break)
-    dlim = 4.0 * dmax * dmax
+    # pair with Q_i Q_j max(4 cj, 2 |exx|) max|D|^2 below the threshold (the CPU kernel's break)
+    cj = float(coulomb_coef)
+    omega2 = float(plan.omega) ** 2
+    dlim = max(4.0 * cj, 2.0 * abs(float(exx_coef))) * dmax * dmax
     with np.errstate(divide='ignore'):
         qmin = np.where(Q * dlim > 0.0, thr / (Q * dlim), np.inf)
     jend = np.searchsorted(-Q, -qmin, side='right')          # number of j with Q_j >= qmin_i
@@ -478,13 +488,13 @@ def grad_4c2e_cupy(plan, dmat, exx_coef=0.0, threshold=None, cp_stream=None):
                 keys = cp.empty(total, dtype=cp.int64)
                 _quartet_tasks[(total + 127) // 128, 128, nb_stream](
                     _nb(offsets), lo, npair, nb['Q'], nb['pair_sh'], nb['pair_ppn'], nb['sh_l'], nb['sh_atom'],
-                    nb['dsh'], exx, thr, _nb(tasks), _nb(keys))
+                    nb['dsh'], cj, exx, thr, _nb(tasks), _nb(keys))
                 keep = tasks >= 0
                 tasks = tasks[keep]
                 if tasks.size:
                     tasks = cp.ascontiguousarray(tasks[cp.argsort(keys[keep])])
                     kernel[(tasks.size + threads - 1) // threads, threads, nb_stream](
-                        _nb(tasks), npair, exx, thr, nb['pair_sh'], nb['pair_pp0'], nb['pair_ppn'],
+                        _nb(tasks), npair, cj, exx, omega2, thr, nb['pair_sh'], nb['pair_pp0'], nb['pair_ppn'],
                         nb['pair_ab'], nb['pp_p'], nb['pp_x'], nb['pp_y'], nb['pp_z'], nb['pp_c'],
                         nb['pp_q'], nb['pp_a'], nb['sh_l'], nb['sh_off'], nb['sh_nbf'], nb['sh_cen'],
                         nb['sh_atom'], nb['bfs_lmn'], nb['comp_scale'], nb['dmat'], nb['dsh'],

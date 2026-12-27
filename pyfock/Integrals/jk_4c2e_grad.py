@@ -1,6 +1,10 @@
 """
 Nuclear gradient of the two-electron energy without density fitting, from derivatives of the
-shell-quartet integrals of :mod:`~pyfock.Integrals.jk_4c2e` (Rys quadrature).
+shell-quartet integrals of :mod:`~pyfock.Integrals.jk_4c2e`.
+
+With a plan of the scheme ``'md'`` (the default) :func:`grad_4c2e` calls the batched kernels of
+:mod:`~pyfock.Integrals.jk_4c2e_grad_batched`. The rest of this module evaluates the derivatives by Rys quadrature, for
+the plans of the schemes ``'rys'`` and ``'os'``.
 
 For a closed-shell density ``D`` with a fraction ``a`` of exact exchange (1 for HF, 0 for a pure
 functional) the two-electron energy is
@@ -49,7 +53,8 @@ from numba import njit, prange
 from .df_algo11_helpers import _lpt_bins
 from .jk_4c2e import (MAX_ROOTS, MAXK, PRIM_FACTOR, TWO_PI_52, _bra_costs, _binomials, _cart_tables,
                       _shell_dmax)
-from .rys_helpers import Roots
+from .jk_4c2e_grad_batched import grad_batched
+from .rys_attenuation import attenuation_theta, roots_attenuated
 
 __all__ = ['grad_4c2e']
 
@@ -209,7 +214,7 @@ def _chunk_rys_grad(K, lbra, lket, ln, g2, E4, e0, ne, f0, nf, cart_xyz, lx, lz,
 
 @njit(cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False, inline='always')
 def _e0f0_rys_grad(a0, a1, b0, b1, thr_prim, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, pp_a, centres,
-                   lbra, lket, e0, ne, f0, nf, cart_xyz, roots, weights, ln, g2, E4, lx, lz, needz, tk):
+                   lbra, lket, e0, ne, f0, nf, cart_xyz, roots, weights, ln, g2, E4, lx, lz, needz, tk, omega2):
     """
     Adds the plain and exponent-weighted (e0|f0), ``|e| <= lbra``, ``|f| <= lket`` (one more than
     the quartet on the bra side and, with ``needz``, on the ket side), of all screened primitive
@@ -249,7 +254,9 @@ def _e0f0_rys_grad(a0, a1, b0, b1, thr_prim, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
             pqx = px - qx
             pqy = py - qy
             pqz = pz - qz
-            Roots(nroots, p * q * inv_pq * (pqx * pqx + pqy * pqy + pqz * pqz), roots, weights)
+            rho = p * q * inv_pq
+            roots_attenuated(nroots, rho * (pqx * pqx + pqy * pqy + pqz * pqz), attenuation_theta(rho, omega2), roots,
+                             weights)
             pref = TWO_PI_52 / (p * q * math.sqrt(pq)) * ca * pp_c[b]
             two_gamma = 2.0 * pp_a[b]
             qcx = qx - zx
@@ -298,9 +305,9 @@ def _transfer_sum(dots, e0, idx3, binom, pw, ax, ay, az, bx, by, bz):
 
 
 @njit(cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False)
-def _quartet_grad(i, j, thr_prim, s, exx, needz, dmat, pair_sh, pair_pp0, pair_ppn, pair_ab,
+def _quartet_grad(i, j, thr_prim, s, cj, exx, needz, dmat, pair_sh, pair_pp0, pair_ppn, pair_ab,
                   pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, pp_a, sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale,
-                  cart_xyz, cart_off, idx3, binom, roots, weights, ln, g2, E4, F3, B2, dots, gam, pw, g9, tk):
+                  cart_xyz, cart_off, idx3, binom, omega2, roots, weights, ln, g2, E4, F3, B2, dots, gam, pw, g9, tk):
     """
     ``g9[c, k] = sum_abcd w_abcd d(ab|cd)/dC_k`` for the centres ``C = X, Y, Z`` of the quartet of
     bra pair ``i`` and ket pair ``j`` (weights ``w`` of the module docstring, degeneracy ``s``).
@@ -335,7 +342,7 @@ def _quartet_grad(i, j, thr_prim, s, exx, needz, dmat, pair_sh, pair_pp0, pair_p
         for y in range(nY):
             iy = y0 + y
             sxy = s * comp_scale[ix] * comp_scale[iy]
-            dxy4 = 4.0 * dmat[ix, iy]
+            dxy4 = 4.0 * cj * dmat[ix, iy]
             for z in range(nZ):
                 iz = z0 + z
                 sxyz = sxy * comp_scale[iz]
@@ -358,7 +365,7 @@ def _quartet_grad(i, j, thr_prim, s, exx, needz, dmat, pair_sh, pair_pp0, pair_p
     _e0f0_rys_grad(pair_pp0[i], pair_pp0[i] + pair_ppn[i], pair_pp0[j], pair_pp0[j] + pair_ppn[j], thr_prim,
                    pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, pp_a,
                    (sh_cen[X, 0], sh_cen[X, 1], sh_cen[X, 2], sh_cen[Z, 0], sh_cen[Z, 1], sh_cen[Z, 2]),
-                   lbra + 1, lket_r, e0, ne, f0, nf, cart_xyz, roots, weights, ln, g2, E4, lx, lz, needz, tk)
+                   lbra + 1, lket_r, e0, ne, f0, nf, cart_xyz, roots, weights, ln, g2, E4, lx, lz, needz, tk, omega2)
 
     # powers of AB = X - Y (pw[0]) and CD = Z - W (pw[1])
     for d in range(3):
@@ -492,11 +499,12 @@ def _quartet_grad(i, j, thr_prim, s, exx, needz, dmat, pair_sh, pair_pp0, pair_p
 @njit(parallel=True, cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False)
 def _grad_pass(bin_off, bin_items, Q, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
                pp_a, sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale, sh_atom, natoms,
-               cart_xyz, cart_off, idx3, binom, lmax, dmat, dsh, dmax, exx, threshold):
+               cart_xyz, cart_off, idx3, binom, lmax, omega2, dmat, dsh, dmax, cj, exx, threshold):
     nbins = bin_off.shape[0] - 1
     npair = Q.shape[0]
     gbin = np.zeros((nbins, natoms, 3), dtype=np.float64)
-    dlim = 4.0 * dmax * dmax
+    aexx = abs(exx)
+    dlim = max(4.0 * cj, 2.0 * aexx) * dmax * dmax
     for bn in prange(nbins):
         roots, weights, ln, g2, E4, F3, B2, dots, gam, pw, g9, tk = _grad_work_arrays(lmax)
         gb = gbin[bn]
@@ -505,14 +513,14 @@ def _grad_pass(bin_off, bin_items, Q, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p
             X = pair_sh[i, 0]
             Y = pair_sh[i, 1]
             qi = Q[i]
-            dxy4 = 4.0 * dsh[X, Y]
+            dxy4 = 4.0 * cj * dsh[X, Y]
             for j in range(i, npair):
                 qq = qi * Q[j]
                 if qq * dlim < threshold:
                     break
                 Z = pair_sh[j, 0]
                 W = pair_sh[j, 1]
-                dm = max(dxy4 * dsh[Z, W], exx * (dsh[X, Z] * dsh[Y, W] + dsh[X, W] * dsh[Y, Z]))
+                dm = max(dxy4 * dsh[Z, W], aexx * (dsh[X, Z] * dsh[Y, W] + dsh[X, W] * dsh[Y, Z]))
                 if qq * dm < threshold:
                     continue
                 aX = sh_atom[X]
@@ -531,18 +539,18 @@ def _grad_pass(bin_off, bin_items, Q, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p
                 if aX == aY and aZ != aW:
                     # the bra pair on one atom only needs -(g_Z + g_W): differentiate the ket centres,
                     # i.e. the quartet (ZW|XY) without its third centre
-                    _quartet_grad(j, i, PRIM_FACTOR * threshold / dm, s, exx, False, dmat, pair_sh, pair_pp0,
+                    _quartet_grad(j, i, PRIM_FACTOR * threshold / dm, s, cj, exx, False, dmat, pair_sh, pair_pp0,
                                   pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, pp_a, sh_l, sh_off,
-                                  sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom,
+                                  sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom, omega2,
                                   roots, weights, ln, g2, E4, F3, B2, dots, gam, pw, g9, tk)
                     for k in range(3):
                         gb[aZ, k] += g9[0, k]
                         gb[aW, k] += g9[1, k]
                         gb[aX, k] -= g9[0, k] + g9[1, k]
                 else:
-                    _quartet_grad(i, j, PRIM_FACTOR * threshold / dm, s, exx, aZ != aW, dmat, pair_sh, pair_pp0,
+                    _quartet_grad(i, j, PRIM_FACTOR * threshold / dm, s, cj, exx, aZ != aW, dmat, pair_sh, pair_pp0,
                                   pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, pp_a, sh_l, sh_off,
-                                  sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom,
+                                  sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom, omega2,
                                   roots, weights, ln, g2, E4, F3, B2, dots, gam, pw, g9, tk)
                     for k in range(3):
                         gb[aX, k] += g9[0, k]
@@ -557,18 +565,21 @@ def _grad_pass(bin_off, bin_items, Q, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p
     return grad
 
 
-def grad_4c2e(plan, dmat, exx_coef=0.0, threshold=None):
+def grad_4c2e(plan, dmat, exx_coef=0.0, threshold=None, coulomb_coef=1.0):
     """
     ``sum_abcd Gamma_abcd d(ab|cd)/dR`` for the two-electron energy
-    ``1/2 sum D_ab D_cd (ab|cd) - exx_coef/4 sum D_ac D_bd (ab|cd)`` of a symmetric density matrix
+    ``coulomb_coef/2 sum D_ab D_cd (ab|cd) - exx_coef/4 sum D_ac D_bd (ab|cd)`` of a symmetric density matrix
     ``dmat`` (Cartesian AO basis), with the shell pairs and screening of a
-    :func:`~pyfock.Integrals.jk_4c2e.build_plan` plan (either scheme: the derivatives always use
-    Rys quadrature).  ``threshold`` defaults to the plan's.
+    :func:`~pyfock.Integrals.jk_4c2e.build_plan` plan (batched McMurchie-Davidson kernels with the scheme
+    ``'md'``, Rys quadrature with the others).  ``threshold`` defaults to the plan's.  With the plan of an attenuated operator
+    (``omega``) and ``coulomb_coef=0`` this is the gradient of a long-range exchange energy.
 
     Returns the ``(natoms, 3)`` gradient term in Hartree/Bohr.
     """
     dmat = np.ascontiguousarray(dmat, dtype=np.float64)
     thr = plan.threshold if threshold is None else float(threshold)
+    if plan.scheme == 'md':
+        return grad_batched(plan, dmat, float(exx_coef), thr, float(coulomb_coef))
     lmax = int(plan.lmax)
     if 2 * lmax + 1 > MAX_ROOTS:
         raise ValueError(f'Four-center derivative integrals support shells up to l = {(MAX_ROOTS - 1) // 2}.')
@@ -587,4 +598,5 @@ def grad_4c2e(plan, dmat, exx_coef=0.0, threshold=None):
     bin_off, bin_items = plan._bins[key]
     return _grad_pass(bin_off, bin_items, plan.Q, plan.pair_sh, plan.pair_pp0, plan.pair_ppn, plan.pair_ab,
                       *plan.pp, plan.pp_a, sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale, sh_atom, natoms,
-                      cart_xyz, cart_off, idx3, binom, lmax, dmat, dsh, dmax, float(exx_coef), thr)
+                      cart_xyz, cart_off, idx3, binom, lmax, float(plan.omega) ** 2, dmat, dsh, dmax, float(coulomb_coef),
+                      float(exx_coef), thr)

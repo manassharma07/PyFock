@@ -173,11 +173,12 @@ def _item_ranges(items, n_pairs):
 # ----------------------------------------------------------------------------
 @cuda.jit(cache=True)
 def _fill_rows_kernel(values, pair_offset, pair_ncols, row_p, row_loc, items, first_item, n_items,
-                      aux_nbf, out_off, out_n, c2s_flat, c2s_off, sao, R):
+                      aux_nbf, out_off, out_n, c2s_flat, c2s_off, column_of, sao, R):
     """
     One warp per active row: expand the block row of pair ``row_p[r]`` into row ``r`` of the
     (pre-zeroed) ``R``, lanes over the significant auxiliary shells of the pair.  In SAO mode
     the pseudo-Cartesian columns of a shell are contracted with its Cartesian-to-spherical matrix.
+    ``column_of[q]`` is the column of ``R`` of fit function ``q`` (``-1``: not stored).
     """
     idx = cuda.grid(1)
     r = idx // 32
@@ -197,13 +198,18 @@ def _fill_rows_kernel(values, pair_offset, pair_ncols, row_p, row_loc, items, fi
             nS = out_n[K]
             c0 = c2s_off[K]
             for s in range(nS):
+                q = column_of[o0 + s]
+                if q < 0:
+                    continue
                 acc = 0.0
                 for c in range(nC):
                     acc += c2s_flat[c0 + s * nC + c] * values[col + c]
-                R[r, o0 + s] = acc
+                R[r, q] = acc
         else:
             for c in range(nC):
-                R[r, o0 + c] = values[col + c]
+                q = column_of[o0 + c]
+                if q >= 0:
+                    R[r, q] = values[col + c]
 
 
 @cuda.jit(cache=True)
@@ -314,7 +320,7 @@ def _function_structures(ex):
 
 
 def build_exchange_cupy(plan, basis, auxbasis, metric, sao=False, release_plan_values=False, cp_stream=None,
-                        orthonormalize=True):
+                        orthonormalize=True, fit=None):
     """
     Convert a fully cached :class:`~pyfock.Integrals.df_algo11_helpers_cupy.DFAlgo11GPUPlan`
     into orthonormalized fit-space rows on the device for RI-HF.
@@ -336,6 +342,10 @@ def build_exchange_cupy(plan, basis, auxbasis, metric, sao=False, release_plan_v
         ``False`` keeps the raw integrals ``(ij|P)`` in ``B`` (``metric`` may then be ``None``): the
         exchange gradient applies the inverse metric to its much smaller occupied blocks instead
         (:func:`occupied_fit_blocks_cupy`).
+    fit : LongRangeFit, optional
+        Fit with the selected functions ``fit.functions`` and their metric ``fit.L fit.L^T`` instead of all
+        auxiliary functions (:mod:`~pyfock.Integrals.long_range_exchange`); ``metric`` is then not used, and the
+        plan holds the integrals of the shells ``fit.shells`` only.
 
     Returns
     -------
@@ -352,7 +362,7 @@ def build_exchange_cupy(plan, basis, auxbasis, metric, sao=False, release_plan_v
                          % (plan.n_pairs_cached, plan.n_pairs_significant))
     if bool(sao) != bool(plan.sao):
         raise ValueError('sao flag does not match the plan')
-    if metric is None and orthonormalize:
+    if metric is None and orthonormalize and fit is None:
         raise ValueError('orthonormalized rows need the fit metric')
     ex = DFAlgo11ExchangeGPU()
     ex.nao = int(plan.nao)
@@ -375,7 +385,15 @@ def build_exchange_cupy(plan, basis, auxbasis, metric, sao=False, release_plan_v
         c2s_off = np.zeros(aux_nbf.shape[0], dtype=np.int64)
         out_off = np.ascontiguousarray(plan.aux_off, dtype=np.int64)
         out_n = aux_nbf
+    column_of = np.arange(naux, dtype=np.int64)
+    if fit is not None:
+        # the selected functions, in the order of the pivots of their Cholesky factor
+        column_of = np.full(naux, -1, dtype=np.int64)
+        column_of[fit.functions] = np.arange(fit.nfit, dtype=np.int64)
+        naux = fit.nfit
+        ex.fit_space = 'selected ' + ex.fit_space
     ex.naux = naux
+    ex.fit = fit
 
     # active rows, sorted by (i, j)
     work = np.ascontiguousarray(plan.work_iter, dtype=np.int64)
@@ -409,7 +427,7 @@ def build_exchange_cupy(plan, basis, auxbasis, metric, sao=False, release_plan_v
 
     _order_after_caller(ex.stream)
     with cp.cuda.Device(ex.device_id), ex.stream:
-        if orthonormalize:
+        if orthonormalize and fit is None:
             metric_d = cp.ascontiguousarray(cp.asarray(metric, dtype=cp.float64))
             if metric_d.shape != (naux, naux):
                 raise ValueError('metric has shape %s, expected (%d, %d) for the %s fit space'
@@ -422,7 +440,7 @@ def build_exchange_cupy(plan, basis, auxbasis, metric, sao=False, release_plan_v
                                             first_item, n_items, aux_nbf, out_off,
                                             np.ascontiguousarray(out_n, dtype=np.int64),
                                             np.ascontiguousarray(c2s_flat, dtype=np.float64),
-                                            np.ascontiguousarray(c2s_off, dtype=np.int64))]
+                                            np.ascontiguousarray(c2s_off, dtype=np.int64), column_of)]
             _fill_rows_kernel[(nrows * 32 + 127) // 128, 128, ex.nb_stream](
                 _nb(values), *[_nb(a) for a in dev], bool(sao), _nb(R))
             ex.stream.synchronize()   # the blocks may be released right after this
@@ -430,7 +448,8 @@ def build_exchange_cupy(plan, basis, auxbasis, metric, sao=False, release_plan_v
         if release_plan_values:
             plan.values = None
         if orthonormalize:
-            L = _metric_cholesky_cupy(metric_d, ex.fit_space)
+            L = (_metric_cholesky_cupy(metric_d, ex.fit_space) if fit is None
+                 else cp.asarray(np.ascontiguousarray(fit.L, dtype=np.float64)))
             if nrows:
                 # B = R L^-T, i.e. L B^T = R^T.  In column-major terms the C-ordered R is R^T (naux x nrows,
                 # ld = naux) and the C-ordered lower L is the upper matrix L^T, so solve (L^T)^T Y = R^T in place.
@@ -611,7 +630,7 @@ def _own_structures(ex):
     ex.own_max_bin_fns = max((e - s for s, e, _ in bins), default=0)
 
 
-def occupied_fit_blocks_cupy(ex, factor, metric, block_memory_bytes=None):
+def occupied_fit_blocks_cupy(ex, factor, metric=None, block_memory_bytes=None):
     """
     Device counterpart of :func:`~pyfock.Integrals.df_algo11_exchange.occupied_fit_blocks`: the
     occupied blocks of the fitted exchange distributions for ``D = factor @ factor.T``,
@@ -622,7 +641,8 @@ def occupied_fit_blocks_cupy(ex, factor, metric, block_memory_bytes=None):
     :func:`K_from_exchange_cupy` (fp64), followed by one GEMM per auxiliary block; raw rows
     (``build_exchange_cupy(..., orthonormalize=False)``) then need two triangular solves with the
     Cholesky factor of ``metric`` (the fit metric the rows were built for, NumPy or CuPy),
-    orthonormalized ones one.  Returns a CuPy ``(naux, nocc, nocc)`` array, symmetric in ``(a, b)``.
+    orthonormalized ones one (rows of a long-range fit bring the factor of their metric with them).
+    Returns a CuPy ``(naux, nocc, nocc)`` array, symmetric in ``(a, b)``.
     """
     from cupyx.scipy.linalg import solve_triangular
     nao = ex.nao
@@ -632,7 +652,8 @@ def occupied_fit_blocks_cupy(ex, factor, metric, block_memory_bytes=None):
         F = cp.asarray(factor, dtype=cp.float64)
         if F.ndim != 2 or F.shape[0] != nao:
             raise ValueError('factor must have shape (nao, nocc)')
-        if metric is None:
+        fit = getattr(ex, 'fit', None)
+        if metric is None and fit is None:
             raise ValueError('occupied_fit_blocks_cupy needs the fit metric the rows were built for.')
         nocc = int(F.shape[1])
         Y = cp.zeros((naux, nocc, nocc), dtype=cp.float64)
@@ -659,11 +680,14 @@ def occupied_fit_blocks_cupy(ex, factor, metric, block_memory_bytes=None):
             Yb = cp.matmul(Fs, X.reshape(nao, nocc * nbq)).reshape(nocc, nocc, nbq)
             Y[Q0:Q0 + nbq] = Yb.transpose(2, 0, 1)
             del X, Yb
-        metric_d = cp.ascontiguousarray(cp.asarray(metric, dtype=cp.float64))
-        if metric_d.shape != (naux, naux):
-            raise ValueError('metric has shape %s, expected (%d, %d) for the %s fit space'
-                             % (metric_d.shape, naux, naux, ex.fit_space))
-        L = _metric_cholesky_cupy(metric_d, ex.fit_space)
+        if fit is not None:
+            L = cp.asarray(np.ascontiguousarray(fit.L, dtype=np.float64))
+        else:
+            metric_d = cp.ascontiguousarray(cp.asarray(metric, dtype=cp.float64))
+            if metric_d.shape != (naux, naux):
+                raise ValueError('metric has shape %s, expected (%d, %d) for the %s fit space'
+                                 % (metric_d.shape, naux, naux, ex.fit_space))
+            L = _metric_cholesky_cupy(metric_d, ex.fit_space)
         # The blocks are symmetric in (a, b): symmetrize, solve for the lower triangle only (half
         # the work of the triangular solves) and mirror it.
         a, b = cp.tril_indices(nocc)
@@ -725,7 +749,8 @@ def _shell_blocks(ctx, per_col_bytes, budget):
 
 
 def exchange_gradient_cupy(ex, basis, auxbasis, plan, factor, Y, scale=1.0, dmat=None, coeff=None,
-                           fit_tables=None, threshold_grad=1e-11, block_memory_bytes=None, release_rows=True):
+                           fit_tables=None, threshold_grad=1e-11, block_memory_bytes=None, release_rows=True,
+                           omega=0.0):
     """
     Three-center part of the RI exchange gradient on the device,
 
@@ -747,7 +772,8 @@ def exchange_gradient_cupy(ex, basis, auxbasis, plan, factor, Y, scale=1.0, dmat
     ``plan`` (:func:`~pyfock.Integrals.df_algo12_grad.build_grad_plan` with ``far_field=False``, the
     screening of the energy), so that they never exist in full; ``block_memory_bytes`` bounds the
     work memory of a block (default: a third of the free device memory, at most 4 GB).
-    ``release_rows`` frees ``ex.B`` first: the rows are not needed once ``Y`` exists.
+    ``release_rows`` frees ``ex.B`` first: the rows are not needed once ``Y`` exists.  With ``omega`` the
+    integrals are those of ``erf(omega r) / r``.
 
     Returns a NumPy ``(natoms, 3)`` array.
     """
@@ -757,7 +783,7 @@ def exchange_gradient_cupy(ex, basis, auxbasis, plan, factor, Y, scale=1.0, dmat
     with cp.cuda.Device(ex.device_id), ex.stream:
         if release_rows:
             ex.B = None
-        ctx = RowsGradContext(basis, auxbasis, plan, cp_stream=ex.stream)
+        ctx = RowsGradContext(basis, auxbasis, plan, cp_stream=ex.stream, omega=omega)
         F = cp.asarray(factor, dtype=cp.float64)
         if F.ndim != 2 or F.shape[0] != nao:
             raise ValueError('factor must have shape (nao, nocc)')

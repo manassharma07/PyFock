@@ -3,8 +3,10 @@
 # PyFock evaluates these functionals itself:
 #   LDA:       'LDA' (= 'SVWN'), 'SPZ', 'SPZMOD', 'SPW', 'SPWMOD'
 #   GGA:       'PBE', 'PBESOL', 'RPBE', 'PW91', 'BP86', 'BLYP'
-#   meta-GGA:  'R2SCAN', 'TPSS', 'M06L', 'TASK'
-#   hybrids:   'B3LYP', 'B3LYP5', 'PBE0' (see ex05)
+#   meta-GGA:  'SCAN', 'R2SCAN', 'TPSS', 'M06L', 'TASK'
+#   hybrids:   'B3LYP', 'B3LYP5', 'PBE0', 'SCAN0', 'R2SCAN0', 'TPSSH' (see ex05)
+#   range-separated hybrids: 'CAM-B3LYP', 'LC-BLYP', 'WB97X', 'WB97X-V', 'WB97M-V' (see ex43)
+#   with nonlocal correlation: 'VV10', 'RVV10', 'B97M-V', 'SCAN-RVV10' (see ex44)
 # A functional can also be given by the LibXC numbers of its exchange and correlation parts. Any other
 # LibXC functional is evaluated through pylibxc (pip install pylibxc, or conda install -c conda-forge pylibxc).
 from pyfock import Basis, DFT, Mol

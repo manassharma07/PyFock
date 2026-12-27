@@ -95,7 +95,7 @@ def _metric_kernel(sh_cen, sh_l, sh_off, sh_nbf, sh_nprim, sh_exp, bf_coef, bf_l
                     _hermite_coefficients(beta, lb, -1, Eb)
                     rho = alpha * beta / (alpha + beta)
                     pref = TWO_PI_52 / (alpha * beta * math.sqrt(alpha + beta))
-                    _boys_values(L + 1, rho * r2, pref, boys, fm, 0)
+                    _boys_values(L + 1, rho * r2, 1.0, pref, boys, fm, 0)
                     f = 1.0
                     for n in range(L + 1):
                         R[n, 0, 0, 0] = f * fm[n, 0]

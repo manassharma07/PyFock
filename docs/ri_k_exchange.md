@@ -105,10 +105,13 @@ The one-time triangular solve already runs at 332 GFlop/s (icosane 0.70 s).
    buffer. The copy doubles the three-center memory and buys about 13 % of the exchange time
    (icosane: 0.32 s stored vs 0.36 s gathered per iteration).
 2. **Threading.** The half transform is one DGEMM per function and aux block (plus one for the
-   partner rows), distributed heaviest-first over `numba.get_num_threads()` Python threads that
+   partner rows), distributed heaviest-first and dynamically over the threads of a Numba loop that
    call *single-threaded* BLAS (the OpenBLAS limit is set through `threadpoolctl` for the
    duration of the call). The memory-bound gathers and the compute-bound DGEMMs of different
-   functions overlap.
+   functions overlap. The first version used Python threads; on a server they wait for the
+   interpreter between the DGEMMs (Xeon 8360Y, 492 functions, 1146 fit functions: one `K` takes
+   0.15-0.25 s with Python threads and 0.11 s with the Numba loop on 24 cores, 0.19-0.26 s and
+   0.10 s on 48; there is no gain on 8 cores, 0.13 s and 0.14 s, or on 4 cores of an Apple M4).
 3. **Rank update.** `K += X X^T` is split along the contracted `(Q, o)` axis: every thread forms a
    partial `K` by `dsyrk` (numpy's `A @ A.T` dispatch) and the partials are summed. This runs at
    ~320 GFlop/s, at the DGEMM ceiling of the machine.
@@ -484,6 +487,9 @@ that much - while its contractions with the integrals agree to round-off; the te
 spherical fit space (condition number ~4e7).
 
 ### 8.2 Four-center integrals (`isDF=False`)
+
+The kernels described here serve `dft.scheme_4c2e = 'rys'`. The default is the newer code of
+[four_center_integrals.md](four_center_integrals.md), which also evaluates `J` and `K` on the device.
 
 `pyfock/Integrals/jk_4c2e_grad_cupy.py` (`grad_4c2e_cupy`) ports `jk_4c2e_grad.grad_4c2e`: one
 thread per shell quartet that survives the density-weighted Schwarz screening of the CPU code (same

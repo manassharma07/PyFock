@@ -1,7 +1,6 @@
 """
-Point-wise (scalar) Numba versions of the native functionals that are implemented as
-array expressions over NumPy or CuPy: the meta-GGAs (TPSS, M06-L, r2SCAN, TASK) and PW91
-correlation. They are what :mod:`pyfock.Integrals.eval_xc_3` evaluates inside its parallel
+Point-wise (scalar) Numba versions of the native functionals that are not compiled array functions: the
+meta-GGAs, PW91 correlation, the wB97/B97M-V families, short-range B88 and rPW86 exchange. They are what :mod:`pyfock.Integrals.eval_xc_3` evaluates inside its parallel
 kernel, one grid point at a time, so that no array temporaries are created.
 
 They are transcriptions of the array versions in ``mgga_x_tpss.py``, ``mgga_c_tpss.py``,
@@ -9,6 +8,9 @@ They are transcriptions of the array versions in ``mgga_x_tpss.py``, ``mgga_c_tp
 derivatives obtained in the same way (analytically for the meta-GGAs, by a complex step for PW91),
 so the two agree to rounding (``tests/test_eval_xc_3.py`` checks it). Any change to one of the
 array versions must be carried over here.
+
+The functionals of ``b97_series.py``, ``mgga_scan.py``, ``short_range.py`` and ``gga_x_rpw86.py`` exist only in scalar form:
+the CPU kernels, :func:`eval_pointwise_arrays` and the GPU (:mod:`pyfock.XC.pointwise_cupy`) compile the same source.
 """
 import math
 import numpy as np
@@ -20,64 +22,18 @@ from .mgga_r2scan_task import (_R2SCAN_ETA, _R2SCAN_DP4, _R2SCAN_X_SWITCH, _R2SC
 from .mgga_m06_l import (_M06L_X_A, _M06L_X_D, _M06L_C_CSS, _M06L_C_CAB, _M06L_C_DSS, _M06L_C_DAB, _M06L_CF2)
 from .mgga_x_tpss import _TPSS_X_PARAMS
 from .mgga_helpers import PBE_BETA, PBE_GAMMA, PW92_POLARIZED, PW92_UNPOLARIZED
+from .b97_series import WB97_SERIES, gga_xc_wb97_point, mgga_xc_b97m_v_point, mgga_xc_wb97m_v_point
+from .gga_x_rpw86 import gga_x_rpw86_point
+from .mgga_scan import mgga_c_scan_point, mgga_x_scan_point
+from .short_range import gga_x_sr_b88_point
+from .pointwise_helpers import _NB, _NBI, _cbrt, _finite, _potentials, _pw92, _pw92_second_derivative
 
 __all__ = ['POINTWISE_IDS', 'mgga_x_tpss_point', 'mgga_c_tpss_point', 'mgga_x_m06_l_point', 'mgga_c_m06_l_point',
            'mgga_x_r2scan_point', 'mgga_c_r2scan_point', 'mgga_x_task_point', 'gga_c_pw91_point',
-           'eval_pointwise_mgga', 'eval_pointwise_gga']
-
-# No fastmath here: the isfinite guards must see the exact IEEE results, and error_model='numpy'
-# turns division by zero into inf/nan as NumPy does.
-_NB = dict(cache=True, nogil=True, error_model='numpy')
-_NBI = dict(cache=True, nogil=True, error_model='numpy', inline='always')
+           'eval_pointwise_mgga', 'eval_pointwise_gga', 'eval_pointwise_arrays', 'POINTWISE_GGA_IDS', 'SR_B88_033']
 
 _PW91_RHO_CUTOFF = 1e-12
 _PW91_COMPLEX_STEP = 1e-30
-
-
-@njit(**_NBI)
-def _cbrt(x):
-    return x ** (1.0 / 3.0)
-
-
-# ---------------------------------------------------------------------------------------
-# Shared by the meta-GGAs (mgga_helpers.py); see the array versions for the equations
-# ---------------------------------------------------------------------------------------
-@njit(**_NBI)
-def _finite(x):
-    return x if math.isfinite(x) else 0.0
-
-
-@njit(**_NBI)
-def _potentials(rho, sigma, tau, eps, deps_drho, deps_dsigma, deps_dtau):
-    vrho = eps + (rho * deps_drho if rho > 1e-12 else 0.0)
-    vsigma = rho * deps_dsigma if sigma > 1e-30 else 0.0
-    vtau = rho * deps_dtau if tau > 1e-14 else 0.0
-    return _finite(eps), _finite(vrho), _finite(vsigma), _finite(vtau)
-
-
-@njit(**_NBI)
-def _pw92(rs, params):
-    a, a1, b1, b2, b3, b4, ainv = params
-    srs = math.sqrt(rs)
-    q = srs * (b1 + srs * (b2 + srs * (b3 + srs * b4)))
-    dq = 0.5 * b1 / srs + b2 + 1.5 * b3 * srs + 2.0 * b4 * rs
-    ln = math.log1p(ainv / q)
-    e = -a * (1.0 + a1 * rs) * ln
-    de = -a * (a1 * ln - (1.0 + a1 * rs) * ainv * dq / (q * (q + ainv)))
-    return e, de
-
-
-@njit(**_NBI)
-def _pw92_second_derivative(rs, params):
-    a, a1, b1, b2, b3, b4, ainv = params
-    srs = math.sqrt(rs)
-    q = srs * (b1 + srs * (b2 + srs * (b3 + srs * b4)))
-    dq = 0.5 * b1 / srs + b2 + 1.5 * b3 * srs + 2.0 * b4 * rs
-    d2q = -0.25 * b1 / (rs * srs) + 0.75 * b3 / srs + 2.0 * b4
-    qq = q * (q + ainv)
-    dln = -ainv * dq / qq
-    d2ln = -ainv * (d2q - dq * dq * (2.0 * q + ainv) / qq) / qq
-    return -a * (2.0 * a1 * dln + (1.0 + a1 * rs) * d2ln)
 
 
 # ---------------------------------------------------------------------------------------
@@ -591,36 +547,73 @@ def gga_c_pw91_point(rho, sigma):
     return ec, vrho, vsigma
 
 
-POINTWISE_IDS = frozenset((134, 202, 203, 231, 233, 497, 498, 707))
+# The short-range B88 exchange at the omega of CAM-B3LYP and LC-BLYP, a component of these two functionals. It has no
+# LibXC ID of its own (GGA_X_ITYH, 529, has another default omega), so it gets one of PyFock's (900000 + ...).
+SR_B88_033 = 900529
+_WB97 = WB97_SERIES[463]
+_WB97X = WB97_SERIES[464]
+_WB97X_D = WB97_SERIES[471]
+_WB97X_D3 = WB97_SERIES[399]
+_WB97X_V = WB97_SERIES[466]
+
+POINTWISE_GGA_IDS = frozenset((134, 144, 399, 463, 464, 466, 471, SR_B88_033))
+POINTWISE_IDS = POINTWISE_GGA_IDS | frozenset((202, 203, 231, 233, 254, 263, 267, 497, 498, 531, 707))
 """LibXC IDs of the functionals this module evaluates."""
 
 
 @njit(**_NB)
+def _pointwise_mgga(fid, r, s, t):
+    if fid == 497:
+        return mgga_x_r2scan_point(r, s, t)
+    if fid == 498:
+        return mgga_c_r2scan_point(r, s, t)
+    if fid == 531:
+        return mgga_xc_wb97m_v_point(r, s, t)
+    if fid == 254:
+        return mgga_xc_b97m_v_point(r, s, t)
+    if fid == 263:
+        return mgga_x_scan_point(r, s, t)
+    if fid == 267:
+        return mgga_c_scan_point(r, s, t)
+    if fid == 202:
+        return mgga_x_tpss_point(r, s, t)
+    if fid == 231:
+        return mgga_c_tpss_point(r, s, t)
+    if fid == 203:
+        return mgga_x_m06_l_point(r, s, t)
+    if fid == 233:
+        return mgga_c_m06_l_point(r, s, t)
+    if fid == 707:
+        return mgga_x_task_point(r, s, t)
+    return 0.0, 0.0, 0.0, 0.0
+
+
+@njit(**_NB)
+def _pointwise_gga(fid, r, s):
+    if fid == 134:
+        return gga_c_pw91_point(r, s)
+    if fid == 144:
+        return gga_x_rpw86_point(r, s)
+    if fid == SR_B88_033:
+        return gga_x_sr_b88_point(r, s, 0.33)
+    if fid == 463:
+        return gga_xc_wb97_point(r, s, _WB97)
+    if fid == 464:
+        return gga_xc_wb97_point(r, s, _WB97X)
+    if fid == 466:
+        return gga_xc_wb97_point(r, s, _WB97X_V)
+    if fid == 471:
+        return gga_xc_wb97_point(r, s, _WB97X_D)
+    if fid == 399:
+        return gga_xc_wb97_point(r, s, _WB97X_D3)
+    return 0.0, 0.0, 0.0
+
+
+@njit(**_NB)
 def eval_pointwise_mgga(fid, c, rho, sigma, tau, e, vrho, vsigma, vtau):
-    """Add ``c`` times the meta-GGA ``fid`` (202, 203, 231, 233, 497, 498, 707) at every point."""
+    """Add ``c`` times the meta-GGA ``fid`` (one of ``POINTWISE_IDS``) at every point."""
     for i in range(rho.shape[0]):
-        r = rho[i]
-        s = sigma[i]
-        t = tau[i]
-        if fid == 497:
-            a, b, d, f = mgga_x_r2scan_point(r, s, t)
-        elif fid == 498:
-            a, b, d, f = mgga_c_r2scan_point(r, s, t)
-        elif fid == 202:
-            a, b, d, f = mgga_x_tpss_point(r, s, t)
-        elif fid == 231:
-            a, b, d, f = mgga_c_tpss_point(r, s, t)
-        elif fid == 203:
-            a, b, d, f = mgga_x_m06_l_point(r, s, t)
-        elif fid == 233:
-            a, b, d, f = mgga_c_m06_l_point(r, s, t)
-        elif fid == 707:
-            a, b, d, f = mgga_x_task_point(r, s, t)
-        else:
-            a = 0.0
-            b = 0.0
-            d = 0.0
-            f = 0.0
+        a, b, d, f = _pointwise_mgga(fid, rho[i], sigma[i], tau[i])
         e[i] += c * a
         vrho[i] += c * b
         vsigma[i] += c * d
@@ -629,14 +622,23 @@ def eval_pointwise_mgga(fid, c, rho, sigma, tau, e, vrho, vsigma, vtau):
 
 @njit(**_NB)
 def eval_pointwise_gga(fid, c, rho, sigma, e, vrho, vsigma):
-    """Add ``c`` times the GGA ``fid`` (134) at every point."""
+    """Add ``c`` times the GGA ``fid`` (one of ``POINTWISE_GGA_IDS``) at every point."""
     for i in range(rho.shape[0]):
-        if fid == 134:
-            a, b, d = gga_c_pw91_point(rho[i], sigma[i])
-        else:
-            a = 0.0
-            b = 0.0
-            d = 0.0
+        a, b, d = _pointwise_gga(fid, rho[i], sigma[i])
         e[i] += c * a
         vrho[i] += c * b
         vsigma[i] += c * d
+
+
+def eval_pointwise_arrays(fid, rho, sigma, tau=None):
+    """Energy per particle and derivatives of the functional ``fid`` for NumPy arrays: ``(e, vrho, vsigma)`` of a GGA
+    and ``(e, vrho, vsigma, vtau)`` of a meta-GGA."""
+    rho = np.ascontiguousarray(rho, dtype=np.float64).ravel()
+    sigma = np.ascontiguousarray(sigma, dtype=np.float64).ravel()
+    if fid in POINTWISE_GGA_IDS:
+        out = tuple(np.zeros(rho.shape[0]) for _ in range(3))
+        eval_pointwise_gga(fid, 1.0, rho, sigma, *out)
+    else:
+        out = tuple(np.zeros(rho.shape[0]) for _ in range(4))
+        eval_pointwise_mgga(fid, 1.0, rho, sigma, np.ascontiguousarray(tau, dtype=np.float64).ravel(), *out)
+    return out

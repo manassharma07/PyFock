@@ -1,6 +1,7 @@
 """
-Hardware tests of the four-center gradient on the GPU (:mod:`pyfock.Integrals.jk_4c2e_grad_cupy`),
-the two-electron term of ``DFT_Grad`` without density fitting.
+Hardware tests of the four-center integrals on the GPU: the Coulomb and exchange matrices and their gradient
+(:mod:`pyfock.Integrals.jk_4c2e_cupy`, the default), and the gradient with Rys quadrature for both terms
+(:mod:`pyfock.Integrals.jk_4c2e_grad_cupy`), the two-electron term of ``DFT_Grad`` without density fitting.
 
 The CPU kernel (:mod:`pyfock.Integrals.jk_4c2e_grad`, validated against finite differences and
 PySCF in ``tests/test_jk_4c2e_grad.py``) is the value oracle: HF, hybrid and pure-functional
@@ -23,7 +24,7 @@ except cp.cuda.runtime.CUDARuntimeError:
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not GPU_AVAILABLE, reason='CUDA device unavailable')]
 
 from pyfock import Basis, DFT, DFT_Grad, Integrals, Mol
-from pyfock.Integrals import jk_4c2e, jk_4c2e_grad, jk_4c2e_grad_cupy
+from pyfock.Integrals import jk_4c2e, jk_4c2e_cupy, jk_4c2e_grad, jk_4c2e_grad_cupy
 
 
 WATER = [['O', 0.0, 0.05, 0.117], ['H', 0.02, 0.757, -0.467], ['H', 0.0, -0.787, -0.427]]
@@ -52,7 +53,7 @@ def _close(gpu, cpu, rel=1e-11):
 def test_grad_4c2e_matches_cpu(name, exx, atoms):
     _, basis = _basis(atoms, name)
     D = _density(basis)
-    plan = jk_4c2e.build_plan(basis, threshold=1e-12)
+    plan = jk_4c2e.build_plan(basis, threshold=1e-12, scheme='rys')
     cpu = jk_4c2e_grad.grad_4c2e(plan, D, exx)
     gpu = jk_4c2e_grad_cupy.grad_4c2e_cupy(plan, D, exx)
     _close(gpu, cpu)
@@ -62,6 +63,25 @@ def test_grad_4c2e_matches_cpu(name, exx, atoms):
            jk_4c2e_grad.grad_4c2e(plan, D, exx, threshold=1e-8))
     plan_os = jk_4c2e.build_plan(basis, threshold=1e-12, scheme='os')
     _close(jk_4c2e_grad_cupy.grad_4c2e_cupy(plan_os, D, exx), cpu)
+
+
+@pytest.mark.parametrize('name,exchange,atoms', [('def2-SVP', None, TWO_WATERS), ('def2-SVP', (0.19, 0.46, 0.33), TWO_WATERS),
+                                                 ('def2-TZVP', (0.19, 0.46, 0.33), WATER)])
+def test_device_kernels_match_cpu(name, exchange, atoms):
+    """``exchange`` None: 1/r; else the operator ``c1 / r + c2 erf(omega r) / r`` of a range-separated hybrid."""
+    _, basis = _basis(atoms, name)
+    D = _density(basis)
+    plan = jk_4c2e.build_plan(basis, threshold=1e-12, scheme='md', exchange=exchange)
+    J, K = jk_4c2e.direct_jk(plan, D)
+    J_gpu, K_gpu = jk_4c2e_cupy.direct_jk_cupy(plan, cp.asarray(D))
+    _close(J_gpu, J, rel=1e-10)
+    _close(K_gpu, K, rel=1e-10)
+    _close(jk_4c2e_cupy.direct_jk_cupy(plan, D, with_k=False), J, rel=1e-10)
+    for exx in (0.0, 1.0):
+        cpu = jk_4c2e_grad.grad_4c2e(plan, D, exx)
+        gpu = jk_4c2e_cupy.grad_4c2e_device(plan, D, exx)
+        _close(gpu, cpu, rel=1e-9)
+        assert np.abs(gpu.sum(axis=0)).max() < 1e-8
 
 
 @pytest.mark.parametrize('xc,sao,scf_gpu', [('HF', True, True), ('PBE0', False, False), ('PBE', True, True)])

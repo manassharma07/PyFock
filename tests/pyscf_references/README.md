@@ -16,6 +16,9 @@ values (`"value"` in `CHECKS`), so the tests need no PySCF.
 python3 tests/pyscf_references/h2o_pbe_sao_svp.py
 ```
 
+`rvv10.py` is not a case: it holds the rVV10 nonlocal correlation, which PySCF does not have, written out in NumPy
+independently of PyFock. The references of the rVV10 functionals import it.
+
 The values in the tests were produced with PySCF 2.9.0. A newer PySCF version can change the last
 digits, well inside the tolerances (1e-6 Ha, 1e-5 Ha/Bohr). The ASE scripts use the optimized
 geometry from the case's `output.ref.txt`.

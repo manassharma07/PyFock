@@ -54,6 +54,20 @@ once `alpha r² > 46`), the density, the functional, and the two matrix products
 BLAS through `np.dot` with one BLAS thread each. No Python runs inside the region; the per-thread
 workspaces are allocated once per grid and reused.
 
+**Density from the orbitals.** `DFT.scf` passes the occupied orbitals along with the density matrix
+(`density_factor`). On the leaves where they are fewer than the basis functions, a meta-GGA takes the density, its
+gradient and the kinetic energy density from the values and gradients of the orbitals: 4 products with `nocc` columns
+instead of 4 with `n`. LDA and GGA need only one product with the density matrix, so they switch at `n > nocc` and
+`n > 4 nocc`. The results agree to the last digits. XC term of decane (41 occupied orbitals, 356 956 points, Apple M4):
+
+| Functional | Basis | Functions per leaf | Threads | Density matrix (s) | Orbitals (s) |
+|---|---|---|---|---|---|
+| LDA | def2-SVP | 104 | 1 | 0.61 | 0.50 |
+| Meta-GGA (SCAN) | def2-SVP | 104 | 1 | 1.73 | 1.31 |
+| LDA | def2-TZVP | 193 | 4 | 0.45 | 0.33 |
+| GGA (PBE) | def2-TZVP | 193 | 4 | 0.52 | 0.48 |
+| Meta-GGA (SCAN) | def2-TZVP | 193 | 4 | 1.65 | 1.07 |
+
 **Deterministic assembly.** Every macro block writes its unsymmetrized potential-matrix contribution
 `M` (with `V = M + M^T`) into its own slot of a flat store; the full matrix is assembled afterwards
 by row bands, each band written by one thread in a fixed order. The result is bit-for-bit

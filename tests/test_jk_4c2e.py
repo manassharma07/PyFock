@@ -59,7 +59,7 @@ def _pyscf_jk(name, basis):
     return dm * nn, vj / nn, vk / nn
 
 
-@pytest.mark.parametrize("scheme", ["rys", "os"])
+@pytest.mark.parametrize("scheme", ["md", "rys", "os"])
 @pytest.mark.parametrize("mode", ["direct", "sparse", "dense"])
 def test_jk_matches_pyscf(scheme, mode):
     _, basis = _basis("def2-SVP")
@@ -81,7 +81,7 @@ def test_jk_matches_pyscf(scheme, mode):
 
 @pytest.mark.parametrize("basis_name", ["def2-TZVP", "def2-QZVP"])
 def test_schemes_threads_and_stores_agree(basis_name):
-    """f (TZVP) and g (QZVP) shells: both schemes, 1 vs all threads, direct vs stored."""
+    """f (TZVP) and g (QZVP) shells: the three schemes, 1 vs all threads, direct vs stored."""
     _, basis = _basis(basis_name)
     rng = np.random.default_rng(7)
     c = rng.standard_normal((basis.bfs_nao, 5))
@@ -92,18 +92,40 @@ def test_schemes_threads_and_stores_agree(basis_name):
     J, K = jk_4c2e.direct_jk(plan_rys, dmat)
     J_os, K_os = jk_4c2e.direct_jk(plan_os, dmat)
     assert np.abs(J_os - J).max() < 1e-10 and np.abs(K_os - K).max() < 1e-10
+    plan_md = jk_4c2e.build_plan(basis, threshold=1e-13, scheme="md")
+    J_md, K_md = jk_4c2e.direct_jk(plan_md, dmat)
+    assert np.abs(J_md - J).max() < 1e-10 and np.abs(K_md - K).max() < 1e-10
     nmax = numba.get_num_threads()
-    numba.set_num_threads(1)
-    try:
-        J1, K1 = jk_4c2e.direct_jk(plan_os, dmat)
-    finally:
-        numba.set_num_threads(nmax)
-    assert np.abs(J1 - J_os).max() < 1e-11 and np.abs(K1 - K_os).max() < 1e-11
-    for dense in (False, True):
-        jk_4c2e.store_integrals(plan_os, dense=dense)
-        Js, Ks = jk_4c2e.stored_jk(plan_os, dmat)
-        assert np.abs(Js - J).max() < 1e-10 and np.abs(Ks - K).max() < 1e-10
-    assert jk_4c2e.store_size_gb(plan_os, dense=True) == pytest.approx(plan_os.store_gb)
+    for plan, Jn, Kn in ((plan_os, J_os, K_os), (plan_md, J_md, K_md)):
+        numba.set_num_threads(1)
+        try:
+            J1, K1 = jk_4c2e.direct_jk(plan, dmat)
+        finally:
+            numba.set_num_threads(nmax)
+        assert np.abs(J1 - Jn).max() < 1e-11 and np.abs(K1 - Kn).max() < 1e-11
+        for dense in (False, True):
+            jk_4c2e.store_integrals(plan, dense=dense)
+            Js, Ks = jk_4c2e.stored_jk(plan, dmat)
+            assert np.abs(Js - J).max() < 1e-10 and np.abs(Ks - K).max() < 1e-10
+        assert jk_4c2e.store_size_gb(plan, dense=True) == pytest.approx(plan.store_gb)
+
+
+def test_exchange_of_a_range_separated_hybrid_in_one_pass():
+    """c1/r + c2 erf(omega r)/r at once against the two passes of the Rys scheme, J unchanged."""
+    _, basis = _basis("def2-TZVP")
+    rng = np.random.default_rng(3)
+    c = rng.standard_normal((basis.bfs_nao, 5))
+    dmat = c @ c.T
+    J, K = jk_4c2e.direct_jk(jk_4c2e.build_plan(basis, threshold=1e-13, scheme="rys"), dmat)
+    K_lr = jk_4c2e.direct_jk(jk_4c2e.build_plan(basis, threshold=1e-13, scheme="rys", omega=0.33), dmat, with_k="only")
+    for c1, c2 in ((0.19, 0.46), (0.0, 1.0), (0.25, -0.25), (0.4, 0.0)):
+        plan = jk_4c2e.build_plan(basis, threshold=1e-13, exchange=(c1, c2, 0.33))
+        reference = c1 * K + c2 * K_lr
+        J1, K1 = jk_4c2e.direct_jk(plan, dmat)
+        assert np.abs(J1 - J).max() < 1e-10 and np.abs(K1 - reference).max() < 1e-10
+        jk_4c2e.store_integrals(plan)
+        J1, K1 = jk_4c2e.stored_jk(plan, dmat)
+        assert np.abs(J1 - J).max() < 1e-10 and np.abs(K1 - reference).max() < 1e-10
 
 
 def _scf(xc, sao, mode, rys=True, pyscf_grids=False):

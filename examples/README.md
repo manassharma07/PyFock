@@ -35,6 +35,8 @@ Extras that some examples need are listed in the last column. Install them with
 | [ex10_DFT_D3_dispersion.py](ex10_DFT_D3_dispersion.py) | DFT-D3 dispersion correction | `dftd3` |
 | [ex11_DFT_ECP.py](ex11_DFT_ECP.py) | Effective core potentials: hydrogen iodide | |
 | [ex12_DFT_performance_options.py](ex12_DFT_performance_options.py) | Settings for speed and memory: `save_ao_values`, memory budget, algorithms | |
+| [ex43_DFT_range_separated_hybrids.py](ex43_DFT_range_separated_hybrids.py) | CAM-B3LYP, wB97X, wB97M-V and other range-separated hybrids: energy and gradient | |
+| [ex44_DFT_nonlocal_correlation.py](ex44_DFT_nonlocal_correlation.py) | Dispersion with VV10 and rVV10: the water dimer with SCAN and SCAN-rVV10 | |
 
 ## Properties
 
@@ -107,7 +109,7 @@ Without them, `DFT`, `DFT_Grad`, `Grids`, the cube file functions and the ASE ca
 | [gpu/ex01_DFT_first_calculation_gpu.py](gpu/ex01_DFT_first_calculation_gpu.py) | ex01 | A DFT energy on the GPU |
 | [gpu/ex04_DFT_functionals_gpu.py](gpu/ex04_DFT_functionals_gpu.py) | ex04 | LDA, GGA and meta-GGA functionals |
 | [gpu/ex05_DFT_hybrids_and_HF_gpu.py](gpu/ex05_DFT_hybrids_and_HF_gpu.py) | ex05 | Hybrids and Hartree-Fock (RI-K), compared with the CPU |
-| [gpu/ex07_DFT_without_density_fitting_gpu.py](gpu/ex07_DFT_without_density_fitting_gpu.py) | ex07 | Four-center integrals, stored or direct |
+| [gpu/ex07_DFT_without_density_fitting_gpu.py](gpu/ex07_DFT_without_density_fitting_gpu.py) | ex07 | Four-center integrals, evaluated on the device |
 | [gpu/ex09_DFT_XC_grids_gpu.py](gpu/ex09_DFT_XC_grids_gpu.py) | ex09 | Integration grids built on the GPU |
 | [gpu/ex11_DFT_ECP_gpu.py](gpu/ex11_DFT_ECP_gpu.py) | ex11 | Effective core potentials |
 | [gpu/ex12_DFT_performance_options_gpu.py](gpu/ex12_DFT_performance_options_gpu.py) | ex12 | Dynamic precision |
@@ -120,6 +122,8 @@ Without them, `DFT`, `DFT_Grad`, `Grids`, the cube file functions and the ASE ca
 | [gpu/ex25_sDFT_Harris_step_gpu.py](gpu/ex25_sDFT_Harris_step_gpu.py) | ex25 | The Harris energy after subsystem DFT |
 | [gpu/ex34_Integrals_one_electron_gpu.py](gpu/ex34_Integrals_one_electron_gpu.py) | ex34 | One-electron integrals as CuPy arrays |
 | [gpu/ex35_Integrals_two_electron_gpu.py](gpu/ex35_Integrals_two_electron_gpu.py) | ex35 | Three- and two-center integrals as CuPy arrays |
+| [gpu/ex43_DFT_range_separated_hybrids_gpu.py](gpu/ex43_DFT_range_separated_hybrids_gpu.py) | ex43 | Range-separated hybrids: energy and gradient of decane |
+| [gpu/ex44_DFT_nonlocal_correlation_gpu.py](gpu/ex44_DFT_nonlocal_correlation_gpu.py) | ex44 | VV10 and rVV10 |
 
 ## Notebooks
 

@@ -18,6 +18,9 @@ between the Cartesian components, with primitives screened point by point), dens
 the functional, and the contractions, which call BLAS through ``np.dot`` with one thread
 each. No Python runs inside the parallel region.
 
+With the occupied orbitals (``density_factor``) the density of a leaf comes from their values
+where they are few enough, which saves matrix products, most of all for the meta-GGAs.
+
 The potential matrix contribution of every macro block is kept in its own slot and
 assembled afterwards by row bands, so the result does not depend on the number of
 threads and no thread ever writes to another thread's rows.
@@ -299,14 +302,23 @@ class XCPlan:
         self.cache = AOCache(self, nd, data, ptr)
         return self.cache
 
-    def bins(self, nthreads, cached):
-        """Static schedule: macro blocks per thread, longest processing time first."""
-        key = (int(nthreads), bool(cached))
+    def bins(self, nthreads, cached, family=2, nocc=0):
+        """Static schedule: macro blocks per thread, longest processing time first. ``family`` and ``nocc`` matter
+        when the density comes from ``nocc`` orbitals on some leaves (:func:`eval_xc_3`)."""
+        n = self.leaf_nbf.astype(np.float64)
+        orbitals = density_from_orbitals_mask(family, n, nocc)
+        key = (int(nthreads), bool(cached)) + ((int(family), int(nocc)) if orbitals.any() else ())
         if key in self._bins:
             return self._bins[key]
         # with the basis functions cached the linear part is only the gather and the elementwise work
         alpha = 12.0 if cached else 60.0
-        self._bins[key] = longest_first_bins(self._macro_gemm + alpha * self._macro_lin, nthreads)
+        gemm = self._macro_gemm
+        if orbitals.any():
+            k = (self.leaf_hi - self.leaf_lo).astype(np.float64)
+            products = 4.0 if family == 4 else 1.0
+            density = np.where(orbitals, (1.0 if family == 1 else 4.0) * nocc, products * n)
+            gemm = np.add.reduceat(2.0 * k * n * (density + products * n), self.macro_leaf_lo)
+        self._bins[key] = longest_first_bins(gemm + alpha * self._macro_lin, nthreads)
         return self._bins[key]
 
 
@@ -348,7 +360,10 @@ def _get_plan(basis, coords, weights, ncores, leaf_size, leaves_per_macro, scree
 def _functional_full_grid(funcs, xc_family, rho, sigma, tau, ncores):
     """Energy per particle and derivatives of the summed functionals on the whole grid,
     evaluated in chunks on ``ncores`` threads (pylibxc and NumPy release the GIL for the
-    heavy parts)."""
+    heavy parts). ``funcs`` may also be a function of the whole grid (``grid_functional`` of
+    :func:`eval_xc_3`)."""
+    if callable(funcs):
+        return (*funcs(rho, sigma), None)
     ng = rho.shape[0]
     e = np.zeros(ng)
     vrho = np.zeros(ng)
@@ -412,13 +427,9 @@ def _resolve_native_kernel_functionals(funcs, use_libxc):
     for kind, fid, fam in funcs:
         if kind != 'native':
             return None
-        if XC.is_hybrid(int(fid)):
-            for coef, cid in XC.get_hybrid_components(int(fid)):
-                fids.append(int(cid))
-                coefs.append(float(coef))
-        else:
-            fids.append(int(fid))
-            coefs.append(1.0)
+        for coef, cid in XC.get_hybrid_components(int(fid)):
+            fids.append(int(cid))
+            coefs.append(float(coef))
     if not all(fid in INKERNEL_FUNCTIONALS for fid in fids):
         return None
     return np.asarray(fids, dtype=np.int64), np.asarray(coefs, dtype=np.float64)
@@ -430,8 +441,13 @@ _EMPTY_I = np.zeros(1, dtype=np.int64)
 
 
 
+def density_from_orbitals_mask(family, n, nocc):
+    """:func:`~pyfock.Integrals.eval_xc_3_helpers.density_from_orbitals` for an array of leaves."""
+    return (nocc > 0) & ((4 * nocc if family == 2 else nocc) < n)
+
+
 def _run_kernel(plan, mode, nd, fam, dmat, fids, coefs, cache, bin_ptr, bin_blocks, nthreads, V_store, exc_M, nel_M,
-                rho_g=None, grad_g=None, tau_g=None, vrho_g=None, vsigma_g=None, vtau_g=None):
+                rho_g=None, grad_g=None, tau_g=None, vrho_g=None, vsigma_g=None, vtau_g=None, factor=None):
     """Launch :func:`_xc3_kernel` for ``plan`` (see its documentation for ``mode``). BLAS must be
     limited to one thread by the caller."""
     sd = plan.shell
@@ -444,7 +460,7 @@ def _run_kernel(plan, mode, nd, fam, dmat, fids, coefs, cache, bin_ptr, bin_bloc
         cache_ptr = cache.ptr
     ws, iws = plan.workspace(nthreads, xc_workspace_size(plan.max_k, plan.max_nb, plan.max_nbM),
                              plan.nsh + plan.max_nb)
-    _xc3_kernel(mode, nd, fam, plan.coords, plan.weights, dmat,
+    _xc3_kernel(mode, nd, fam, plan.coords, plan.weights, dmat, _EMPTY2 if factor is None else factor,
                 sd['sh_coords'], sd['sh_rcut2'], sd['sh_nprim'], sd['sh_expnts'], sd['sh_bf0'], sd['sh_nbf'],
                 sd['sh_L'], sd['bf_lmn'], sd['bf_coef'],
                 plan.leaf_lo, plan.leaf_hi, plan.leaf_sh_ptr, plan.leaf_sh,
@@ -463,7 +479,7 @@ def _run_kernel(plan, mode, nd, fam, dmat, fids, coefs, cache, bin_ptr, bin_bloc
 def eval_xc_3(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False, spin=0, ncores=2, blocksize=5000,
               list_nonzero_indices=None, count_nonzero_indices=None, list_ao_values=None, list_ao_grad_values=None,
               debug=False, print_nelec=True, plan=None, leaf_size=256, leaves_per_macro=16, xc_bf_screen=True,
-              force_two_pass=False):
+              force_two_pass=False, grid_functional=None, density_factor=None):
     """
     Exchange-correlation energy and potential matrix for a density matrix, algorithm 3
     (the CPU default; see the module documentation).
@@ -500,6 +516,15 @@ def eval_xc_3(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False, spin
     force_two_pass : bool
         Evaluate the functional on the whole grid between two passes even when it could be
         evaluated inside the kernel (only for testing that path).
+    grid_functional : callable, optional
+        Used instead of ``funcid``: ``grid_functional(rho, sigma)`` returns the energy per electron and the
+        derivatives with respect to ``rho`` and ``sigma`` on all points of the grid at once, in the order of the
+        plan (the nonlocal correlation of :mod:`pyfock.Integrals.nonlocal_correlation_matrix`).
+    density_factor : (nbf, nocc) ndarray, optional
+        ``dmat = density_factor @ density_factor.T`` (the occupied orbitals in the Cartesian AO basis times the
+        square roots of their occupations). The density is then taken from the orbitals on the leaves where this is
+        cheaper than from ``dmat``: with ``nocc`` below the number of basis functions of the leaf (GGAs: below a
+        quarter of it), which saves up to half of the matrix products of a meta-GGA.
 
     Returns
     -------
@@ -515,8 +540,11 @@ def eval_xc_3(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False, spin
     nthreads = min(ncores, int(numba.config.NUMBA_NUM_THREADS))
     numba.set_num_threads(nthreads)
 
-    funcs, xc_family = _xc_functionals(funcid, use_libxc)
-    native = None if force_two_pass else _resolve_native_kernel_functionals(funcs, use_libxc)
+    if grid_functional is not None:
+        funcs, xc_family, native = grid_functional, 2, None
+    else:
+        funcs, xc_family = _xc_functionals(funcid, use_libxc)
+        native = None if force_two_pass else _resolve_native_kernel_functionals(funcs, use_libxc)
     nd = 1 if xc_family == 1 else 4
 
     cache = None
@@ -540,8 +568,11 @@ def eval_xc_3(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False, spin
     dmat = np.ascontiguousarray(dmat, dtype=np.float64)
     if dmat.shape != (nbf, nbf):
         raise ValueError('dmat has the wrong shape.')
+    density_factor = np.ascontiguousarray(np.zeros((nbf, 0)) if density_factor is None else density_factor, dtype=np.float64)
+    if density_factor.ndim != 2 or density_factor.shape[0] != nbf:
+        raise ValueError('density_factor has the wrong shape.')
 
-    bin_ptr, bin_blocks = plan.bins(nthreads, bool(use_cache))
+    bin_ptr, bin_blocks = plan.bins(nthreads, bool(use_cache), xc_family, density_factor.shape[1])
     V_store = np.empty(int(plan.store_ptr[-1]), dtype=np.float64)
     exc_M = np.zeros(plan.nmacro)
     nel_M = np.zeros(plan.nmacro)
@@ -553,7 +584,7 @@ def eval_xc_3(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False, spin
             fids, coefs = native
             t0 = timer()
             _run_kernel(plan, 0, nd, xc_family, dmat, fids, coefs, cache, bin_ptr, bin_blocks, nthreads,
-                        V_store, exc_M, nel_M)
+                        V_store, exc_M, nel_M, factor=density_factor)
             timings['kernel'] = timer() - t0
             efunc = float(np.sum(exc_M))
             nelec = float(np.sum(nel_M))
@@ -564,7 +595,7 @@ def eval_xc_3(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False, spin
             tau_g = np.empty(ng) if xc_family == 4 else _EMPTY
             t0 = timer()
             _run_kernel(plan, 1, nd, xc_family, dmat, _EMPTY_I, _EMPTY, cache, bin_ptr, bin_blocks, nthreads,
-                        V_store, exc_M, nel_M, rho_g=rho_g, grad_g=grad_g, tau_g=tau_g)
+                        V_store, exc_M, nel_M, rho_g=rho_g, grad_g=grad_g, tau_g=tau_g, factor=density_factor)
             timings['kernel_rho'] = timer() - t0
             t0 = timer()
             sigma_g = np.einsum('ki,ki->i', grad_g, grad_g) if xc_family >= 2 else None

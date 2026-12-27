@@ -1138,7 +1138,7 @@ def nonzero_ao_indices_cupy(basis, coords, blocksize, nblocks, ngrids, cp_stream
     nonzero_indices_mask = cp.zeros((nblocks+1, basis.bfs_nao), dtype='uint8')
 
     coords = cp.asarray(coords, dtype=cp.float64)
-    thread_x = min(nblocks, 4) #iblock
+    thread_x = min(nblocks+1, 4) #iblock
     thread_y = min(basis.bfs_nao, 128) #ibf
     blocks_per_grid = ((nblocks+1 + (thread_x - 1))//thread_x, (basis.bfs_nao + (thread_y - 1))//thread_y)
     # print(blocks_per_grid) 

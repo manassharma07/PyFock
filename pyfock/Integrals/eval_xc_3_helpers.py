@@ -14,7 +14,7 @@ from numba import njit, prange
 from pyfock.XC import (lda_x, lda_c_vwn, lda_c_vwn_rpa, lda_c_pz, lda_c_pz_mod, lda_c_pw, lda_c_pw_mod,
                        gga_x_pbe, gga_c_pbe, gga_x_pbe_sol, gga_c_pbe_sol, gga_x_rpbe, gga_x_pw91,
                        gga_c_p86, gga_x_b88, gga_c_lyp)
-from pyfock.XC.pointwise import eval_pointwise_mgga, eval_pointwise_gga, POINTWISE_IDS
+from pyfock.XC.pointwise import eval_pointwise_mgga, eval_pointwise_gga, POINTWISE_GGA_IDS, POINTWISE_IDS
 
 _NB = dict(cache=True, nogil=True, fastmath=True, error_model='numpy')
 
@@ -22,6 +22,8 @@ _NB = dict(cache=True, nogil=True, fastmath=True, error_model='numpy')
 # implemented functional (LDA, GGA, meta-GGA; hybrids through their components). LibXC
 # functionals go through the two-pass path.
 INKERNEL_FUNCTIONALS = frozenset((1, 7, 8, 9, 10, 12, 13, 101, 106, 109, 116, 117, 130, 131, 132, 133)) | POINTWISE_IDS
+
+_POINTWISE_GGA = tuple(sorted(POINTWISE_GGA_IDS))
 
 LMAX = 8          # highest angular momentum of the power tables (per-shell polynomial x^l y^m z^n)
 EXP_CUTOFF = 46.0  # exp(-46) ~ 1e-20: a primitive beyond this is dropped at that point
@@ -138,10 +140,10 @@ def _xc_native_eval(fids, coefs, rho, sigma, tau, e, vrho, vsigma, vtau):
     for f in range(fids.shape[0]):
         fid = fids[f]
         c = coefs[f]
-        if fid >= 200:
-            eval_pointwise_mgga(fid, c, rho, sigma, tau, e, vrho, vsigma, vtau)
-        elif fid == 134:
+        if fid in _POINTWISE_GGA:
             eval_pointwise_gga(fid, c, rho, sigma, e, vrho, vsigma)
+        elif fid >= 200:
+            eval_pointwise_mgga(fid, c, rho, sigma, tau, e, vrho, vsigma, vtau)
         elif fid == 1:
             a, b = _f_1(rho)
             _acc2(e, vrho, a, b, c)
@@ -1018,8 +1020,18 @@ def _build_ao_cache_kernel(coords, leaf_lo, leaf_hi, leaf_sh_ptr, leaf_sh, leaf_
 # ---------------------------------------------------------------------------------------
 # The kernel
 # ---------------------------------------------------------------------------------------
+@njit(cache=True, nogil=True, inline='always')
+def density_from_orbitals(fam, n, nocc):
+    """Whether ``nocc`` orbitals give the density of a leaf with ``n`` basis functions with fewer
+    operations than its density matrix: the values (and derivatives) of the orbitals take 1 (LDA) or 4
+    products with ``nocc`` columns, the density matrix takes 1 (LDA, GGA) or 4 (meta-GGA) with ``n``."""
+    if fam == 2:
+        return 0 < 4 * nocc < n
+    return 0 < nocc < n
+
+
 @njit(parallel=True, **_NB)
-def _xc3_kernel(mode, nd, fam, coords, weights, dmat,
+def _xc3_kernel(mode, nd, fam, coords, weights, dmat, factor,
                 sh_coords, sh_rcut2, sh_nprim, sh_expnts, sh_bf0, sh_nbf, sh_L, bf_lmn, bf_coef,
                 leaf_lo, leaf_hi, leaf_sh_ptr, leaf_sh,
                 macro_leaf_lo, macro_leaf_hi, macro_sh_ptr, macro_sh, macro_bf_ptr, macro_bf, store_ptr,
@@ -1035,7 +1047,12 @@ def _xc3_kernel(mode, nd, fam, coords, weights, dmat,
     mode 0: density, functional (``fids``/``coefs``, Numba) and potential in one pass;
     mode 1: density (and gradient, tau) only, written to ``rho_g``, ``grad_g``, ``tau_g``;
     mode 2: potential only, from ``vrho_g``, ``vsigma_g``, ``vtau_g`` and ``grad_g``.
+
+    ``factor`` (``(nbf, nocc)`` with ``dmat = factor @ factor.T``, or without columns) gives the
+    density from the orbitals on the leaves where that takes fewer operations than the density
+    matrix (:func:`density_from_orbitals`).
     """
+    nocc = factor.shape[1]
     nsh = sh_coords.shape[0]
     kn = max_k * max_nb
     for t in prange(nthreads):
@@ -1045,8 +1062,8 @@ def _xc3_kernel(mode, nd, fam, coords, weights, dmat,
         o += 4 * kn
         B_buf = w[o:o + 4 * kn]
         o += 4 * kn
-        F_buf = w[o:o + 3 * kn]
-        o += 3 * kn
+        F_buf = w[o:o + 4 * kn]
+        o += 4 * kn
         Ds_buf = w[o:o + max_nb * max_nb]
         o += max_nb * max_nb
         M_buf = w[o:o + max_nb * max_nb]
@@ -1123,43 +1140,76 @@ def _xc3_kernel(mode, nd, fam, coords, weights, dmat,
                     ao = ao_buf[:nd * k * n].reshape(nd, k, n)
                     _eval_ao_block(coords, lo, k, leaf_sh, q0, nshb, sh_coords, sh_rcut2, sh_nprim, sh_expnts,
                                    sh_bf0, sh_nbf, sh_L, bf_lmn, bf_coef, nd, ao)
-                # ---- density matrix of the leaf and the density
-                Ds = Ds_buf[:n * n].reshape(n, n)
-                for i in range(n):
-                    ri = ridx[i]
-                    for j in range(n):
-                        Ds[i, j] = D_M[ri, ridx[j]]
-                F = F_buf[:k * n].reshape(k, n)
-                np.dot(ao[0], Ds, F)
-                for kk in range(k):
-                    s0 = 0.0
-                    for j in range(n):
-                        s0 += F[kk, j] * ao[0, kk, j]
-                    rho[kk] = s0
-                if fam >= 2:
-                    for kk in range(k):
-                        sx = 0.0
-                        sy = 0.0
-                        sz = 0.0
-                        for j in range(n):
-                            f = F[kk, j]
-                            sx += f * ao[1, kk, j]
-                            sy += f * ao[2, kk, j]
-                            sz += f * ao[3, kk, j]
-                        gx[kk] = 2.0 * sx
-                        gy[kk] = 2.0 * sy
-                        gz[kk] = 2.0 * sz
-                        sigma[kk] = gx[kk] * gx[kk] + gy[kk] * gy[kk] + gz[kk] * gz[kk]
-                if fam == 4:
-                    H = F_buf[:3 * k * n].reshape(3 * k, n)
-                    A3 = ao[1:4].reshape(3 * k, n)
-                    np.dot(A3, Ds, H)
+                # ---- density: from the orbitals on the leaf, or from its density matrix
+                if density_from_orbitals(fam, n, nocc):
+                    C = Ds_buf[:n * nocc].reshape(n, nocc)
+                    for i in range(n):
+                        gi = macro_bf[p0 + ridx[i]]
+                        for j in range(nocc):
+                            C[i, j] = factor[gi, j]
+                    P = F_buf[:nd * k * nocc].reshape(nd, k, nocc)
+                    np.dot(ao.reshape(nd * k, n), C, P.reshape(nd * k, nocc))
                     for kk in range(k):
                         s0 = 0.0
-                        for c in range(3):
+                        for j in range(nocc):
+                            s0 += P[0, kk, j] * P[0, kk, j]
+                        rho[kk] = s0
+                        if fam >= 2:
+                            sx = 0.0
+                            sy = 0.0
+                            sz = 0.0
+                            st = 0.0
+                            for j in range(nocc):
+                                f = P[0, kk, j]
+                                dx = P[1, kk, j]
+                                dy = P[2, kk, j]
+                                dz = P[3, kk, j]
+                                sx += f * dx
+                                sy += f * dy
+                                sz += f * dz
+                                st += dx * dx + dy * dy + dz * dz
+                            gx[kk] = 2.0 * sx
+                            gy[kk] = 2.0 * sy
+                            gz[kk] = 2.0 * sz
+                            sigma[kk] = gx[kk] * gx[kk] + gy[kk] * gy[kk] + gz[kk] * gz[kk]
+                            tau[kk] = 0.5 * st
+                else:
+                    Ds = Ds_buf[:n * n].reshape(n, n)
+                    for i in range(n):
+                        ri = ridx[i]
+                        for j in range(n):
+                            Ds[i, j] = D_M[ri, ridx[j]]
+                    F = F_buf[:k * n].reshape(k, n)
+                    np.dot(ao[0], Ds, F)
+                    for kk in range(k):
+                        s0 = 0.0
+                        for j in range(n):
+                            s0 += F[kk, j] * ao[0, kk, j]
+                        rho[kk] = s0
+                    if fam >= 2:
+                        for kk in range(k):
+                            sx = 0.0
+                            sy = 0.0
+                            sz = 0.0
                             for j in range(n):
-                                s0 += ao[1 + c, kk, j] * H[c * k + kk, j]
-                        tau[kk] = 0.5 * s0
+                                f = F[kk, j]
+                                sx += f * ao[1, kk, j]
+                                sy += f * ao[2, kk, j]
+                                sz += f * ao[3, kk, j]
+                            gx[kk] = 2.0 * sx
+                            gy[kk] = 2.0 * sy
+                            gz[kk] = 2.0 * sz
+                            sigma[kk] = gx[kk] * gx[kk] + gy[kk] * gy[kk] + gz[kk] * gz[kk]
+                    if fam == 4:
+                        H = F_buf[:3 * k * n].reshape(3 * k, n)
+                        A3 = ao[1:4].reshape(3 * k, n)
+                        np.dot(A3, Ds, H)
+                        for kk in range(k):
+                            s0 = 0.0
+                            for c in range(3):
+                                for j in range(n):
+                                    s0 += ao[1 + c, kk, j] * H[c * k + kk, j]
+                            tau[kk] = 0.5 * s0
                 if mode == 1:
                     for kk in range(k):
                         rho_g[lo + kk] = rho[kk]
@@ -1230,7 +1280,7 @@ def _xc3_kernel(mode, nd, fam, coords, weights, dmat,
 
 def xc_workspace_size(max_k, max_nb, max_nbM):
     """Doubles per thread the XC kernel needs (see the slicing at the top of its thread loop)."""
-    return 11 * max_k * max_nb + 2 * max_nb * max_nb + 2 * max_nbM * max_nbM + 10 * max_k
+    return 12 * max_k * max_nb + 2 * max_nb * max_nb + 2 * max_nbM * max_nbM + 10 * max_k
 
 
 @njit(parallel=True, **_NB)

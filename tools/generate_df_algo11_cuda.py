@@ -17,7 +17,7 @@ def generate():
             'from .df_algo11_cuda_core import evaluate_item\n\n',
             'KERNELS = {}\n']
     args = ('orbital, auxiliary, shells, aux_shells, pairs, items, offsets, values, data_x, data_w, '
-            'masked, mask')
+            'masked, mask, omega2')
     for a, b, c in product(range(7), repeat=3):
         n = (a + 1) * (a + 2) * (b + 1) * (b + 2) * (c + 1) * (c + 2) // 8
         cooperative = n > 540

@@ -52,7 +52,8 @@ import numba
 from numba import njit, prange
 from timeit import default_timer as timer
 
-from .rys_helpers import Roots, Recur_3c2e_new, Shift_3c2e
+from .rys_attenuation import attenuation_theta, roots_attenuated
+from .rys_helpers import Recur_3c2e_new, Shift_3c2e
 from .df_algo10_helpers import STRICT_PAIR_CUTOFF, EXP_ARG_CUTOFF
 from .df_algo11_helpers import _lpt_bins
 from . import df_algo12_helpers as a12
@@ -134,7 +135,7 @@ def _pair_grad_near(I, J, rc, wmax, coeff, cmax_aux, thr_grad, atom_a, atom_b, a
                     roots, weights, gx, gy, gz, Sx, Sy, Sz, dAx, dAy, dAz, dCx, dCy, dCz, Wk, Wp,
                     pp_alpha, pp_beta, pp_gamma, pp_px, pp_py, pp_pz, pp_ip, pp_jp, pp_br,
                     ax_, ay_, az_, bx_, by_, bz_, cx_, cy_, cz_,
-                    mode, Grows, row_of, sao_fit, c2s_flat, c2s_off, sph_off, aux_nsph):
+                    mode, Grows, row_of, sao_fit, c2s_flat, c2s_off, sph_off, aux_nsph, omega2):
     """
     Add to ``gacc[atom, :]`` the near-field part of ``sum_{ij in (I,J), P} w_ij D_ij c_P d(ij|P)/dR``
     with the row weights ``rc`` of :func:`_row_weights`: the same primitive pairs, auxiliary shells and
@@ -146,6 +147,7 @@ def _pair_grad_near(I, J, rc, wmax, coeff, cmax_aux, thr_grad, atom_a, atom_b, a
     ``row_of[i, j]`` of ``Grows`` holds ``Gamma^P_ij`` in the fit space (spherical when ``sao_fit``,
     mapped onto the Cartesian functions with the per-shell tables ``c2s_*``), ``-1`` marks a pair the
     energy leaves out, and a block is skipped when ``Q_pair Q_aux max|Gamma|`` is below ``thr_grad``.
+    ``omega2 > 0`` differentiates the integrals of ``erf(omega r) / r``.
     """
     nA = shell_nbf[I]
     nB = shell_nbf[J]
@@ -288,7 +290,7 @@ def _pair_grad_near(I, J, rc, wmax, coeff, cmax_aux, thr_grad, atom_a, atom_b, a
                 two_gq = 2.0 * gamma_q
                 rho = gamma_p * gamma_q / (gamma_p + gamma_q)
                 gpq_sqrt = np.sqrt(gamma_p * gamma_q)
-                Roots(nroots, rho * pqsq, roots, weights)
+                roots_attenuated(nroots, rho * pqsq, attenuation_theta(rho, omega2), roots, weights)
                 pref = 2.0 * np.sqrt(rho / PI)
                 for ia in range(nA):
                     ca = pref * bf_coef[a0 + ia, ip]
@@ -442,7 +444,7 @@ def _grad_near_pass(bin_off, bin_items, pair_I, pair_J, dmat, coeff, cmax_aux, t
                             ppi[tid, 0], ppi[tid, 1], ppi[tid, 2],
                             comp[tid, 0], comp[tid, 1], comp[tid, 2], comp[tid, 3], comp[tid, 4],
                             comp[tid, 5], comp[tid, 6], comp[tid, 7], comp[tid, 8],
-                            0, no_rows, no_row_of, False, no_tab, no_idx, no_idx, no_idx)
+                            0, no_rows, no_row_of, False, no_tab, no_idx, no_idx, no_idx, 0.0)
     grad = np.zeros((natoms, 3))
     for t in range(nthreads):
         for a in range(natoms):
@@ -453,7 +455,7 @@ def _grad_near_pass(bin_off, bin_items, pair_I, pair_J, dmat, coeff, cmax_aux, t
 
 @njit(parallel=True, cache=True, fastmath=True, error_model="numpy", nogil=True, boundscheck=False)
 def _grad_near_pass_rows(bin_off, bin_items, pair_I, pair_J, Grows, row_of, sao_fit, c2s_flat, c2s_off,
-                         sph_off, aux_nsph, thr_grad, shell_atom, aux_atom, natoms,
+                         sph_off, aux_nsph, omega2, thr_grad, shell_atom, aux_atom, natoms,
                          bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
                          aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
                          Q_pair, Q_aux, threshold, pp_group, grp_branch, ff, dims):
@@ -495,7 +497,7 @@ def _grad_near_pass_rows(bin_off, bin_items, pair_I, pair_J, Grows, row_of, sao_
                             ppi[tid, 0], ppi[tid, 1], ppi[tid, 2],
                             comp[tid, 0], comp[tid, 1], comp[tid, 2], comp[tid, 3], comp[tid, 4],
                             comp[tid, 5], comp[tid, 6], comp[tid, 7], comp[tid, 8],
-                            1, Grows, row_of, sao_fit, c2s_flat, c2s_off, sph_off, aux_nsph)
+                            1, Grows, row_of, sao_fit, c2s_flat, c2s_off, sph_off, aux_nsph, omega2)
     grad = np.zeros((natoms, 3))
     for t in range(nthreads):
         for a in range(natoms):
@@ -793,7 +795,7 @@ def _near_args(plan):
             plan.Q_pair, plan.Q_aux, plan.threshold)
 
 
-def grad_contract_rows(plan, Grows, row_of, fit_tables=None, threshold_grad=1e-11):
+def grad_contract_rows(plan, Grows, row_of, fit_tables=None, threshold_grad=1e-11, omega=0.0):
     """
     ``grad[A, d] = sum_{ij, P} Gamma^P_ij d(ij|P)/dR_{A,d}`` over both triangles, for a weight that is
     symmetric in ``(i, j)`` and stored per function pair: ``Gamma^P_ij`` is row ``row_of[i, j]``
@@ -802,6 +804,7 @@ def grad_contract_rows(plan, Grows, row_of, fit_tables=None, threshold_grad=1e-1
     ``(c2s_flat, c2s_off, sph_off, aux_nsph)`` when the columns are spherical fit functions (SAO),
     ``None`` when they are the Cartesian auxiliary functions.  The plan must be built with
     ``far_field=False`` (algorithm 11), since the exchange contracts the integrals themselves.
+    With ``omega`` the integrals are those of ``erf(omega r) / r``.
 
     Returns the ``(natoms, 3)`` gradient term.
     """
@@ -821,7 +824,7 @@ def grad_contract_rows(plan, Grows, row_of, fit_tables=None, threshold_grad=1e-1
     cost = plan.cost_nf_pair[work] + 1.0
     bin_off, bin_items = _lpt_bins(work, cost, nthreads)
     return _grad_near_pass_rows(bin_off, bin_items, plan.pair_I, plan.pair_J, Grows, row_of, sao_fit,
-                                c2s_flat, c2s_off, sph_off, aux_nsph, float(threshold_grad),
+                                c2s_flat, c2s_off, sph_off, aux_nsph, float(omega) ** 2, float(threshold_grad),
                                 plan.shell_atom, plan.aux_atom_mol, plan.natoms_mol, *_near_args(plan),
                                 plan.pp_group, plan.grp_branch_eff, plan.ff_eff, plan.dims)
 

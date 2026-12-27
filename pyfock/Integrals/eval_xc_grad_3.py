@@ -326,7 +326,7 @@ def _macro_atoms(plan, atom_idx):
 def eval_xc_grad_3(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False, ncores=2, blocksize=5000,
                    list_nonzero_indices=None, count_nonzero_indices=None, debug=False, grids=None,
                    grid_response=False, plan=None, leaf_size=256, leaves_per_macro=16, xc_bf_screen=True,
-                   force_two_pass=False):
+                   force_two_pass=False, grid_functional=None):
     """
     Exchange-correlation contribution to the nuclear gradient, algorithm 3 (same leaves, screening
     and threading as :func:`pyfock.Integrals.eval_xc_3`).
@@ -338,6 +338,7 @@ def eval_xc_grad_3(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False,
     ``blocksize``, ``list_nonzero_indices`` and ``count_nonzero_indices`` are accepted for
     compatibility and not used; ``plan`` may be the plan of the SCF (built for the same grid), and
     ``force_two_pass`` evaluates the functional on the whole grid between two passes (testing).
+    ``grid_functional`` replaces ``funcid`` as in :func:`pyfock.Integrals.eval_xc_3`.
     """
     if grid_response and grids is None:
         raise ValueError('grid_response=True needs the grids object (pass grids=...).')
@@ -346,8 +347,11 @@ def eval_xc_grad_3(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False,
     nthreads = min(ncores, int(numba.config.NUMBA_NUM_THREADS))
     numba.set_num_threads(nthreads)
 
-    funcs, xc_family = _xc_functionals(funcid, use_libxc)
-    native = None if force_two_pass else _resolve_native_kernel_functionals(funcs, use_libxc)
+    if grid_functional is not None:
+        funcs, xc_family, native = grid_functional, 2, None
+    else:
+        funcs, xc_family = _xc_functionals(funcid, use_libxc)
+        native = None if force_two_pass else _resolve_native_kernel_functionals(funcs, use_libxc)
     if plan is None:
         plan = _get_plan(basis, coords, weights, nthreads, leaf_size, leaves_per_macro, xc_bf_screen)
     if plan.nbf != basis.bfs_nao or plan.ngrids != np.asarray(coords).shape[0]:

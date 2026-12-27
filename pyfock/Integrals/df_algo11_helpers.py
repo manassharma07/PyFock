@@ -56,7 +56,8 @@ import numpy as np
 import numba
 from numba import njit, prange
 
-from .rys_helpers import Roots, Recur_3c2e_new, Shift_3c2e
+from .rys_attenuation import attenuation_theta, roots_attenuated
+from .rys_helpers import Recur_3c2e_new, Shift_3c2e
 from .parallel_helpers import lpt_assign
 from .df_algo10_helpers import (
     STRICT_PAIR_CUTOFF, EXP_ARG_CUTOFF, MAX_RYS_ROOTS,
@@ -116,7 +117,7 @@ class DFAlgo11Plan:
 def _compute_pair_rows(I, J, rows,
                        bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
                        aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
-                       Qp, Q_aux, threshold, sao, projectors,
+                       Qp, Q_aux, threshold, sao, projectors, omega2,
                        roots, weights, gx, gy, gz, Sx, Sy, Sz, blk, tmp, blk2,
                        pp_alpha, pp_beta, pp_gamma, pp_px, pp_py, pp_pz, pp_ip, pp_jp,
                        ax_, ay_, az_, bx_, by_, bz_, cx_, cy_, cz_):
@@ -214,7 +215,7 @@ def _compute_pair_rows(I, J, rows,
                 rho = gamma_p * gamma_q / (gamma_p + gamma_q)
                 x = rho * pqsq
                 gpq_sqrt = np.sqrt(gamma_p * gamma_q)
-                Roots(nroots, x, roots, weights)
+                roots_attenuated(nroots, x, attenuation_theta(rho, omega2), roots, weights)
                 pref = 2.0 * np.sqrt(rho / PI)
 
                 for ia in range(nA):
@@ -367,7 +368,7 @@ def _pair_screening_info(pair_I, pair_J, shell_off, shell_nbf, shell_l, bfs_npri
 def _build_cached(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_ncols, values,
                   bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
                   aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
-                  Q_pair, Q_aux, threshold, sao, projectors, dims):
+                  Q_pair, Q_aux, threshold, sao, projectors, omega2, dims):
     nthreads = bin_off.shape[0] - 1
     maxA, maxC, lmaxA, lmaxC, maxpp = dims[0], dims[1], dims[2], dims[3], dims[4]
     roots = np.zeros((nthreads, MAX_RYS_ROOTS))
@@ -396,7 +397,7 @@ def _build_cached(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, p
         _compute_pair_rows(I, J, rows,
                            bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
                            aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
-                           Q_pair[p], Q_aux, threshold, sao, projectors,
+                           Q_pair[p], Q_aux, threshold, sao, projectors, omega2,
                            roots[tid], weights[tid], gx[tid], gy[tid], gz[tid], Sx[tid], Sy[tid], Sz[tid],
                            blk[tid], tmp[tid], blk2[tid],
                            ppf[tid, 0], ppf[tid, 1], ppf[tid, 2], ppf[tid, 3], ppf[tid, 4], ppf[tid, 5],
@@ -410,7 +411,7 @@ def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pai
                 strict_schwarz, naux,
                 bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
                 aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
-                Q_pair, Q_aux, threshold, sao, projectors, dims, max_nrows):
+                Q_pair, Q_aux, threshold, sao, projectors, omega2, dims, max_nrows):
     """gamma_P = sum_{i>=j} w_ij D_ij (ij|P); uncached pairs (offset < 0) are recomputed on the fly."""
     nthreads = bin_off.shape[0] - 1
     maxA, maxC, lmaxA, lmaxC, maxpp = dims[0], dims[1], dims[2], dims[3], dims[4]
@@ -447,7 +448,7 @@ def _gamma_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pai
             _compute_pair_rows(I, J, rows,
                                bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
                                aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
-                               Q_pair[p], Q_aux, threshold, sao, projectors,
+                               Q_pair[p], Q_aux, threshold, sao, projectors, omega2,
                                roots[tid], weights[tid], gx[tid], gy[tid], gz[tid], Sx[tid], Sy[tid], Sz[tid],
                                blk[tid], tmp[tid], blk2[tid],
                                ppf[tid, 0], ppf[tid, 1], ppf[tid, 2], ppf[tid, 3], ppf[tid, 4], ppf[tid, 5],
@@ -497,7 +498,7 @@ def _J_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_nc
             strict_schwarz, nao,
             bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
             aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
-            Q_pair, Q_aux, threshold, sao, projectors, dims, max_nrows):
+            Q_pair, Q_aux, threshold, sao, projectors, omega2, dims, max_nrows):
     """J_ij = sum_P (ij|P) c_P for all stored pairs (and J_ji by symmetry)."""
     nthreads = bin_off.shape[0] - 1
     maxA, maxC, lmaxA, lmaxC, maxpp = dims[0], dims[1], dims[2], dims[3], dims[4]
@@ -535,7 +536,7 @@ def _J_pass(bin_off, bin_items, pair_I, pair_J, pair_offset, pair_nrows, pair_nc
             _compute_pair_rows(I, J_, rows,
                                bfs_coords, bfs_lmn, bfs_nprim, bfs_expnts, bf_coef, shell_off, shell_nbf, shell_l,
                                aux_coords, aux_lmn, aux_nprim, aux_expnts, aux_coef, aux_off, aux_nbf, aux_l,
-                               Q_pair[p], Q_aux, threshold, sao, projectors,
+                               Q_pair[p], Q_aux, threshold, sao, projectors, omega2,
                                roots[tid], weights[tid], gx[tid], gy[tid], gz[tid], Sx[tid], Sy[tid], Sz[tid],
                                blk[tid], tmp[tid], blk2[tid],
                                ppf[tid, 0], ppf[tid, 1], ppf[tid, 2], ppf[tid, 3], ppf[tid, 4], ppf[tid, 5],
@@ -586,7 +587,7 @@ def _bf_coef_table(basis, packed):
 
 
 def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold, strict_schwarz,
-               sao=False, max_memory_gb=None, ncores=None):
+               sao=False, max_memory_gb=None, ncores=None, omega=0.0):
     """
     Screen, rank and (within the memory budget) evaluate the shell-pair row blocks.
 
@@ -600,6 +601,10 @@ def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshol
     sao : bool                                 project auxiliary shells with l >= 2
     max_memory_gb : float or None              budget for the cached row blocks; None = all, 0 = none
     ncores : int or None                       threads (defaults to numba.get_num_threads())
+    omega : float                              evaluate the integrals of the long-range operator
+                                               ``erf(omega r) / r`` instead (0: the Coulomb operator). The Schwarz
+                                               bounds of ``1 / r`` remain valid; shells whose entry of
+                                               ``sqrt_diag_ints2c2e`` is 0 are left out.
 
     Returns
     -------
@@ -607,6 +612,7 @@ def build_plan(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshol
     """
     plan = _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e,
                           threshold, strict_schwarz, sao, max_memory_gb, ncores)
+    plan.omega2 = float(omega) ** 2
     plan.values = np.zeros(plan.n_elements_cached, dtype=np.float64)
     if plan.work_build.size:
         bin_off, bin_items = _lpt_bins(plan.work_build, plan.build_cost, plan.nthreads)
@@ -624,6 +630,7 @@ def _plan_metadata(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thre
     plan.threshold = float(threshold)
     plan.strict_schwarz = bool(strict_schwarz)
     plan.sao = bool(sao)
+    plan.omega2 = 0.0
     plan.nao = basis.bfs_nao
     plan.naux = auxbasis.bfs_nao
 
@@ -732,7 +739,7 @@ def _kernel_args(plan):
             plan.shell_off, plan.shell_nbf, plan.shell_l,
             plan.aux_coords, plan.aux_lmn, plan.aux_nprim, plan.aux_expnts, plan.aux_coef,
             plan.aux_off, plan.aux_nbf, plan.aux_l,
-            plan.Q_pair, plan.Q_aux, plan.threshold, plan.sao, plan.projectors)
+            plan.Q_pair, plan.Q_aux, plan.threshold, plan.sao, plan.projectors, plan.omega2)
 
 
 def gamma_from_plan(plan, dmat):

@@ -130,7 +130,9 @@
   - Classical Taketa-Huzinaga-O-ohata scheme
   - Rys quadrature method (roots 1–10) for efficient ERI evaluation
   - Obara-Saika method for ERI evaluation
-- ✅ **XC Functionals**: Support for LDA, GGA and meta-GGA functionals natively and optionally via LibXC integration, plus the Skala neural functional
+- ✅ **XC Functionals**: Support for LDA, GGA and meta-GGA functionals and global hybrids natively and optionally via LibXC integration, plus the Skala neural functional
+- ✅ **Range-separated hybrids and nonlocal correlation**: CAM-B3LYP, LC-BLYP, wB97, wB97X, wB97X-V, wB97M-V, B97M-V, VV10, rVV10, SCAN-rVV10, SCAN0 and more, evaluated natively on the CPU and the GPU, with density fitting or four-center integrals and with analytical gradients; other range-separated hybrids (HSE06, LC-wPBE, ...) via LibXC ([docs/range_separated_hybrids_and_vv10.md](docs/range_separated_hybrids_and_vv10.md), [example](examples/ex43_DFT_range_separated_hybrids.py))
+- ✅ **Coulomb and exact exchange without density fitting**: four-center integrals in batches of 32 shell quartets, stored or direct, with the whole exchange of a range-separated hybrid in one pass and analytical gradients; for decane 3 to 13 times faster than PySCF in the SCF and 13 to 39 times in the gradient on the same cores; on the GPU everything is evaluated on the device ([docs/four_center_integrals.md](docs/four_center_integrals.md), [example](examples/ex07_DFT_without_density_fitting.py))
 - ✅ **DIIS Convergence**: Direct inversion of iterative subspace for SCF acceleration
 - ✅ **Parallel Execution**: Multi-core CPU and multi-GPU support via Numba and Joblib
 - ✅ **Modular Design**: Standalone integral modules for benchmarking and embedding
@@ -952,6 +954,7 @@ streamlit run app.py
 - [ ] Electron dynamics & Excited state calculations (RT-TDDFT)
 - [ ] Periodic boundary conditions
 - [x] Hybrid functionals with exact exchange (native B3LYP/PBE0 and LibXC hybrids, RI-K via DF_algo=11; CPU)
+- [x] Range-separated hybrids (CAM-B3LYP, wB97X, wB97M-V, ...) and VV10/rVV10 nonlocal correlation, on CPU and GPU, with analytical gradients
 - [x] Skala neural exchange-correlation functional, on CPU and GPU, with analytical gradients (CPU)
 - [x] Grid-response XC gradients (Becke weight derivatives, `Grids.becke_weight_gradient`)
 - [ ] Multi-GPU parallelization

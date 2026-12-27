@@ -47,13 +47,14 @@ def _work_bytes_grad(nd, fam, need_h):
 def eval_xc_grad_4_cupy(basis, dmat, weights, coords, funcid=(1, 7), use_libxc=False, ncores=1, blocksize=None,
                         list_nonzero_indices=None, count_nonzero_indices=None, grids=None, grid_response=False,
                         plan=None, cp_stream=None, debug=False, leaf_size=256, xc_bf_screen=True,
-                        max_batch_bytes=None, **ignored):
+                        max_batch_bytes=None, grid_functional=None, **ignored):
     """
     GPU counterpart of :func:`pyfock.Integrals.eval_xc_grad_3` (see the module documentation).
 
     ``plan`` may be the plan of the SCF (``dft.xc_plan``, built for the same grid); otherwise one is built from
     the host copy of the grid on ``ncores`` threads. ``blocksize``, ``list_nonzero_indices`` and
-    ``count_nonzero_indices`` are accepted for compatibility and not used.
+    ``count_nonzero_indices`` are accepted for compatibility and not used. ``grid_functional`` (see
+    :func:`~pyfock.Integrals.eval_xc_4_cupy`) takes the place of ``funcid``.
 
     Returns
     -------
@@ -65,7 +66,7 @@ def eval_xc_grad_4_cupy(basis, dmat, weights, coords, funcid=(1, 7), use_libxc=F
     if grid_response and grids is None:
         raise ValueError('grid_response=True needs the grids object (pass grids=...).')
     t_start = timer()
-    funcs, fam = _xc_functionals(funcid, use_libxc)
+    funcs, fam = _xc_functionals(funcid, use_libxc) if grid_functional is None else (None, 2)
     plan = resolve_plan(basis, coords, weights, plan, ncores, leaf_size, xc_bf_screen)
     nbf = plan.nbf
     ng = plan.ngrids
@@ -89,7 +90,11 @@ def eval_xc_grad_4_cupy(basis, dmat, weights, coords, funcid=(1, 7), use_libxc=F
         # ---- density and functional on the whole grid
         rho, grad, tau = density_pass(gp, D, dtype, fam_density, nb_stream, mark)
         t0 = timer()
-        e, vrho, vsigma, vtau = functional_pass(funcs, fam, rho, grad, tau, need_energy=gr)
+        if grid_functional is None:
+            e, vrho, vsigma, vtau = functional_pass(funcs, fam, rho, grad, tau, need_energy=gr)
+        else:
+            e, vrho, vsigma = grid_functional(rho, grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2])
+            vtau = None
         w = gp.weights
         cot = cp.zeros((4, ng))                     # cr, cg_x, cg_y, cg_z
         cot[0] = _finite_or_zero(w * vrho)

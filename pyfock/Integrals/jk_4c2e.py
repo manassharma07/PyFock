@@ -2,14 +2,17 @@
 Coulomb (J) and exchange (K) matrices from four-center two-electron integrals evaluated over
 shell quartets, for calculations without density fitting.
 
-The integrals come from one of two schemes, chosen when the plan is built (:func:`build_plan`):
+The integrals come from one of three schemes, chosen when the plan is built (:func:`build_plan`):
 
+* ``'md'`` (default, the fastest): the McMurchie-Davidson scheme for batches of shell quartets, with the
+  Coulomb matrix from the density in Hermite Gaussians and the exchange of a range-separated hybrid in one
+  pass. It has kernels, a schedule and a storage of its own, see :mod:`~pyfock.Integrals.jk_4c2e_batched`;
 * ``'rys'``: Rys quadrature;
 * ``'os'``: the Obara-Saika vertical recurrences.
 
-Everything else is shared: the shell pairs and their screening, the horizontal transfers, the
-storage of the integrals and their contraction with the density matrix. A plan is used in one of
-three ways:
+The functions of this module take a plan of any scheme. The last two schemes share everything but the
+integrals, as described below, and serve as an independent check of the first. A plan is used in one
+of three ways:
 
 * **direct** (:func:`direct_jk`): the integrals are evaluated in every SCF iteration and
   contracted on the fly with the density matrix (or with its change since the previous
@@ -24,7 +27,7 @@ Shell pairs are formed once, the shell with the higher angular momentum first, t
 with the primitive pairs that survive the Gaussian-product cut-off, and they are sorted by
 their Schwarz factor ``Q = sqrt(max |(ab|ab)|)`` in decreasing order. A shell quartet
 ``(XY|ZW)`` is a bra pair ``i`` and a ket pair ``j >= i`` (8-fold permutational symmetry).
-Both schemes accumulate the contracted integrals ``(e0|f0)`` (all Cartesian ``e`` with
+The schemes ``'rys'`` and ``'os'`` accumulate the contracted integrals ``(e0|f0)`` (all Cartesian ``e`` with
 ``l_X <= |e| <= l_X + l_Y`` on ``X``, all ``f`` with ``l_Z <= |f| <= l_Z + l_W`` on ``Z``) over
 the primitive quartets; the horizontal transfers to ``Y`` and ``W`` are then applied once per
 shell quartet in closed (binomial) form. The primitive quartets are processed in batches of
@@ -96,7 +99,8 @@ from numba import njit, prange
 
 from .df_algo10_helpers import pack_basis_arrays
 from .df_algo11_helpers import _lpt_bins
-from .rys_helpers import Roots
+from .jk_4c2e_batched import BatchedPlan
+from .rys_attenuation import attenuation_theta, roots_attenuated
 
 __all__ = ['Plan4c2e', 'SCHEMES', 'build_plan', 'restrict_pairs', 'direct_jk', 'store_size_gb', 'store_integrals', 'stored_jk']
 
@@ -300,8 +304,12 @@ def _boys_table(mmax):
 
 
 @njit(cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False, inline='always')
-def _boys_values(nm, T, pref, tab, fm, col):
-    """``fm[m, col] = pref F_m(T)`` for ``m = 0..nm-1``."""
+def _boys_values(nm, T, theta, pref, tab, fm, col):
+    """``fm[m, col] = pref F_m(T)`` for ``m = 0..nm-1``; ``theta < 1`` (the attenuated operator, see
+    :mod:`pyfock.Integrals.rys_attenuation`): ``pref theta^(m + 1/2) F_m(theta T)``."""
+    if theta < 1.0:
+        T = theta * T
+        pref = pref * math.sqrt(theta)
     mt = nm - 1
     if T < BOYS_TMAX - BOYS_DT:
         i = int(T / BOYS_DT + 0.5)
@@ -320,6 +328,11 @@ def _boys_values(nm, T, pref, tab, fm, col):
         for m in range(1, nm):
             f *= (2 * m - 1) / (2.0 * T)
             fm[m, col] = pref * f
+    if theta < 1.0:
+        s = theta
+        for m in range(1, nm):
+            fm[m, col] *= s
+            s *= theta
 
 
 @njit(cache=True, nogil=True)
@@ -450,7 +463,7 @@ def _chunk_rys(K, lbra, lket, ln, g2, E, e0, ne, f0, nf, cart_xyz):
 
 @njit(cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False, inline='always')
 def _e0f0_rys(a0, a1, b0, b1, thr_prim, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, xx, xy, xz, zx, zy, zz,
-              lbra, lket, e0, ne, f0, nf, cart_xyz, roots, weights, ln, g2, E):
+              lbra, lket, e0, ne, f0, nf, cart_xyz, roots, weights, ln, g2, E, omega2):
     """Adds (e0|f0) of all screened primitive quartets to ``E`` (Rys quadrature)."""
     nroots = (lbra + lket) // 2 + 1
     kmax = MAXK // nroots
@@ -480,7 +493,9 @@ def _e0f0_rys(a0, a1, b0, b1, thr_prim, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, xx, 
             pqx = px - qx
             pqy = py - qy
             pqz = pz - qz
-            Roots(nroots, p * q * inv_pq * (pqx * pqx + pqy * pqy + pqz * pqz), roots, weights)
+            rho = p * q * inv_pq
+            roots_attenuated(nroots, rho * (pqx * pqx + pqy * pqy + pqz * pqz), attenuation_theta(rho, omega2), roots,
+                             weights)
             pref = TWO_PI_52 / (p * q * math.sqrt(pq)) * ca * pp_c[b]
             qcx = qx - zx
             qcy = qy - zy
@@ -607,7 +622,7 @@ def _chunk_os(K, lx, lket, ltot, ea, fa, lo, fm, V, E, e0, ne, f0, nf, cart_xyz,
 
 @njit(cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False, inline='always')
 def _e0f0_os(a0, a1, b0, b1, thr_prim, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, centres,
-             lx, lbra, lket, e0, ne, f0, nf, cart_xyz, cart_off, dec, dirn, boys, lo, fm, V, E):
+             lx, lbra, lket, e0, ne, f0, nf, cart_xyz, cart_off, dec, dirn, boys, lo, fm, V, E, omega2):
     """
     Adds (e0|f0) of all screened primitive quartets to ``E`` (Obara-Saika). ``centres`` is the tuple
     ``(X_x, X_y, X_z, Z_x, Z_y, Z_z)``: an inlined call with more than 30 arguments is a ``*args`` call
@@ -643,7 +658,8 @@ def _e0f0_os(a0, a1, b0, b1, thr_prim, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, centr
             pqx = px - qx
             pqy = py - qy
             pqz = pz - qz
-            _boys_values(nm, p * q * inv_pq * (pqx * pqx + pqy * pqy + pqz * pqz),
+            rho = p * q * inv_pq
+            _boys_values(nm, rho * (pqx * pqx + pqy * pqy + pqz * pqz), attenuation_theta(rho, omega2),
                          TWO_PI_52 / (p * q * math.sqrt(pq)) * ca * pp_c[b], boys, fm, nk)
             wx = (p * px + q * qx) * inv_pq
             wy = (p * py + q * qy) * inv_pq
@@ -679,7 +695,7 @@ def _e0f0_os(a0, a1, b0, b1, thr_prim, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, centr
 @njit(cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False, inline='always')
 def _quartet(scheme, i, j, thr_prim, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
              sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom, dec, dirn, boys,
-             work):
+             work, omega2):
     """
     Normalized block ``(XY|ZW)`` of bra pair ``i`` and ket pair ``j`` written to ``blk``
     (index ``((x nY + y) nZ + z) nW + w``), by Rys quadrature (``scheme`` 0) or Obara-Saika
@@ -733,7 +749,10 @@ def _quartet(scheme, i, j, thr_prim, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p,
                 dx = px - pp_x[b]
                 dy = py - pp_y[b]
                 dz = pz - pp_z[b]
-                acc += ca * pp_c[b] / (p * q * math.sqrt(pq)) * _boys0(p * q / pq * (dx * dx + dy * dy + dz * dz))
+                rho = p * q / pq
+                theta = attenuation_theta(rho, omega2)
+                acc += (ca * pp_c[b] / (p * q * math.sqrt(pq)) * math.sqrt(theta)
+                        * _boys0(theta * rho * (dx * dx + dy * dy + dz * dz)))
         blk[0] = TWO_PI_52 * acc * comp_scale[x0] * comp_scale[y0] * comp_scale[z0] * comp_scale[w0]
         return 1
 
@@ -746,11 +765,11 @@ def _quartet(scheme, i, j, thr_prim, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p,
     if scheme == 0:
         _e0f0_rys(a0, a1, b0, b1, thr_prim, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
                   sh_cen[X, 0], sh_cen[X, 1], sh_cen[X, 2], sh_cen[Z, 0], sh_cen[Z, 1], sh_cen[Z, 2],
-                  lbra, lket, e0, ne, f0, nf, cart_xyz, roots, weights, ln, g2, E)
+                  lbra, lket, e0, ne, f0, nf, cart_xyz, roots, weights, ln, g2, E, omega2)
     else:
         _e0f0_os(a0, a1, b0, b1, thr_prim, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
                  (sh_cen[X, 0], sh_cen[X, 1], sh_cen[X, 2], sh_cen[Z, 0], sh_cen[Z, 1], sh_cen[Z, 2]),
-                 lx, lbra, lket, e0, ne, f0, nf, cart_xyz, cart_off, dec, dirn, boys, lo, fm, V, E)
+                 lx, lbra, lket, e0, ne, f0, nf, cart_xyz, cart_off, dec, dirn, boys, lo, fm, V, E, omega2)
 
     # Horizontal transfers (once per shell quartet): (e0|f0) -> (e0|zw) -> (xy|zw).
     if ly == 0 and lw == 0:
@@ -833,7 +852,8 @@ def _quartet(scheme, i, j, thr_prim, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p,
 
 @njit(cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False, inline='always')
 def _contract(blk, s, X, Y, Z, W, sh_off, sh_nbf, dmat, H, G, with_k):
-    """Add one block (scaled by ``s``) to the half Coulomb (H) and half exchange (G) matrices."""
+    """Add one block (scaled by ``s``) to the half Coulomb (H) and half exchange (G) matrices (``with_k = 2``: only
+    to G)."""
     x0 = sh_off[X]
     y0 = sh_off[Y]
     z0 = sh_off[Z]
@@ -843,6 +863,28 @@ def _contract(blk, s, X, Y, Z, W, sh_off, sh_nbf, dmat, H, G, with_k):
     nZ = sh_nbf[Z]
     nW = sh_nbf[W]
     c = 0
+    if with_k == 2:
+        for x in range(nX):
+            ix = x0 + x
+            for y in range(nY):
+                iy = y0 + y
+                for z in range(nZ):
+                    iz = z0 + z
+                    dxz = s * dmat[ix, iz]
+                    dyz = s * dmat[iy, iz]
+                    gxz = 0.0
+                    gyz = 0.0
+                    for w in range(nW):
+                        iw = w0 + w
+                        v = blk[c]
+                        c += 1
+                        gxz += v * dmat[iy, iw]
+                        gyz += v * dmat[ix, iw]
+                        G[ix, iw] += v * dyz
+                        G[iy, iw] += v * dxz
+                    G[ix, iz] += s * gxz
+                    G[iy, iz] += s * gyz
+        return
     for x in range(nX):
         ix = x0 + x
         for y in range(nY):
@@ -851,7 +893,7 @@ def _contract(blk, s, X, Y, Z, W, sh_off, sh_nbf, dmat, H, G, with_k):
             hxy = 0.0
             for z in range(nZ):
                 iz = z0 + z
-                if with_k:
+                if with_k == 1:
                     dxz = s * dmat[ix, iz]
                     dyz = s * dmat[iy, iz]
                     gxz = 0.0
@@ -884,7 +926,7 @@ def _contract(blk, s, X, Y, Z, W, sh_off, sh_nbf, dmat, H, G, with_k):
 @njit(parallel=True, cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False)
 def _pair_schwarz(pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
                   sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom, dec, dirn, boys,
-                  lmax, scheme, nchunk):
+                  lmax, scheme, omega2, nchunk):
     """Q_i = sqrt(max |(xy|xy)|) of every shell pair (``nchunk`` contiguous chunks of pairs)."""
     npair = pair_sh.shape[0]
     Q = np.zeros(npair, dtype=np.float64)
@@ -894,7 +936,7 @@ def _pair_schwarz(pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z, 
         for i in range(c * npair // nchunk, (c + 1) * npair // nchunk):
             _quartet(scheme, i, i, 0.0, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
                      sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom, dec, dirn,
-                     boys, work)
+                     boys, work, omega2)
             nX = sh_nbf[pair_sh[i, 0]]
             nY = sh_nbf[pair_sh[i, 1]]
             m = 0.0
@@ -953,18 +995,19 @@ def _shell_dmax(dmat, sh_off, sh_nbf):
 @njit(parallel=True, cache=True, fastmath=True, nogil=True, error_model='numpy', boundscheck=False)
 def _direct_pass(bin_off, bin_items, Q, pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
                  sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom, dec, dirn, boys,
-                 lmax, scheme, dmat, dsh, dmax, threshold, with_k, pair_group, quartet_mode):
+                 lmax, scheme, omega2, dmat, dsh, dmax, threshold, with_k, pair_group, quartet_mode):
     # quartet_mode 0: every quartet; 1: only quartets whose two shell pairs carry the same label
     # pair_group; 2: only quartets whose pairs carry different labels.
+    # with_k 0: the Coulomb matrix only; 1: both; 2: the exchange matrix only.
     nbins = bin_off.shape[0] - 1
     nbf = dmat.shape[0]
     npair = Q.shape[0]
     H = np.zeros((nbins, nbf, nbf), dtype=np.float64)
-    if with_k:
+    if with_k > 0:
         G = np.zeros((nbins, nbf, nbf), dtype=np.float64)
     else:
         G = np.zeros((nbins, 1, 1), dtype=np.float64)
-    dlim = 4.0 * dmax
+    dlim = dmax if with_k == 2 else 4.0 * dmax
     for bn in prange(nbins):
         work = _work_arrays(lmax, scheme)
         blk = work[9]
@@ -986,14 +1029,14 @@ def _direct_pass(bin_off, bin_items, Q, pair_sh, pair_pp0, pair_ppn, pair_ab, pp
                         continue
                 Z = pair_sh[j, 0]
                 W = pair_sh[j, 1]
-                dm = max(dxy4, 4.0 * dsh[Z, W])
-                if with_k:
+                dm = max(dxy4, 4.0 * dsh[Z, W]) if with_k < 2 else 0.0
+                if with_k > 0:
                     dm = max(dm, dsh[X, Z], dsh[X, W], dsh[Y, Z], dsh[Y, W])
                 if qq * dm < threshold:
                     continue
                 _quartet(scheme, i, j, PRIM_FACTOR * threshold / dm, pair_sh, pair_pp0, pair_ppn, pair_ab,
                          pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale,
-                         cart_xyz, cart_off, idx3, binom, dec, dirn, boys, work)
+                         cart_xyz, cart_off, idx3, binom, dec, dirn, boys, work, omega2)
                 s = 1.0
                 if X == Y:
                     s *= 0.5
@@ -1009,7 +1052,7 @@ def _direct_pass(bin_off, bin_items, Q, pair_sh, pair_pp0, pair_ppn, pair_ab, pp
 def _store_pass(bin_off, bin_items, jend, row_off, thr_prim, pair_sh, pair_pp0, pair_ppn, pair_ab,
                 pp_p, pp_x, pp_y, pp_z, pp_c, pp_q,
                 sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, binom, dec, dirn, boys,
-                lmax, scheme, values):
+                lmax, scheme, omega2, values):
     """Evaluate and store the blocks ``(i, j)``, ``i <= j < jend[i]``, scaled by their degeneracy factor."""
     nbins = bin_off.shape[0] - 1
     for bn in prange(nbins):
@@ -1023,7 +1066,7 @@ def _store_pass(bin_off, bin_items, jend, row_off, thr_prim, pair_sh, pair_pp0, 
             for j in range(i, jend[i]):
                 nc = _quartet(scheme, i, j, thr_prim, pair_sh, pair_pp0, pair_ppn, pair_ab,
                               pp_p, pp_x, pp_y, pp_z, pp_c, pp_q, sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale,
-                              cart_xyz, cart_off, idx3, binom, dec, dirn, boys, work)
+                              cart_xyz, cart_off, idx3, binom, dec, dirn, boys, work, omega2)
                 s = 1.0
                 if X == Y:
                     s *= 0.5
@@ -1042,11 +1085,11 @@ def _stored_pass(bin_off, bin_items, jend, row_off, Q, pair_sh, sh_off, sh_nbf, 
     nbins = bin_off.shape[0] - 1
     nbf = dmat.shape[0]
     H = np.zeros((nbins, nbf, nbf), dtype=np.float64)
-    if with_k:
+    if with_k > 0:
         G = np.zeros((nbins, nbf, nbf), dtype=np.float64)
     else:
         G = np.zeros((nbins, 1, 1), dtype=np.float64)
-    dlim = 4.0 * dmax
+    dlim = dmax if with_k == 2 else 4.0 * dmax
     for bn in prange(nbins):
         Hb = H[bn]
         Gb = G[bn]
@@ -1065,8 +1108,8 @@ def _stored_pass(bin_off, bin_items, jend, row_off, Q, pair_sh, sh_off, sh_nbf, 
                 qq = qi * Q[j]
                 if qq * dlim < threshold:
                     break
-                dm = max(dxy4, 4.0 * dsh[Z, W])
-                if with_k:
+                dm = max(dxy4, 4.0 * dsh[Z, W]) if with_k < 2 else 0.0
+                if with_k > 0:
                     dm = max(dm, dsh[X, Z], dsh[X, W], dsh[Y, Z], dsh[Y, W])
                 if qq * dm >= threshold:
                     _contract(values[off:off + nc], 1.0, X, Y, Z, W, sh_off, sh_nbf, dmat, Hb, Gb, with_k)
@@ -1094,7 +1137,7 @@ def _reduce(H, G, with_k):
     nbins = H.shape[0]
     nbf = H.shape[1]
     J = np.zeros((nbf, nbf), dtype=np.float64)
-    for bn in range(nbins):
+    for bn in range(nbins if with_k < 2 else 0):
         for a in range(nbf):
             for b in range(nbf):
                 J[a, b] += H[bn, a, b]
@@ -1103,7 +1146,7 @@ def _reduce(H, G, with_k):
             v = 2.0 * (J[a, b] + J[b, a])
             J[a, b] = v
             J[b, a] = v
-    if not with_k:
+    if with_k == 0:
         return J, np.zeros((1, 1), dtype=np.float64)
     K = np.zeros((nbf, nbf), dtype=np.float64)
     for bn in range(nbins):
@@ -1126,7 +1169,7 @@ def _nchunks(n):
     return max(1, min(n, 16 * int(numba.get_num_threads())))
 
 
-def build_plan(basis, threshold=1e-12, scheme='rys'):
+def build_plan(basis, threshold=1e-12, scheme='md', omega=0.0, exchange=None):
     """
     Shell pairs with their primitive pairs and Schwarz factors, sorted by decreasing ``Q``.
 
@@ -1137,11 +1180,20 @@ def build_plan(basis, threshold=1e-12, scheme='rys'):
         Screening threshold of the density-weighted Schwarz bound (default of
         :func:`direct_jk` and :func:`stored_jk`). Pairs with ``Q_i max(Q) < threshold`` are
         dropped.
-    scheme : {'rys', 'os'}
-        Integral scheme: Rys quadrature or the Obara-Saika recurrences.
+    scheme : {'md', 'rys', 'os'}
+        Integral scheme: the batched McMurchie-Davidson kernels (the fastest), Rys quadrature or the Obara-Saika
+        recurrences.
+    omega : float
+        Integrals of the long-range operator ``erf(omega r) / r`` instead of ``1 / r`` (0): the long-range
+        exchange of the range-separated hybrids.
+    exchange : (c1, c2, omega), optional
+        Only with ``'md'``: the exchange matrix belongs to ``c1 / r + c2 erf(omega r) / r``, the whole exact exchange of
+        a hybrid functional in one pass. The Coulomb matrix is not affected.
     """
-    if scheme not in SCHEMES:
-        raise ValueError(f"Unknown integral scheme {scheme!r}; use one of {sorted(SCHEMES)}.")
+    if scheme != 'md' and scheme not in SCHEMES:
+        raise ValueError(f"Unknown integral scheme {scheme!r}; use one of {['md', *sorted(SCHEMES)]}.")
+    if exchange is not None and scheme != 'md':
+        raise ValueError("The combined exchange operator needs scheme='md'.")
     packed = pack_basis_arrays(basis)
     bfs_coords, contr_norms, bfs_lmn, bfs_nprim, coeffs, prim_norms, expnts = packed
     bf_coef = contr_norms[:, None] * coeffs * prim_norms
@@ -1169,11 +1221,18 @@ def build_plan(basis, threshold=1e-12, scheme='rys'):
 
     (pair_sh, pair_pp0, pair_ppn, pair_ab,
      pp_p, pp_x, pp_y, pp_z, pp_c, pp_a) = _shell_pairs(sh_l, sh_nprim, sh_exp, sh_coef, sh_cen, EXP_CUTOFF)
-    cart_xyz, cart_off, idx3, dec, dirn = _cart_tables(2 * lmax)
     bfs_lmn = np.ascontiguousarray(bfs_lmn, dtype=np.int64)
+    if scheme == 'md':
+        operator = (0.0, 1.0, omega) if omega != 0.0 else (1.0, 0.0, 0.0)
+        plan = BatchedPlan((sh_l, sh_off, sh_nbf, sh_cen), (pair_sh, pair_pp0, pair_ppn, pair_ab, pp_p, pp_x, pp_y, pp_z,
+                                                            pp_c, pp_a),
+                           bfs_lmn, comp_scale, threshold, operator, operator if exchange is None else exchange)
+        plan.bfs_atoms = np.ascontiguousarray(basis.bfs_atoms, dtype=np.int64)
+        return plan
+    cart_xyz, cart_off, idx3, dec, dirn = _cart_tables(2 * lmax)
     boys = _boys_table(4 * lmax) if scheme == 'os' else np.zeros((1, 1))
     tables = (sh_l, sh_off, sh_nbf, sh_cen, bfs_lmn, comp_scale, cart_xyz, cart_off, idx3, _binomials(lmax),
-              dec, dirn, boys, lmax, SCHEMES[scheme])
+              dec, dirn, boys, lmax, SCHEMES[scheme], float(omega) ** 2)
 
     # Schwarz factor of every primitive pair (each evaluated as a pair of its own), then the
     # primitive pairs of every shell pair in decreasing order of it, so that the kernel can stop
@@ -1197,6 +1256,7 @@ def build_plan(basis, threshold=1e-12, scheme='rys'):
     plan.nshells = int(nsh)
     plan.lmax = lmax
     plan.scheme = scheme
+    plan.omega = float(omega)
     plan.threshold = float(threshold)
     plan.npairs_total = int(pair_sh.shape[0])
     plan.Q = np.ascontiguousarray(Q[keep])
@@ -1255,6 +1315,9 @@ def restrict_pairs(plan, shell_groups):
     groups = np.ascontiguousarray(shell_groups, dtype=np.int64)
     if groups.shape[0] != plan.nshells:
         raise ValueError('shell_groups must give one label per shell.')
+    if plan.scheme == 'md':
+        plan.restrict(groups)
+        return plan
     keep = groups[plan.pair_sh[:, 0]] == groups[plan.pair_sh[:, 1]]
     plan.Q = np.ascontiguousarray(plan.Q[keep])
     plan.pair_sh = np.ascontiguousarray(plan.pair_sh[keep])
@@ -1270,11 +1333,26 @@ def restrict_pairs(plan, shell_groups):
     return plan
 
 
+def _k_mode(with_k):
+    return 2 if with_k == 'only' else int(bool(with_k))
+
+
+def _j_and_k(H, G, mode):
+    J, K = _reduce(H, G, mode)
+    return J if mode == 0 else ((J, K) if mode == 1 else K)
+
+
+def _requested(matrices, with_k):
+    """The return value of :func:`direct_jk` for ``(J, K)``."""
+    return matrices if with_k is True or with_k == 1 else (matrices[1] if with_k == 'only' else matrices[0])
+
+
 def direct_jk(plan, dmat, with_k=True, threshold=None, quartets='all'):
     """
     Coulomb and (``with_k``) exchange matrices of a symmetric density matrix ``dmat``
     (Cartesian AO basis), ``J_ab = sum_cd (ab|cd) D_cd`` and ``K_ac = sum_bd (ab|cd) D_bd``,
-    with integrals evaluated on the fly. Returns ``(J, K)``, or ``J`` when ``with_k`` is False.
+    with integrals evaluated on the fly. Returns ``(J, K)``, or ``J`` when ``with_k`` is False, or ``K`` when
+    ``with_k`` is ``'only'``, which screens with the exchange bounds alone.
 
     ``quartets`` restricts the shell quartets for a plan whose pairs carry group labels
     (:func:`restrict_pairs`): ``'same'`` keeps the quartets whose two pairs belong to one
@@ -1290,17 +1368,20 @@ def direct_jk(plan, dmat, with_k=True, threshold=None, quartets='all'):
         if mode != 0:
             raise ValueError("quartets='same'/'cross' needs a plan with group labels (restrict_pairs).")
         pair_group = np.zeros(1, dtype=np.int64)
+    if plan.scheme == 'md':
+        return _requested(plan.direct(dmat, with_k != 'only', bool(with_k), thr, mode), with_k)
     bin_off, bin_items = _direct_bins(plan)
     dsh, dmax = _density_bounds(plan, dmat)
-    H, G = _direct_pass(bin_off, bin_items, plan.Q, *_kernel_args(plan), dmat, dsh, dmax, thr, bool(with_k),
+    H, G = _direct_pass(bin_off, bin_items, plan.Q, *_kernel_args(plan), dmat, dsh, dmax, thr, _k_mode(with_k),
                         pair_group, mode)
-    J, K = _reduce(H, G, bool(with_k))
-    return (J, K) if with_k else J
+    return _j_and_k(H, G, _k_mode(with_k))
 
 
 def store_size_gb(plan, dense=False, threshold_store=None):
     """Memory in GB that :func:`store_integrals` needs for the same arguments."""
     thr_store = plan.threshold if threshold_store is None else float(threshold_store)
+    if plan.scheme == 'md':
+        return plan.store_size_gb(0.0 if dense else thr_store)
     _, jend = _bra_costs(plan.Q, 0.0 if dense else thr_store, plan.pair_sh, plan.pair_ppn, plan.sh_l, plan.sh_nbf)
     return 8e-9 * float(_row_sizes(jend, plan.pair_sh, plan.sh_nbf).sum())
 
@@ -1313,6 +1394,10 @@ def store_integrals(plan, dense=False, threshold_store=None):
     """
     npair = plan.npairs
     thr_store = plan.threshold if threshold_store is None else float(threshold_store)
+    if plan.scheme == 'md':
+        plan.store(0.0 if dense else thr_store)
+        plan.store_dense = bool(dense)
+        return plan.store_gb
     build_cost, jend = _bra_costs(plan.Q, 0.0 if dense else thr_store, plan.pair_sh, plan.pair_ppn,
                                   plan.sh_l, plan.sh_nbf)
     sizes = _row_sizes(jend, plan.pair_sh, plan.sh_nbf)
@@ -1340,9 +1425,10 @@ def stored_jk(plan, dmat, with_k=True, threshold=None):
         raise RuntimeError('store_integrals(plan) has to be called first.')
     dmat = np.ascontiguousarray(dmat, dtype=np.float64)
     thr = plan.threshold if threshold is None else float(threshold)
+    if plan.scheme == 'md':
+        return _requested(plan.stored(dmat, with_k != 'only', bool(with_k), thr), with_k)
     bin_off, bin_items = _bins(plan, 'stored', plan.row_sizes.astype(np.float64) + 1.0)
     dsh, dmax = _density_bounds(plan, dmat)
     H, G = _stored_pass(bin_off, bin_items, plan.jend, plan.row_off, plan.Q, plan.pair_sh, plan.sh_off, plan.sh_nbf,
-                        plan.values, dmat, dsh, dmax, thr, bool(with_k))
-    J, K = _reduce(H, G, bool(with_k))
-    return (J, K) if with_k else J
+                        plan.values, dmat, dsh, dmax, thr, _k_mode(with_k))
+    return _j_and_k(H, G, _k_mode(with_k))

@@ -64,9 +64,11 @@ class DFT_Grad:
               + sum_ijP D_ij c_P d(ij|P)/dR
               - 0.5 sum_PQ c_P c_Q d(P|Q)/dR          (DF Coulomb)
               - (a/2) sum_ijP Gamma^P_ij d(ij|P)/dR
-              + (a/4) sum_PQ W_PQ d(P|Q)/dR           (RI exact exchange, HF and hybrids)
+              + (a/4) sum_PQ W_PQ d(P|Q)/dR           (RI exact exchange, HF and hybrids;
+                                                       the same with erf(omega r)/r for the
+                                                       long-range part of range-separated ones)
               + sum_ij D_ij dV_ecp_ij/dR              (ECP, if present)
-              + dExc/dR                               (XC, fixed grid)
+              + dExc/dR                               (XC, fixed grid; incl. VV10/rVV10)
               + dE_disp/dR                            (DFT-D3, if the SCF applied it)
 
     where W is the energy-weighted density matrix and c_P are the density
@@ -115,7 +117,8 @@ class DFT_Grad:
     density fitting (the DF gradient corresponds to the robust-fit Coulomb
     energy used by all DF algorithms), LDA, GGA and meta-GGA (tau-dependent)
     functionals via either the native PyFock functionals or pylibxc, global
-    hybrids, Skala, and ECPs. Laplacian-dependent meta-GGAs are not yet
+    and range-separated hybrids, nonlocal correlation (VV10, rVV10), Skala, and
+    ECPs. Laplacian-dependent meta-GGAs are not yet
     supported.
 
     The DF Coulomb terms follow the SCF's density-fitting algorithm (``DF_algo``).
@@ -145,7 +148,7 @@ class DFT_Grad:
     (:class:`pyfock.Integrals.rys_3c2e_grad_contract_cupy.RowsGradContext`), so
     that they never exist in full. Without density fitting the four-center
     derivative integrals are contracted on the device by
-    :func:`pyfock.Integrals.jk_4c2e_grad_cupy.grad_4c2e_cupy`.
+    :func:`pyfock.Integrals.jk_4c2e_cupy.grad_4c2e_device`.
 
     Parameters
     ----------
@@ -205,6 +208,9 @@ class DFT_Grad:
         # Fraction of exact exchange the SCF used (1 for HF, the hybrid fraction for a global hybrid).
         is_hf = isinstance(dft_obj.xc, str) and dft_obj.xc == 'HF'
         self.exx_coef = 1.0 if is_hf else float(getattr(dft_obj, 'exx_coef', 0.0) or 0.0)
+        # Long-range exchange of a range-separated hybrid: coefficient of erf(omega r)/r and omega
+        self.exx_coef_lr = 0.0 if is_hf else float(getattr(dft_obj, 'exx_coef_lr', 0.0) or 0.0)
+        self.exx_omega = float(getattr(dft_obj, 'exx_omega', 0.0) or 0.0)
         if use_gpu is None:
             use_gpu = bool(getattr(dft_obj, 'use_gpu', False))
         if use_gpu and not gpu_available():
@@ -556,6 +562,27 @@ class DFT_Grad:
             grad_xc += explicit_xc_grad
         return grad_xc
 
+    def _long_range_exchange_grad(self, dmat, sqrt_ints4c2e_diag, strict):
+        """Gradient of the density-fitted long-range exchange of a range-separated hybrid."""
+        dft_obj = self.dft_obj
+        if sqrt_ints4c2e_diag is None:
+            sqrt_ints4c2e_diag = np.sqrt(np.abs(Integrals.schwarz_helpers.eri_4c2e_diag(dft_obj.basis)))
+        arguments = (dft_obj.basis, dft_obj.auxbasis, sqrt_ints4c2e_diag, self.exx_omega, self._occupied_factor(dmat),
+                     self.exx_coef_lr, dft_obj.threshold_schwarz, strict)
+        if self.use_gpu:
+            return Integrals.long_range_exchange_cupy.long_range_exchange_gradient_cupy(
+                *arguments, sao=dft_obj.sao, threshold_grad=self.threshold_schwarz_grad, cp_stream=self._cp_stream)
+        with threadpool_limits(limits=dft_obj.ncores, user_api='blas'):
+            return Integrals.long_range_exchange.long_range_exchange_gradient(
+                *arguments, sao=dft_obj.sao, threshold_grad=self.threshold_schwarz_grad, ncores=dft_obj.ncores)
+
+    def _nonlocal_correlation_grad(self, dmat, bfs_atoms, natoms):
+        """Gradient of the nonlocal correlation (VV10, rVV10) on its own, fixed grid."""
+        dexc_dbf = self.dft_obj.nonlocal_term.gradient(dmat)
+        grad = np.zeros((natoms, 3))
+        np.add.at(grad, bfs_atoms, -2.0 * _to_host(dexc_dbf).T)
+        return grad
+
     def _df_two_electron_grad(self, dmat, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, strict, timings):
         """
         Density-fitted Coulomb terms and, with exact exchange, the RI exchange terms. Returns
@@ -885,20 +912,40 @@ class DFT_Grad:
         timings['overlap'] = timer() - start
 
         # ---------------- Two-electron terms ----------------
+        has_exx = self.exx_coef != 0 or self.exx_coef_lr != 0
+        grad_lr = None
         if dft_obj.isDF:
             grad_J, grad_K, fused = self._df_two_electron_grad(dmat, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e,
                                                                strict, timings)
+            if self.exx_coef_lr != 0:
+                start = timer()
+                grad_lr = self._long_range_exchange_grad(dmat, sqrt_ints4c2e_diag, strict)
+                timings['long_range_exchange'] = timer() - start
         else:
             # Coulomb and exact exchange from the derivatives of the four-center integrals
             start = timer()
-            plan4 = Integrals.jk_4c2e.build_plan(basis, threshold=self.threshold_schwarz_grad, scheme='rys')
-            if use_gpu:
+            # The batched scheme (the default) treats the whole exchange operator of a range-separated hybrid at once;
+            # the other schemes use the derivatives by Rys quadrature.
+            batched = dft_obj.rys and dft_obj.scheme_4c2e in (None, 'md')
+            combined = batched and self.exx_coef_lr != 0
+            plan4 = Integrals.jk_4c2e.build_plan(
+                basis, threshold=self.threshold_schwarz_grad, scheme='md' if batched else 'rys',
+                exchange=(self.exx_coef, self.exx_coef_lr, self.exx_omega) if combined else None)
+            if use_gpu and batched:
+                grad_J = Integrals.jk_4c2e_cupy.grad_4c2e_device(plan4, dmat, 1.0 if combined else self.exx_coef)
+            elif use_gpu:
                 grad_J = Integrals.jk_4c2e_grad_cupy.grad_4c2e_cupy(plan4, dmat, self.exx_coef,
                                                                     cp_stream=self._cp_stream)
             else:
-                grad_J = Integrals.jk_4c2e_grad.grad_4c2e(plan4, dmat, self.exx_coef)
+                grad_J = Integrals.jk_4c2e_grad.grad_4c2e(plan4, dmat, 1.0 if combined else self.exx_coef)
+            if self.exx_coef_lr != 0 and not combined:
+                plan4 = Integrals.jk_4c2e.build_plan(basis, threshold=self.threshold_schwarz_grad, scheme='rys',
+                                                     omega=self.exx_omega)
+                grad_lr4 = (Integrals.jk_4c2e_grad_cupy.grad_4c2e_cupy if use_gpu else Integrals.jk_4c2e_grad.grad_4c2e)
+                grad_J = grad_J + grad_lr4(plan4, dmat, self.exx_coef_lr, coulomb_coef=0.0,
+                                           **({'cp_stream': self._cp_stream} if use_gpu else {}))
             grad_K = fused = plan4 = None
-            timings['coulomb_exchange_4c2e_grad' if self.exx_coef > 0 else 'coulomb_4c2e_grad'] = timer() - start
+            timings['coulomb_exchange_4c2e_grad' if has_exx else 'coulomb_4c2e_grad'] = timer() - start
 
         # ---------------- XC ----------------
         start = timer()
@@ -908,6 +955,11 @@ class DFT_Grad:
         else:
             grad_xc = self._xc_grad(dmat, bfs_atoms, natoms, ncores, use_gpu)
         timings['xc'] = timer() - start
+        grad_nlc = None
+        if getattr(dft_obj, 'nlc_parameters', None) is not None:
+            start = timer()
+            grad_nlc = self._nonlocal_correlation_grad(dmat, bfs_atoms, natoms)
+            timings['nonlocal_correlation'] = timer() - start
 
         # ---------------- ECP (if present) ----------------
         grad_ecp = np.zeros((natoms, 3))
@@ -933,8 +985,9 @@ class DFT_Grad:
             timings['dispersion'] = timer() - start
 
         gradient = grad_nn + grad_T + grad_V + grad_S + grad_J + grad_xc + grad_ecp + grad_disp
-        if grad_K is not None:
-            gradient = gradient + grad_K
+        for term in (grad_K, grad_lr, grad_nlc):
+            if term is not None:
+                gradient = gradient + term
         forces = -gradient
 
         if self.verbose:
@@ -954,13 +1007,17 @@ class DFT_Grad:
             'overlap_pulay': grad_S,
         }
         if not dft_obj.isDF:
-            components['coulomb_exchange_4c2e' if self.exx_coef > 0 else 'coulomb_4c2e'] = grad_J
+            components['coulomb_exchange_4c2e' if has_exx else 'coulomb_4c2e'] = grad_J
         elif fused:
             components['coulomb_exchange_df'] = grad_J
         else:
             components['coulomb_df'] = grad_J
             if grad_K is not None:
                 components['exchange_df'] = grad_K
+        if grad_lr is not None:
+            components['long_range_exchange_df'] = grad_lr
+        if grad_nlc is not None:
+            components['nonlocal_correlation'] = grad_nlc
         components.update({'xc': grad_xc, 'ecp': grad_ecp, 'dispersion': grad_disp})
         return {
             'energy': float(dft_obj.Total_energy),

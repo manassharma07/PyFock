@@ -8,6 +8,7 @@ from pyfock import Basis, DFT, Mol
 
 xc = 'PBE'
 # xc = 'R2SCAN'
+# xc = 'CAM-B3LYP'
 # xc = 'HF'
 
 mol = Mol(coordfile='h2o.xyz')
@@ -22,7 +23,7 @@ energy_stored, dmat = dft.scf()
 dft = DFT(mol, basis, xc=xc, ncores=4)
 dft.isDF = False
 dft.direct_scf = True
-# dft.rys = False   # Obara-Saika instead of Rys quadrature: the same energy, Rys is as fast or faster
+# dft.scheme_4c2e = 'rys'   # Rys quadrature instead of the default kernels: the same energy, but slower
 energy_direct, dmat = dft.scf()
 
 print('\nIntegrals stored (Ha):', energy_stored)

@@ -22,7 +22,7 @@ can read in place.  The rows in which ``i`` is the smaller index (``(k, i)``,
 either copied once into a second, partner-ordered array ``P`` (one extra copy of
 ``B``, used when memory allows) or gathered on the fly in every iteration.
 
-Per SCF iteration (plain numpy BLAS; Numba only for gathers and scatters):
+Per SCF iteration:
 
 * Coulomb: ``gamma_Q = sum_r w_r D_r B[r, Q]`` (``w = 1`` for ``i == j``, else ``2``),
   ``J_r = sum_Q B[r, Q] gamma_Q`` (no metric solve: the rows are orthonormalized),
@@ -33,13 +33,13 @@ Per SCF iteration (plain numpy BLAS; Numba only for gathers and scatters):
   The auxiliary index is processed in blocks.  Within a block the half transform is
   one DGEMM per function ``i`` over its own rows (a contiguous row range of ``B``)
   plus one over its partner rows (``P`` or a gathered slab), ``U^T @ F[partners]``,
-  with the pair sparsity built in.  The functions are distributed dynamically over
-  ``numba.get_num_threads()`` Python threads that call single-threaded BLAS: the
-  many medium-sized DGEMMs thread far better this way than through the BLAS
-  library's own threading, and the memory-bound gathers overlap with them.  The
-  block is finished with ``K += X X^T`` split over the same threads along the
-  contracted ``(Q, o)`` axis (every thread computes one partial ``K`` by ``dsyrk``,
-  then the partials are summed).
+  with the pair sparsity built in.  The threads of a Numba loop take the functions one
+  at a time, the largest first, and call single-threaded BLAS:
+  the many medium-sized DGEMMs thread far better this way than through the threading of
+  the BLAS library, and unlike Python threads they do not wait for the interpreter
+  between the calls.  The block is finished with ``K += X X^T`` split over the threads
+  along the contracted ``(Q, o)`` axis (every thread computes one partial ``K`` by
+  ``dsyrk``; the partial matrices are summed at the end).
 
 Memory: ``B`` holds every active pair (``nrows * naux * 8`` bytes, comparable to
 the algorithm-11 blocks it replaces) and ``P``, when stored, the same again minus
@@ -56,7 +56,6 @@ their own function pairs (:func:`gradient_rows`), which the derivative kernel of
 :func:`~pyfock.Integrals.df_algo12_grad.grad_contract_rows` contracts; the gradient
 needs no memory beyond that of the rows.
 """
-import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -65,6 +64,7 @@ from numba import njit, prange
 import scipy.linalg
 
 from .df_algo10_helpers import STRICT_PAIR_CUTOFF
+from .parallel_helpers import fetch_increment
 
 __all__ = ['DFAlgo11Exchange', 'build_exchange', 'gamma_from_exchange', 'J_from_exchange', 'K_from_exchange',
            'metric_cholesky', 'occupied_fit_blocks', 'gradient_rows']
@@ -118,9 +118,13 @@ class DFAlgo11Exchange:
         budget = self.block_memory_bytes if block_memory_bytes is None else int(block_memory_bytes)
         nthreads = max(1, int(numba.get_num_threads() if nthreads is None else nthreads))
         nocc = max(int(nocc), 1)
-        gather = 0 if self.P is not None else int(self.max_partner_rows)
-        per_col = 8 * (self.nao * nocc + nthreads * (nocc + gather))
-        return int(max(1, min(self.naux, budget // max(per_col, 1))))
+        longest = int(max(np.diff(self.own_ptr).max(initial=0), self.max_partner_rows))
+        # rows of all fit functions are read in place, those of a block are copied by every thread
+        for block, rows in ((self.naux, 0 if self.P is not None else longest), (self.naux - 1, longest)):
+            per_function = 8 * (self.nao * nocc + nthreads * (nocc + rows))
+            if budget // per_function >= block:
+                break
+        return int(max(1, min(self.naux, budget // per_function)))
 
 
 # ----------------------------------------------------------------------------
@@ -256,11 +260,122 @@ def _copy_rows(B, rows, out):
         out[k, :] = B[rows[k], :]
 
 
-@njit(cache=True, nogil=True, boundscheck=False)
-def _gather_rows(B, Q0, nb, rows, k0, k1, U):
-    """``U[k - k0, :] = B[rows[k], Q0:Q0 + nb]`` for ``k0 <= k < k1`` (serial: called from worker threads)."""
-    for k in range(k0, k1):
-        U[k - k0, :] = B[rows[k], Q0:Q0 + nb]
+@njit(parallel=True, cache=True, nogil=True, boundscheck=False)
+def _select_columns(R, columns):
+    out = np.empty((R.shape[0], columns.shape[0]))
+    for r in prange(R.shape[0]):
+        for c in range(columns.shape[0]):
+            out[r, c] = R[r, columns[c]]
+    return out
+
+
+@njit(cache=True, nogil=True, boundscheck=False, inline='always')
+def _fit_rows(B, rows, r0, r1, Q0, nb, slab):
+    """Rows ``rows[r0:r1]`` (``r0:r1`` with an empty ``rows``) of ``B`` for the fit functions ``Q0:Q0 + nb``, copied."""
+    U = slab[:r1 - r0]
+    for r in range(r0, r1):
+        U[r - r0, :] = B[rows[r] if rows.shape[0] else r, Q0:Q0 + nb]
+    return U
+
+
+@njit(parallel=True, cache=True, nogil=True, boundscheck=False)
+def _half_transform(B, P, own_ptr, partner_ptr, partner_row, F_own, F_partner, order, counter, nthreads, longest, Q0, nb,
+                    X):
+    """
+    ``X[i, q, o] = sum_k B[(ik), Q0 + q] F[k, o]`` over the own and the partner rows of every function ``i``;
+    ``F_own`` and ``F_partner`` are the rows of ``F`` in the order of these. An empty ``P``: the partner rows are
+    gathered from ``B``. The threads take the functions one at a time from the shared ``counter`` in the order
+    ``order``.
+    """
+    nocc = X.shape[2]
+    whole = nb == B.shape[1]
+    in_place = np.empty(0, dtype=np.int64)
+    for _ in prange(nthreads):
+        part = np.empty((nb, nocc))
+        slab = np.empty((0 if whole and P.shape[0] else longest, nb))
+        while True:
+            w = fetch_increment(counter)
+            if w >= order.shape[0]:
+                break
+            i = order[w]
+            r0, r1 = own_ptr[i], own_ptr[i + 1]
+            if r1 == r0:
+                X[i] = 0.0
+            elif whole:
+                np.dot(B[r0:r1].T, F_own[r0:r1], X[i])
+            else:
+                np.dot(_fit_rows(B, in_place, r0, r1, Q0, nb, slab).T, F_own[r0:r1], X[i])
+            r0, r1 = partner_ptr[i], partner_ptr[i + 1]
+            if r1 == r0:
+                continue
+            if not P.shape[0]:
+                np.dot(_fit_rows(B, partner_row, r0, r1, Q0, nb, slab).T, F_partner[r0:r1], part)
+            elif whole:
+                np.dot(P[r0:r1].T, F_partner[r0:r1], part)
+            else:
+                np.dot(_fit_rows(P, in_place, r0, r1, Q0, nb, slab).T, F_partner[r0:r1], part)
+            X[i] += part
+
+
+@njit(parallel=True, cache=True, nogil=True, boundscheck=False)
+def _sum_symmetric(parts):
+    """The sum of the symmetric matrices ``parts[t]``."""
+    nparts, nao, _ = parts.shape
+    total = np.empty((nao, nao))
+    for b in prange(nparts):
+        for i in range(b, nao, nparts):
+            row = np.zeros(i + 1)
+            for t in range(nparts):
+                for j in range(i + 1):
+                    row[j] += parts[t, i, j]
+            for j in range(i + 1):
+                total[i, j] = total[j, i] = row[j]
+    return total
+
+
+@njit(parallel=True, cache=True, nogil=True, boundscheck=False)
+def _occupied_blocks(Ft, X, Q0, Y, nthreads):
+    """``Y[Q0 + q] = F^T X[:, q, :]``."""
+    nao, nb, nocc = X.shape
+    for b in prange(nthreads):
+        Xq = np.empty((nao, nocc))
+        for q in range(b * nb // nthreads, (b + 1) * nb // nthreads):
+            for i in range(nao):
+                Xq[i, :] = X[i, q, :]
+            np.dot(Ft, Xq, Y[Q0 + q])
+
+
+@njit(parallel=True, cache=True, nogil=True, boundscheck=False)
+def _fold_left(factor, Yt, U, nthreads):
+    """``U = F Y``, split over the rows of ``F``."""
+    nao = factor.shape[0]
+    for b in prange(nthreads):
+        i0, i1 = b * nao // nthreads, (b + 1) * nao // nthreads
+        if i1 > i0:
+            np.dot(factor[i0:i1], Yt, U[i0:i1])
+
+
+@njit(parallel=True, cache=True, nogil=True, boundscheck=False)
+def _write_weights(B, own_ptr, F_own, U, scale, d_rows, coeff, order, counter, nthreads, Q0):
+    """``B[(ij), Q0 + q] = scale sum_b F[j, b] U[i, q, b] + D_ij c[Q0 + q]`` for the own rows of every function ``i``
+    (no second term with an empty ``coeff``); functions as in :func:`_half_transform`."""
+    nb = U.shape[1]
+    for _ in prange(nthreads):
+        while True:
+            w = fetch_increment(counter)
+            if w >= order.shape[0]:
+                break
+            i = order[w]
+            r0, r1 = own_ptr[i], own_ptr[i + 1]
+            if r1 == r0:
+                continue
+            weights = np.dot(F_own[r0:r1], U[i].T)
+            for r in range(r0, r1):
+                for q in range(nb):
+                    B[r, Q0 + q] = scale * weights[r - r0, q]
+                if coeff.shape[0]:
+                    for q in range(nb):
+                        B[r, Q0 + q] += d_rows[r] * coeff[Q0 + q]
 
 
 # ----------------------------------------------------------------------------
@@ -334,7 +449,7 @@ def metric_cholesky(metric, fit_space='Cartesian'):
 
 
 def build_exchange(plan, basis, auxbasis, metric, sao=False, release_plan_values=False, store_partner_slabs=None,
-                   orthonormalize=True):
+                   orthonormalize=True, fit=None):
     """
     Convert a fully cached :class:`~pyfock.Integrals.df_algo11_helpers.DFAlgo11Plan`
     into orthonormalized fit-space rows for RI-HF.
@@ -358,6 +473,10 @@ def build_exchange(plan, basis, auxbasis, metric, sao=False, release_plan_values
         ``False`` keeps the raw integrals ``(ij|P)`` in ``B`` (``metric`` may then be ``None``): the
         exchange gradient applies the inverse metric to its much smaller occupied blocks instead
         (:func:`occupied_fit_blocks`).
+    fit : LongRangeFit, optional
+        Fit with the selected functions ``fit.functions`` and their metric ``fit.L fit.L^T`` instead of all
+        auxiliary functions (:mod:`~pyfock.Integrals.long_range_exchange`); ``metric`` is then not used, and the
+        plan holds the integrals of the shells ``fit.shells`` only.
 
     Returns
     -------
@@ -385,8 +504,16 @@ def build_exchange(plan, basis, auxbasis, metric, sao=False, release_plan_values
         c2s_off = np.zeros(plan.aux_off.shape[0], dtype=np.int64)
         sph_off = np.ascontiguousarray(plan.aux_off, dtype=np.int64)
         aux_nsph = np.ascontiguousarray(plan.aux_nbf, dtype=np.int64)
+    col_off = np.ascontiguousarray(plan.aux_off, dtype=np.int64)
+    if fit is not None:
+        # columns of the selected shells only, in the order of the shells
+        sph_off = col_off = fit.shell_columns
+        naux = fit.ncolumns
     ex.naux = naux
-    if metric is not None:
+    ex.fit = fit
+    if fit is not None:
+        pass
+    elif metric is not None:
         metric = np.ascontiguousarray(metric, dtype=np.float64)
         if metric.shape != (naux, naux):
             raise ValueError('metric has shape %s, expected (%d, %d) for the %s fit space'
@@ -428,14 +555,19 @@ def build_exchange(plan, basis, auxbasis, metric, sao=False, release_plan_values
     if nrows:
         _fill_rows(work, plan.pair_I, plan.pair_J, plan.pair_offset, plan.pair_nrows, plan.pair_ncols,
                    plan.values, ex.shell_off, ex.shell_nbf, plan.sqrt_ints4c2e_diag, plan.strict_schwarz,
-                   plan.Q_pair, plan.Q_aux, plan.aux_off, plan.aux_nbf, plan.threshold,
+                   plan.Q_pair, plan.Q_aux, col_off, plan.aux_nbf, plan.threshold,
                    ex.sao, c2s_flat, c2s_off, sph_off, aux_nsph, row_of, R)
     if release_plan_values:
         plan.values = None
+    if fit is not None:
+        # the selected functions, in the order of the pivots of their Cholesky factor
+        R = _select_columns(R, fit.columns)
+        ex.naux = fit.nfit
+        ex.fit_space = 'selected ' + ex.fit_space
 
     ex.orthonormal = bool(orthonormalize)
     if nrows and orthonormalize:
-        L = metric_cholesky(metric, ex.fit_space)
+        L = metric_cholesky(metric, ex.fit_space) if fit is None else fit.L
         # B = R L^-T, i.e. L Y = R^T with Y = B^T.  R^T is the Fortran-ordered view of R, so
         # LAPACK can solve in place; copy back only if scipy had to make a copy.
         Y = scipy.linalg.solve_triangular(L, R.T, lower=True, overwrite_b=True, check_finite=False)
@@ -489,70 +621,28 @@ def _pool(nthreads):
     return pool
 
 
-def _half_transform_blocks(ex, factor, nthreads, consume, block_memory_bytes=None):
+def _half_transform_blocks(ex, factor, consume, block_memory_bytes=None):
     """
     Half transform of the stored rows with the columns of ``factor`` (``F``), one auxiliary block
     at a time: ``X[i, q, o] = sum_k B[(ik), Q0 + q] F[k, o]`` for every function ``i`` (its own rows
-    and its partner rows), then ``consume(Q0, nb, X, run)``, where ``run(fn, items)`` maps ``fn``
-    over ``items`` on the worker threads.  Runs with single-threaded BLAS.
+    and its partner rows), then ``consume(Q0, X)``.  Runs with single-threaded BLAS.
     """
-    nao = ex.nao
+    nthreads = max(1, int(numba.get_num_threads()))
     nocc = factor.shape[1]
-    naux = ex.naux
     bq = ex.aux_block_size(nocc, block_memory_bytes, nthreads)
-    B, P = ex.B, ex.P
-    own_ptr, pptr, prow, pidx, row_nu = ex.own_ptr, ex.partner_ptr, ex.partner_row, ex.partner_idx, ex.row_nu
-    n_own = np.diff(own_ptr)
-    n_par = np.diff(pptr)
-    # density-factor rows of the partners of every function (small gathers, once per build)
-    F_own = [factor[row_nu[own_ptr[i]:own_ptr[i + 1]]] for i in range(nao)]
-    F_par = [factor[pidx[pptr[i]:pptr[i + 1]]] for i in range(nao)]
-    order = np.argsort(-(n_own + n_par), kind='stable')   # heaviest functions first
-    X_flat = np.empty(nao * bq * nocc)
-    local = threading.local()
-    gather_cells = 0 if P is not None else ex.max_partner_rows
-
-    def buffers():
-        buf = getattr(local, 'buf', None)
-        if buf is None:
-            buf = local.buf = (np.empty(bq * nocc), np.empty(gather_cells * bq))
-        return buf
-
-    pool = _pool(nthreads) if nthreads > 1 else None
-
-    def run(fn, items):
-        if pool is None:
-            for it in items:
-                fn(it)
-        else:
-            list(pool.map(fn, items))
-
+    n_own, n_partner = np.diff(ex.own_ptr), np.diff(ex.partner_ptr)
+    order = np.argsort(-(n_own + n_partner), kind='stable')      # the functions with the most rows first
+    longest = int(max(n_own.max(), n_partner.max()))
+    F_own, F_partner = factor[ex.row_nu], factor[ex.partner_idx]
+    P = ex.P if ex.P is not None else np.empty((0, ex.naux))
+    work = np.empty(ex.nao * bq * nocc)
     with _blas_threads(1):
-        for Q0 in range(0, naux, bq):
-            nb = min(bq, naux - Q0)
-            X = X_flat[:nao * nb * nocc].reshape(nao, nb, nocc)
-
-            def half_transform(i, Q0=Q0, nb=nb, X=X):
-                Xi = X[i]
-                r0, r1 = own_ptr[i], own_ptr[i + 1]
-                if r1 > r0:
-                    np.matmul(B[r0:r1, Q0:Q0 + nb].T, F_own[i], out=Xi)
-                else:
-                    Xi[...] = 0.0
-                p0, p1 = pptr[i], pptr[i + 1]
-                if p1 > p0:
-                    tmp, gbuf = buffers()
-                    if P is not None:
-                        U = P[p0:p1, Q0:Q0 + nb]
-                    else:
-                        U = gbuf[:(p1 - p0) * nb].reshape(p1 - p0, nb)
-                        _gather_rows(B, Q0, nb, prow, p0, p1, U)
-                    t = tmp[:nb * nocc].reshape(nb, nocc)
-                    np.matmul(U.T, F_par[i], out=t)
-                    Xi += t
-
-            run(half_transform, order)
-            consume(Q0, nb, X, run)
+        for Q0 in range(0, ex.naux, bq):
+            nb = min(bq, ex.naux - Q0)
+            X = work[:ex.nao * nb * nocc].reshape(ex.nao, nb, nocc)
+            _half_transform(ex.B, P, ex.own_ptr, ex.partner_ptr, ex.partner_row, F_own, F_partner, order,
+                            np.zeros(1, dtype=np.int64), nthreads, longest, Q0, nb, X)
+            consume(Q0, X)
 
 
 def K_from_exchange(ex, factor, block_memory_bytes=None):
@@ -564,26 +654,23 @@ def K_from_exchange(ex, factor, block_memory_bytes=None):
     nao = ex.nao
     if factor.ndim != 2 or factor.shape[0] != nao:
         raise ValueError('factor must have shape (nao, nocc)')
-    nocc = factor.shape[1]
-    if nocc == 0 or ex.nrows == 0:
+    if factor.shape[1] == 0 or ex.nrows == 0:
         return np.zeros((nao, nao))
     nthreads = max(1, int(numba.get_num_threads()))
-    Kparts = np.zeros((nthreads, nao, nao))
+    parts = np.zeros((nthreads, nao, nao))
 
-    def consume(Q0, nb, X, run):
-        Xr = X.reshape(nao, nb * nocc)
-        bounds = np.linspace(0, nb * nocc, nthreads + 1).astype(np.int64)
+    def consume(Q0, X):
+        X = X.reshape(nao, -1)
+        bounds = np.linspace(0, X.shape[1], nthreads + 1).astype(np.int64)
 
         def rank_update(t):
-            if bounds[t + 1] > bounds[t]:
-                Xc = Xr[:, bounds[t]:bounds[t + 1]]
-                Kparts[t] += Xc @ Xc.T   # numpy dispatches A @ A.T to dsyrk
+            Xt = X[:, bounds[t]:bounds[t + 1]]
+            parts[t] += Xt @ Xt.T   # numpy dispatches A @ A.T to dsyrk
 
-        run(rank_update, range(nthreads))
+        list(_pool(nthreads).map(rank_update, range(nthreads)))
 
-    _half_transform_blocks(ex, factor, nthreads, consume, block_memory_bytes)
-    K = Kparts.sum(axis=0)
-    return 0.5 * (K + K.T)
+    _half_transform_blocks(ex, factor, consume, block_memory_bytes)
+    return _sum_symmetric(parts)
 
 
 # ----------------------------------------------------------------------------
@@ -600,7 +687,7 @@ def occupied_fit_blocks(ex, factor, metric=None, block_memory_bytes=None):
     contraction gives ``L^T Y`` and one triangular solve remains; with raw rows
     (``build_exchange(..., orthonormalize=False)``) it gives ``(P|Q) Y``, and ``metric`` (the fit
     metric the rows were built for) is required.  Returns ``(naux, nocc, nocc)``, symmetric in
-    ``(a, b)``.
+    ``(a, b)``. Rows of a long-range fit (``ex.fit``) bring the factor of their metric with them.
     """
     factor = np.ascontiguousarray(factor, dtype=np.float64)
     nao = ex.nao
@@ -611,22 +698,15 @@ def occupied_fit_blocks(ex, factor, metric=None, block_memory_bytes=None):
     Y = np.zeros((naux, nocc, nocc))
     if nocc == 0 or ex.nrows == 0:
         return Y
-    nthreads = max(1, int(numba.get_num_threads()))
     Ft = np.ascontiguousarray(factor.T)
-
-    def consume(Q0, nb, X, run):
-        bounds = np.linspace(0, nb, nthreads + 1).astype(np.int64)
-
-        def contract(t):
-            for q in range(bounds[t], bounds[t + 1]):
-                np.matmul(Ft, X[:, q, :], out=Y[Q0 + q])
-
-        run(contract, range(nthreads))
-
-    _half_transform_blocks(ex, factor, nthreads, consume, block_memory_bytes)
-    if metric is None:
+    nthreads = max(1, int(numba.get_num_threads()))
+    _half_transform_blocks(ex, factor, lambda Q0, X: _occupied_blocks(Ft, X, Q0, Y, nthreads), block_memory_bytes)
+    if getattr(ex, 'fit', None) is not None:
+        L = ex.fit.L
+    elif metric is None:
         raise ValueError('occupied_fit_blocks needs the fit metric the rows were built for.')
-    L = metric_cholesky(metric, ex.fit_space)
+    else:
+        L = metric_cholesky(metric, ex.fit_space)
     Y = Y.reshape(naux, nocc * nocc)
     if getattr(ex, 'orthonormal', True):
         # rows B = R L^-T: the contraction gave L^-1 (P|Q) Y
@@ -660,50 +740,25 @@ def gradient_rows(ex, factor, Y, scale=1.0, dmat=None, coeff=None, block_memory_
     if nocc == 0:
         B[...] = 0.0
         return ex
-    nthreads = max(1, int(numba.get_num_threads()))
     budget = ex.block_memory_bytes if block_memory_bytes is None else int(block_memory_bytes)
     bq = int(max(1, min(naux, budget // max(8 * nocc * (nao + nocc), 1))))
-    own_ptr, row_nu = ex.own_ptr, ex.row_nu
-    F_own = [factor[row_nu[own_ptr[i]:own_ptr[i + 1]]] for i in range(nao)]
-    order = np.argsort(-np.diff(own_ptr), kind='stable')
-    d_rows = None
-    if coeff is not None:
+    F_own = factor[ex.row_nu]
+    nthreads = max(1, int(numba.get_num_threads()))
+    order = np.argsort(-np.diff(ex.own_ptr), kind='stable')
+    d_rows = np.zeros(0)
+    if coeff is None:
+        coeff = np.zeros(0)
+    else:
         d_rows = np.ascontiguousarray(dmat, dtype=np.float64)[ex.row_mu, ex.row_nu]
         coeff = np.ascontiguousarray(coeff, dtype=np.float64)
-    U_flat = np.empty(nao * bq * nocc)
-    pool = _pool(nthreads) if nthreads > 1 else None
-
-    def run(fn, items):
-        if pool is None:
-            for it in items:
-                fn(it)
-        else:
-            list(pool.map(fn, items))
-
-    rows = np.linspace(0, nao, nthreads + 1).astype(np.int64)
+    work = np.empty(nao * bq * nocc)
     with _blas_threads(1):
         for Q0 in range(0, naux, bq):
             nb = min(bq, naux - Q0)
             # U[i, q, b] = sum_a F[i, a] Y[Q0 + q, a, b]
             Yt = np.ascontiguousarray(Y[Q0:Q0 + nb].transpose(1, 0, 2)).reshape(nocc, nb * nocc)
-            U = U_flat[:nao * nb * nocc].reshape(nao, nb * nocc)
-
-            def left(t, Yt=Yt, U=U):
-                if rows[t + 1] > rows[t]:
-                    np.matmul(factor[rows[t]:rows[t + 1]], Yt, out=U[rows[t]:rows[t + 1]])
-
-            run(left, range(nthreads))
-            U3 = U.reshape(nao, nb, nocc)
-
-            def right(i, Q0=Q0, nb=nb, U3=U3):
-                r0, r1 = own_ptr[i], own_ptr[i + 1]
-                if r1 > r0:
-                    blk = F_own[i] @ U3[i].T
-                    if scale != 1.0:
-                        blk *= scale
-                    if d_rows is not None:
-                        blk += np.outer(d_rows[r0:r1], coeff[Q0:Q0 + nb])
-                    B[r0:r1, Q0:Q0 + nb] = blk
-
-            run(right, order)
+            U = work[:nao * nb * nocc].reshape(nao, nb * nocc)
+            _fold_left(factor, Yt, U, nthreads)
+            _write_weights(B, ex.own_ptr, F_own, U.reshape(nao, nb, nocc), float(scale), d_rows, coeff, order,
+                           np.zeros(1, dtype=np.int64), nthreads, Q0)
     return ex

@@ -6,13 +6,16 @@ items is not known well enough for such a static schedule, a kernel can instead 
 iteration per thread and let every thread take its next work item from a shared counter with
 :func:`fetch_increment`. Each work item must then write its results to its own place (not to a
 per-thread accumulator), so that the results do not depend on which thread took which item.
+
+:func:`indirect_call` lets several kernels share one compiled copy of a large function.
 """
 import numpy as np
+from llvmlite import ir
 from numba import njit, types
 from numba.core import cgutils
 from numba.extending import intrinsic
 
-__all__ = ['fetch_increment', 'lpt_assign']
+__all__ = ['fetch_increment', 'function_address', 'indirect_call', 'lpt_assign']
 
 
 @intrinsic
@@ -32,6 +35,52 @@ def fetch_increment(typingctx, counter):
         return builder.atomic_rmw('add', ptr, one, 'monotonic')
 
     return sig, codegen
+
+
+def function_address(function, signature):
+    """Address of the machine code of a Numba function for the argument types ``signature`` (compiled, or loaded from
+    the cache, if necessary), for :func:`indirect_call`."""
+    function.compile(tuple(signature))
+    compiled = function.overloads[tuple(signature)]
+    return compiled.library.get_pointer_to_function(compiled.fndesc.llvm_func_name)
+
+
+def indirect_call(signatures):
+    """
+    Intrinsic ``call(address, args)`` that calls a compiled Numba function without a result through its address
+    (:func:`function_address`), with the tuple of arguments ``args``. ``signatures`` lists the argument types of the
+    versions of the function; the version is chosen by the types of ``args``.
+
+    A Numba function that calls another one includes and optimizes the code of the callee again. For a large callee that
+    is used by several kernels this multiplies the compilation time; a call by address does not. The caller must pass
+    the address that belongs to the types of its arguments.
+    """
+    def accepts(have, want):
+        if isinstance(want, types.Array):
+            return isinstance(have, types.Array) and (have.dtype, have.ndim, have.layout) == (want.dtype, want.ndim, want.layout)
+        if isinstance(want, types.BaseTuple):
+            return (isinstance(have, types.BaseTuple) and len(have) == len(want)
+                    and all(accepts(h, w) for h, w in zip(have, want)))
+        return types.unliteral(have) == want
+
+    @intrinsic
+    def call(typingctx, address, args):
+        match = [s for s in signatures if isinstance(args, types.BaseTuple) and accepts(args, types.Tuple(s))]
+        if not match:
+            return None
+        want = match[0]
+
+        def codegen(context, builder, signature, values):
+            have = signature.args[1]
+            unpacked = [context.cast(builder, builder.extract_value(values[1], k), h, w)
+                        if not isinstance(w, (types.Array, types.BaseTuple)) else builder.extract_value(values[1], k)
+                        for k, (h, w) in enumerate(zip(have, want))]
+            function_type = context.call_conv.get_function_type(types.none, want)
+            function = builder.inttoptr(values[0], ir.PointerType(function_type))
+            context.call_conv.call_function(builder, function, types.none, want, unpacked)
+            return context.get_dummy_value()
+        return types.void(types.int64, args), codegen
+    return call
 
 
 @njit(cache=True)

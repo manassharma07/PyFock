@@ -20,6 +20,7 @@ try:
 except Exception:                                  # pragma: no cover - CPU-only install
     cp = None
 
+from .rys_attenuation_cuda import attenuate, attenuation_theta
 from .rys_helpers_cuda import Recur_3c2e, Roots, DATA_X, DATA_W
 from .cuda_stream import gradient_stream
 
@@ -42,7 +43,7 @@ def _get_kernel(g_rows, g_cols, nroots_max):
     @cuda.jit(fastmath=True, cache=False)
     def _kernel(pair_i, pair_k, bfs_coords, bfs_contr_prim_norms, bfs_lmn, bfs_nprim,
                 bfs_coeffs, bfs_prim_norms, bfs_expnts, bfs_atoms, df_coeff, W, use_matrix,
-                threshold, DATA_X_, DATA_W_, grad_partial):
+                threshold, omega2, DATA_X_, DATA_W_, grad_partial):
         idx = cuda.grid(1)
         if idx >= pair_i.shape[0]:
             return
@@ -103,7 +104,10 @@ def _get_kernel(g_rows, g_cols, nroots_max):
                 x = rho * pqsq
                 gamma_pq_sqrt = math.sqrt(gamma_p * gamma_q)
 
-                Roots(norder, x, DATA_X_, DATA_W_, roots, weights)
+                theta = attenuation_theta(rho, omega2)
+                Roots(norder, theta * x, DATA_X_, DATA_W_, roots, weights)
+                if omega2 > 0.0:
+                    attenuate(norder, theta, roots, weights)
                 rys_prefactor = 2.0 * math.sqrt(rho / pi) * tempcoeff3
 
                 for iroot in range(norder):
@@ -155,11 +159,12 @@ def _get_kernel(g_rows, g_cols, nroots_max):
     return _kernel
 
 
-def rys_2c2e_grad_contract_cupy(auxbasis, df_coeff=None, threshold=1e-14, cp_stream=None, weights=None):
+def rys_2c2e_grad_contract_cupy(auxbasis, df_coeff=None, threshold=1e-14, cp_stream=None, weights=None, omega=0.0):
     """GPU counterpart of :func:`rys_2c2e_grad_contract`. Returns a NumPy ``(natoms, 3)`` array.
 
     Pass either the fitting coefficients ``df_coeff`` (``W_PQ = c_P c_Q``) or a symmetric
-    ``(naux, naux)`` ``weights`` matrix (NumPy or CuPy; Cartesian auxiliary functions).
+    ``(naux, naux)`` ``weights`` matrix (NumPy or CuPy; Cartesian auxiliary functions). ``omega``
+    differentiates the integrals of ``erf(omega r) / r`` instead of the Coulomb ones.
     """
     if cp is None:
         raise RuntimeError('CuPy is required for rys_2c2e_grad_contract_cupy.')
@@ -228,7 +233,7 @@ def rys_2c2e_grad_contract_cupy(auxbasis, df_coeff=None, threshold=1e-14, cp_str
         threads = 64
         blocks = (tri_i.shape[0] + threads - 1) // threads
         if blocks > 0:
-            kernel[blocks, threads, nb_stream](*args, W, use_matrix, float(threshold),
+            kernel[blocks, threads, nb_stream](*args, W, use_matrix, float(threshold), float(omega) ** 2,
                                                cp.asarray(DATA_X), cp.asarray(DATA_W), grad_partial)
         grad = cp.asnumpy(grad_partial.sum(axis=0))
     cp_stream.synchronize()

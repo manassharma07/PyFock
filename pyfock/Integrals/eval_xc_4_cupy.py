@@ -259,7 +259,7 @@ class GPUPlanData:
         """The points of chunk ``ch`` in a contiguous order of their own: leaf ``b`` of the chunk owns the points
         ``off_b + [0, k_b)``. Memoized on the chunk: their number ``n``, ``leaf_lo`` (per plan leaf: the offset in
         this order; the density and pass-2 kernels take it in place of the plan offsets, the AO kernel keeps
-        those for the coordinates) and the weights in this order."""
+        those for the coordinates), the weights in this order and ``index``, the points' positions in the plan."""
         if ch.points is None:
             leaves = ch.leaves_host
             k = self.leaf_k_host[leaves].astype(np.int64)
@@ -269,7 +269,8 @@ class GPUPlanData:
             lo_local[leaves] = off[:-1]
             n = int(off[-1])
             idx = np.repeat(self.leaf_lo_host[leaves] - off[:-1], k) + np.arange(n, dtype=np.int64)
-            ch.points = {'n': n, 'leaf_lo': cp.asarray(lo_local), 'weights': self.weights[cp.asarray(idx)]}
+            idx = cp.asarray(idx)
+            ch.points = {'n': n, 'leaf_lo': cp.asarray(lo_local), 'weights': self.weights[idx], 'index': idx}
             ch.nb['leaf_lo_local'] = _nb(ch.points['leaf_lo'])
         return ch.points
 
@@ -632,7 +633,8 @@ def functional_pass(funcs, fam, rho, grad, tau, need_energy=True):
 
 def eval_xc_4_cupy(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False, spin=0, plan=None, ncores=1,
                    precision=None, debug=False, print_nelec=True, leaf_size=256, xc_bf_screen=True, cp_stream=None,
-                   max_batch_bytes=None, return_numpy=False, timings=None, ao_cache=False, **ignored):
+                   max_batch_bytes=None, return_numpy=False, timings=None, ao_cache=False, grid_functional=None,
+                   **ignored):
     """
     Exchange-correlation energy and potential matrix on the GPU, algorithm 4 (see the module documentation).
 
@@ -668,6 +670,9 @@ def eval_xc_4_cupy(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False,
         replaced (once, when the dynamic precision of the SCF switches); without room on the device the
         functions are recomputed.
         ``plan._gpu_data.release_ao_cache()`` frees it.
+    grid_functional : callable, optional
+        In place of ``funcid``: ``(rho, sigma) -> (exc, vrho, vsigma)`` on the whole grid in the order of the plan
+        (double-precision CuPy arrays), for a functional that is not pointwise.
 
     Other keyword arguments of the other XC drivers (``blocksize``, ``list_nonzero_indices``, ...) are
     accepted and ignored.
@@ -685,7 +690,7 @@ def eval_xc_4_cupy(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False,
     dtype = np.dtype(np.float64 if precision is None else precision)
     if dtype not in (np.dtype(np.float64), np.dtype(np.float32)):
         raise ValueError('precision must be float64 or float32.')
-    funcs, fam = _xc_functionals(funcid, use_libxc)
+    funcs, fam = _xc_functionals(funcid, use_libxc) if grid_functional is None else (None, 2)
     plan = resolve_plan(basis, coords, weights, plan, ncores, leaf_size, xc_bf_screen)
     nbf = plan.nbf
     stream = cp_stream if cp_stream is not None else cp.cuda.get_current_stream()
@@ -726,6 +731,14 @@ def eval_xc_4_cupy(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False,
         exc_parts = []
         nelec_parts = []
         t0 = mark('setup', t_start)
+        if grid_functional is not None:
+            rho_g, grad_g, _ = density_pass(gp, D, dtype, fam, nb_stream, mark, use_cache=use_cache)
+            if use_cache:
+                cached, building = gp.cached_ao(key, nd1, dtype), False
+            t0 = timer()
+            sigma_g = grad_g[0] * grad_g[0] + grad_g[1] * grad_g[1] + grad_g[2] * grad_g[2]
+            e_g, vrho_g, vsigma_g = grid_functional(rho_g, sigma_g)
+            t0 = mark('functional', t0)
         for ich, ch in enumerate(chunks):
             t0 = timer()
             pts = gp.chunk_points(ch)
@@ -739,33 +752,39 @@ def eval_xc_4_cupy(basis, dmat, weights, coords, funcid=[1, 7], use_libxc=False,
                 if building:
                     new_cache.append(ao)
             nb_ao = _nb(ao)
-            Ds = cp.empty(ch.total_nn, dtype=dtype)
-            gather[ch.ntiles['sq'], K.SQ_TILE, nb_stream](nbD, *ch.tiles('sq'), *ch.leaf_args(False),
-                                                          nb['leaf_bf_ptr'], nb['leaf_bf'], nb['leaf_nbf'], _nb(Ds))
-            t0 = mark('pass1_ao_gather', t0)
-            F = cp.empty(ch.total_kn, dtype=dtype)
-            # column-major F^T (npad x kpad) = Ds (npad x npad) chi^T (npad x kpad)
-            gemm_runs(ch, 'N', 'N', lambda kp, n_: (n_, kp, n_, n_, n_, n_, n_ * n_, nd1 * kp * n_, kp * n_),
-                      Ds, 0, 1, 'nn', ao, 0, nd1, 'kn', F, 1, 'kn', dtype)
-            H = dummy_h
-            if fam == 4:
-                H = cp.empty(3 * ch.total_kn, dtype=dtype)
-                gemm_runs(ch, 'N', 'N',
-                          lambda kp, n_: (n_, 3 * kp, n_, n_, n_, n_, n_ * n_, nd1 * kp * n_, 3 * kp * n_),
-                          Ds, 0, 1, 'nn', ao, 1, nd1, 'kn', H, 3, 'kn', dtype)
-            t0 = mark('pass1_gemm', t0)
-            n_c = pts['n']
-            rho = cp.zeros(n_c)
-            grad = cp.zeros((3, n_c)) if fam >= 2 else cp.zeros((3, 1))
-            tau = cp.zeros(n_c) if fam == 4 else cp.zeros(1)
-            density[ch.ntiles['pt'], 32 * K.PT_TILE, nb_stream](_nb(F), nb_ao, _nb(H), *ch.tiles('pt'),
-                                                                *ch.leaf_args(), lo_local, nb['leaf_k'],
-                                                                nb['leaf_nbf'], nd1, fam, _nb(rho), _nb(grad),
-                                                                _nb(tau))
-            del Ds, F, H
-            t0 = mark('pass1_density', t0)
-            # ---- the functional at the points of the chunk (it is pointwise)
-            e, vrho, vsigma, vtau = functional_pass(funcs, fam, rho, grad, tau)
+            if grid_functional is None:
+                Ds = cp.empty(ch.total_nn, dtype=dtype)
+                gather[ch.ntiles['sq'], K.SQ_TILE, nb_stream](nbD, *ch.tiles('sq'), *ch.leaf_args(False),
+                                                              nb['leaf_bf_ptr'], nb['leaf_bf'], nb['leaf_nbf'], _nb(Ds))
+                t0 = mark('pass1_ao_gather', t0)
+                F = cp.empty(ch.total_kn, dtype=dtype)
+                # column-major F^T (npad x kpad) = Ds (npad x npad) chi^T (npad x kpad)
+                gemm_runs(ch, 'N', 'N', lambda kp, n_: (n_, kp, n_, n_, n_, n_, n_ * n_, nd1 * kp * n_, kp * n_),
+                          Ds, 0, 1, 'nn', ao, 0, nd1, 'kn', F, 1, 'kn', dtype)
+                H = dummy_h
+                if fam == 4:
+                    H = cp.empty(3 * ch.total_kn, dtype=dtype)
+                    gemm_runs(ch, 'N', 'N',
+                              lambda kp, n_: (n_, 3 * kp, n_, n_, n_, n_, n_ * n_, nd1 * kp * n_, 3 * kp * n_),
+                              Ds, 0, 1, 'nn', ao, 1, nd1, 'kn', H, 3, 'kn', dtype)
+                t0 = mark('pass1_gemm', t0)
+                n_c = pts['n']
+                rho = cp.zeros(n_c)
+                grad = cp.zeros((3, n_c)) if fam >= 2 else cp.zeros((3, 1))
+                tau = cp.zeros(n_c) if fam == 4 else cp.zeros(1)
+                density[ch.ntiles['pt'], 32 * K.PT_TILE, nb_stream](_nb(F), nb_ao, _nb(H), *ch.tiles('pt'),
+                                                                    *ch.leaf_args(), lo_local, nb['leaf_k'],
+                                                                    nb['leaf_nbf'], nd1, fam, _nb(rho), _nb(grad),
+                                                                    _nb(tau))
+                del Ds, F, H
+                t0 = mark('pass1_density', t0)
+                # ---- the functional at the points of the chunk (it is pointwise)
+                e, vrho, vsigma, vtau = functional_pass(funcs, fam, rho, grad, tau)
+            else:
+                index = pts['index']
+                n_c = pts['n']
+                rho, grad, tau = rho_g[index], grad_g[:, index], None
+                e, vrho, vsigma, vtau = e_g[index], vrho_g[index], vsigma_g[index], None
             w = pts['weights']
             den = w * rho
             exc_parts.append(cp.dot(den, _finite_or_zero(e)))

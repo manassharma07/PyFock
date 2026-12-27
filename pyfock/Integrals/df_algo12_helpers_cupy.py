@@ -499,7 +499,7 @@ def _build_batch(plan, batch, offsets, values):
         kernel[(batch.low_count + threads - 1) // threads, threads, plan.nb_stream](
             plan.orbital, plan.auxiliary, plan.shells, plan.aux_shells, plan.pairs,
             cuda.as_cuda_array(batch.items[:batch.low_count], sync=False),
-            nb_offsets, nb_values, nb_x, nb_w, True, plan.mask)
+            nb_offsets, nb_values, nb_x, nb_w, True, plan.mask, 0.0)
     for cls, start, end in batch.groups:
         if end <= batch.low_count:
             continue
@@ -509,7 +509,7 @@ def _build_batch(plan, batch, offsets, values):
         kernel[blocks, threads, plan.nb_stream](
             plan.orbital, plan.auxiliary, plan.shells, plan.aux_shells, plan.pairs,
             cuda.as_cuda_array(items, sync=False), nb_offsets, nb_values, nb_x, nb_w,
-            True, plan.mask)
+            True, plan.mask, 0.0)
     if plan.sao and batch.items.shape[0]:
         project_items[batch.items.shape[0], 64, plan.nb_stream](
             batch.items, plan.pairs, plan.aux_shells, offsets, values, plan.device['projectors'])

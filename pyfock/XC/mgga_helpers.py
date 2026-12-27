@@ -11,6 +11,9 @@ import numpy as np
 # Perdew and Wang, Phys. Rev. B 45, 13244 (1992): a = 2 A, alpha1, beta1 ... beta4 and 1 / a
 PW92_UNPOLARIZED = (0.0621814, 0.2137, 7.5957, 3.5876, 1.6382, 0.49294, 16.081979498692535067)
 PW92_POLARIZED = (0.0310907, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517, 32.163958997385070134)
+# the same with A rounded as printed in the paper, which is what the wB97 family of GGAs was fitted with
+PW92_UNPOLARIZED_ROUNDED = (0.062182, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294, 1.0 / 0.062182)
+PW92_POLARIZED_ROUNDED = (0.031090, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517, 1.0 / 0.031090)
 # gamma and beta of the PBE correlation functional, Perdew, Burke and Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996)
 PBE_GAMMA = (1.0 - np.log(2.0)) / np.pi ** 2
 PBE_BETA = 0.066724550603149220
