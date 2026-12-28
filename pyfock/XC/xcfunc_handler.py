@@ -630,10 +630,11 @@ def _libxc_exact_exchange(funcid):
     import pylibxc
     fn = pylibxc.LibXCFunctional(int(funcid), 'unpolarized')
     # pylibxc has two interfaces: _hyb_type (none, global, error function, then the unsupported kinds), or the family
-    # of the functional (HYB_GGA, HYB_MGGA, HYB_LDA) with the flag XC_FLAGS_HYB_CAM for the error function
+    # of the functional (HYB_GGA, HYB_MGGA, HYB_LDA) with the flags XC_FLAGS_HYB_CAM (256, the error function), _CAMY
+    # (512), _LC (2048) and _LCY (4096). They are read from _flags: since pylibxc 7.2, _have_cam is only True or False.
     kind = getattr(fn, '_hyb_type', None)
     if kind is None:
-        attenuation = getattr(fn, '_have_cam', 0)
+        attenuation = fn._flags & (256 | 512 | 2048 | 4096)
         kind = 0 if fn.get_family() not in (32, 64, 128) else 2 if attenuation & 256 else 3 if attenuation else 1
     if kind == 0:
         return 0.0, 0.0, 0.0
