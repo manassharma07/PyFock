@@ -43,7 +43,7 @@ python3 tests/test gpu --case '*gradient*'
 ```
 
 On Windows machines where CuPy cannot compile its CUB kernels (no `cl.exe` on `PATH`), set
-`CUPY_ACCELERATORS=` (empty) first; see `docs/df_algo11_gpu.md`. Integral-level GPU checks are in
+`CUPY_ACCELERATORS=` (empty) first; see `docs/developers/df_algo11_gpu.md`. Integral-level GPU checks are in
 `tests/test_*_cupy.py` and `tests/test_*_gpu.py` (pytest).
 
 To make a reference output on a machine without a GPU, run the input with `use_gpu=False` and save

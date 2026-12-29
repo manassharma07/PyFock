@@ -170,7 +170,7 @@ class DFT:
         ``'WB97X'``, ``'WB97X-V'``, ``'WB97M-V'``, ...) use a second, long-range exchange matrix in the same way,
         and functionals with nonlocal correlation (``'WB97M-V'``, ``'B97M-V'``, ``'VV10'``, ``'RVV10'``,
         ``'SCAN-RVV10'``, ...) add it self-consistently (see the ``nlc`` attribute):
-        docs/range_separated_hybrids_and_vv10.md.
+        docs/developers/range_separated_hybrids_and_vv10.md.
 
     grids : object, optional
         Precomputed numerical integration grids (a PyFock `Grids` object or any object with `coords` and
@@ -209,7 +209,7 @@ class DFT:
         (a message is printed).
 
     ncores : int, optional
-        Number of CPU cores to use (default is 2).
+        Number of CPU cores to use (default is 1).
 
     Attributes
     ----------
@@ -316,18 +316,12 @@ class DFT:
     debug : bool
         If True, prints debugging output during DFT calculations.
 
-    Notes
-    -----
-    - This class supports SCF DFT calculations with density fitting (DF).
-    - GPU support is optional and provides significant speed-up for large systems.
-    - The class is tightly integrated with PyFock and LibXC libraries.
-
     Examples
     --------
-    >>> mol = Molecule(...)
-    >>> basis = Basis(mol, ...)
-    >>> dft = DFT(mol, basis, xc='PBE', use_gpu=True)
-    >>> dft.run_scf()
+    >>> mol = Mol(coordfile='h2o.xyz')
+    >>> basis = Basis(mol, {'all': Basis.load(mol=mol, basis_name='def2-SVP')})
+    >>> dft = DFT(mol, basis, xc='PBE', ncores=4)
+    >>> energy, dmat = dft.scf()
     """
     def __init__(self, mol, basis, auxbasis=None, conv_crit=1e-7, dmat_guess_method=None, 
                 xc=None, grids=None, gridsLevel=3, use_pyscf_grids=False, blocksize=None,
@@ -384,7 +378,7 @@ class DFT:
         by more than 1e-3 Hartree per iteration. For oscillating SCF iterations. 0 (default): none. """
         
         self.xc = xc
-        """ Exchange-Correlation Functional """
+        """ Exchange-correlation functional: a name such as 'PBE' or 'B3LYP', 'HF', or a list of LibXC numbers """
         if self.xc is None: 
             self.xc = [1, 7] #LDA
             print("XC not specified, defaulting to LDA functional (LibXC codes: 1, 7)")
@@ -393,6 +387,7 @@ class DFT:
         self.KSmats = []
         self.errVecs = []
         self.diisSpace = 6
+        """ Number of previous Kohn-Sham matrices that DIIS combines into the next one. """
 
         self.conv_crit = conv_crit
         """ Convergence criterion for SCF (in Hartrees) """
@@ -406,9 +401,10 @@ class DFT:
             self.ncores = 2
 
         self.grids = grids 
-        """ Atomic grids for DFT calculation (If None or not supplied, will be generated using NumGrid) """
+        """ A `Grids` object for the exchange-correlation term. None (default): generated in `scf()` for ``gridsLevel`` and
+        ``grids_scheme``. """
         self.gridsLevel = gridsLevel
-        """ Atomic grids for DFT calculation """
+        """ Level of the integration grid, 0 (coarsest) to 9 (finest). Ignored if ``grids`` is given. """
         self.use_pyscf_grids = use_pyscf_grids
         """ Whether to generate PySCF grids when no explicit grids are supplied. """
         self.grids_scheme = 'treutler'
@@ -437,7 +433,7 @@ class DFT:
 
         self.isDF = True
         """ Use density fitting (DF) for two-electron Coulomb integrals by default. 
-        Not using DF is possible but not recommended as it is slower with no advantage in accuracy. """
+        False evaluates the four-center integrals instead: slower, without the fitting error of about 1e-5 Hartree per atom. """
 
         self.auxbasis = auxbasis
         """ Basis object to be used as the auxiliary basis for DF. Default: def2-universal-jkfit for HF and
@@ -477,7 +473,7 @@ class DFT:
         (``Integrals.df_algo11_exchange.DFAlgo11Exchange.store_partner_slabs``). On the GPU the rows
         stay on the device and the contraction is cuBLAS throughout (gathered, zero-padded slabs ->
         strided-batched GEMMs -> syrk; ``Integrals.df_algo11_exchange_cupy``), in single precision
-        for the early iterations when ``dynamic_precision`` is on. See docs/ri_k_exchange.md for the
+        for the early iterations when ``dynamic_precision`` is on. See docs/developers/ri_k_exchange.md for the
         design, the benchmarks and the DF_algo=12 plan."""
 
         self.max_memory_ints3c2e = None
@@ -549,9 +545,10 @@ class DFT:
         self.mo_occupations = None
         """ Molecular orbital occupations. Will be computed during SCF. """
         self.mo_coefficients = None
-        """ Molecular orbital coefficients. Will be computed during SCF. """
+        """ Molecular orbital coefficients, one orbital per column, in the Cartesian basis functions (in the spherical ones
+        with ``sao = True``). Will be computed during SCF. """
         self.mo_energies = None
-        """ Molecular orbital energies. Will be computed during SCF. """
+        """ Molecular orbital energies in Hartree. Will be computed during SCF. """
         self.mo_occupations_alpha = None
         self.mo_occupations_beta = None
         self.mo_coefficients_alpha = None
@@ -567,7 +564,7 @@ class DFT:
         """ Coulomb energy contribution. Will be computed during SCF. """
         self.XC_energy = None
         """ Exchange-correlation energy contribution. Will be computed during SCF. """
-        self.Nuclear_rep_energy = None
+        self.Nuclear_repulsion_energy = None
         """ Nuclear repulsion energy. Will be computed during SCF. """
         self.Kinetic_energy = None
         """ Kinetic energy contribution. Will be computed during SCF. """
@@ -661,7 +658,7 @@ class DFT:
         self.nlc_grids_level = 1
         """ Level of the grid of the nonlocal correlation, which has a grid of its own: its integrand is much smoother
         than that of the semilocal functionals and its cost grows with the square of the number of points. Level 1 is
-        within about 3e-7 Hartree per atom of level 3 (see docs/range_separated_hybrids_and_vv10.md). """
+        within about 3e-7 Hartree per atom of level 3 (see docs/developers/range_separated_hybrids_and_vv10.md). """
         self.nlc_grids = None
         """ A `Grids` object for the nonlocal correlation instead of the one generated for `nlc_grids_level`. After
         the SCF it holds the grid that was used. """
@@ -1209,6 +1206,8 @@ class DFT:
             self.guess_info = None
             return self.guessCoreH(mol, basis, Hcore=Hcore, S=S)
         self.guess_info = info
+        """ Details of the SANO starting density: elements, numbers of electrons, minimal basis and time. None if the
+        core-Hamiltonian guess was used instead. """
         if verbose:
             self._print_sano_summary(info)
         return dmat
@@ -1380,76 +1379,25 @@ class DFT:
 
     def scf(self):
         """
-        Perform Self-Consistent Field (SCF) calculation for Density Functional Theory (DFT).
-        
-        This method implements a complete DFT SCF procedure including:
-        - One-electron integral calculation (overlap, kinetic, nuclear attraction)
-        - Two-electron integral calculation (4-center ERIs or density fitting)
-        - Grid generation and pruning for exchange-correlation evaluation
-        - Iterative SCF cycles with DIIS convergence acceleration
-        - Exchange-correlation energy and potential evaluation using LibXC
-        - GPU acceleration support for performance-critical operations
-        
-        The implementation supports multiple algorithmic variants:
-        - Density fitting (DF)
-        - Schwarz screening for integral sparsity
-        - Multiple XC evaluation algorithms (CPU/GPU optimized)
-        - Dynamic precision switching for GPU calculations
-        
-        SCF Procedure:
-        1. Initialize one-electron integrals (S, T, V_nuc)
-        2. Calculate/prepare two-electron integrals with optional screening
-        3. Generate and pruning integration grids for XC evaluation
-        4. Iterative SCF loop:
-        - Build Coulomb matrix J from density matrix
-        - Evaluate exchange-correlation energy/potential on grids
-        - Form Kohn-Sham matrix: H_KS = H_core + J + V_xc
-        - Apply DIIS convergence acceleration
-        - Diagonalize KS matrix to get new orbitals
-        - Generate new density matrix from occupied orbitals
-        - Check energy convergence
-        5. Return converged total energy and density matrix
-        
-        Computational Features:
-        - Multi-threading support via Numba and configurable core count
-        - GPU acceleration using CuPy for grid-based operations
-        - Memory-efficient batched evaluation of XC terms
-        - Multiple density fitting algorithms (DF_algo 1-10)
-        - Basis function screening for XC evaluation efficiency
-        - Optional Cholesky decomposition for 2-center integrals
-        
-        Returns:
-        --------
-        tuple[float, numpy.ndarray]
-            Etot : float
-                Converged total electronic energy in atomic units
-            dmat : numpy.ndarray, shape (nbf, nbf)
-                Converged density matrix in atomic orbital basis
-        A spin-polarized calculation returns ``(Etot, dmat_alpha, dmat_beta)``, the density matrices of the two spins.
-                
-        Raises:
+        Run the SCF calculation with the settings of this object.
+
+        The steps are: one-electron integrals, starting density, integration grid, three-center integrals (or the
+        preparation of the four-center ones), then the iterations until the energy changes by less than ``conv_crit``.
+        In every iteration the Coulomb matrix, the exact exchange (for hybrids) and the exchange-correlation matrix of
+        the density give a new Kohn-Sham matrix, which DIIS combines with the previous ones and whose eigenvectors
+        give the next density. A D3 correction is added at the end.
+
+        The energies, orbitals and other results are attributes of this object afterwards.
+
+        If the iterations run out, a message is printed, the last energy is returned and ``converged`` is False.
+
+        Returns
         -------
-        ConvergenceError
-            If SCF fails to converge within max_itr iterations
-            
-        Notes:
-        ------
-        - Uses class attributes for all computational parameters (basis, xc, conv_crit, etc.)
-        - Extensive timing and profiling information printed during execution
-        - Memory usage information displayed for large arrays
-        - GPU memory automatically freed after completion
-        - Supports both Cartesian (CAO) and Spherical (SAO) atomic orbital bases
-        
-        The function performs comprehensive error checking and provides detailed
-        timing breakdowns for performance analysis. GPU acceleration is automatically
-        enabled when CuPy and a CUDA device are available and use_gpu=True.
-        
-        Example Energy Components:
-        - Electron-nuclear attraction energy
-        - Nuclear repulsion energy  
-        - Kinetic energy
-        - Coulomb (electron-electron repulsion) energy
-        - Exchange-correlation energy
+        energy : float
+            Total energy in Hartree.
+        dmat : numpy.ndarray, shape (nbf, nbf)
+            Density matrix in the Cartesian basis functions, also with ``sao = True``. A spin-polarized calculation
+            returns two instead: ``(energy, dmat_alpha, dmat_beta)``.
         """
         #### Timings
         duration1e = 0
@@ -1628,9 +1576,15 @@ class DFT:
                       'evaluates them.', flush=True)
         has_exx = exx_coef != 0 or exx_coef_lr != 0
         self.exx_coef = exx_coef
+        """ Share of exact exchange in the functional of the last `scf()`: 0.2 for B3LYP, 1 for Hartree-Fock, 0 without.
+        For a range-separated hybrid the share at short range. """
         self.exx_coef_lr = exx_coef_lr
+        """ What a range-separated hybrid adds to ``exx_coef`` at long range, where the share of exact exchange is
+        ``exx_coef + exx_coef_lr``. 0 for all other functionals. """
         self.exx_omega = exx_omega
+        """ Range-separation parameter omega in 1/Bohr: how fast short range turns into long range. """
         self.nlc_parameters = nlc
+        """ The nonlocal correlation of the last `scf()` as ``(kernel, b, C)``, or None. See the attribute ``nlc``. """
         if isDF and self.auxbasis is getattr(self, '_default_auxbasis', None):
             # The default auxiliary basis follows the functional, which may have been set after the
             # object was created: J+K fitting when exact exchange is density-fitted too.
@@ -2607,13 +2561,17 @@ class DFT:
             if xc!='HF':
                 self.XC_energy = Exc
                 self.NLC_energy = Enlc if nonlocal_term is not None else 0.0
+                """ Nonlocal correlation energy (VV10 or rVV10), not contained in ``XC_energy`` """
             if has_exx:
                 self.Exx_energy = Eexchange
+                """ Exact exchange energy, scaled as in the functional and not contained in ``XC_energy``. Only set for hybrid
+                functionals and Hartree-Fock. """
             self.Kinetic_energy = Ekin
             self.Nuclear_repulsion_energy = Enn
             self.J_energy = Ecoul
             self.Nuc_energy = Enuc
             self.ECP_energy = Eecp
+            """ Energy of the electrons in the effective core potentials """
 
             # Set label width and numeric format
             label_w = 30
@@ -2816,6 +2774,7 @@ class DFT:
         # itself. Its gamma_P = sum_ij D_ij (ij|P) is one vector; DFT_Grad reuses it rather than
         # evaluating the three-center integrals of the same density a second time.
         self.df_fit = None
+        """ The density fit of the converged density, which `DFT_Grad` uses again instead of repeating it. """
         if isDF and DF_algo in (11, 12) and scf_converged:
             last_fit = getattr(ints3c2e, 'last_fit', None)
             if last_fit is not None and last_fit[0] is self.dmat:

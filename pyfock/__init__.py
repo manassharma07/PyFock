@@ -1,24 +1,31 @@
 """
-.. include:: ../README.md
+PyFock: density functional theory and Hartree-Fock with Gaussian basis functions, in Python.
 
-Modules:
-- `Mol`: Molecular properties
-- `Basis`: Basis set management
-- `Integrals`: 1e/2e integral routines
-- `XC`, `Grids`: Exchange-correlation and grid definitions
-- `Guess`: Initial density-matrix guesses for the SCF (SANO: superposition of atomic natural-orbital densities)
-- `FDE`: Frozen-density embedding of an active subsystem in an environment, with freeze-and-thaw cycles and the embedding potential for wave-function-in-DFT calculations
-- `sDFT`: Subsystem DFT (all subsystems embedded in each other and relaxed together)
-- `guess_projection`: Starting densities along a geometry path: projection, transfer and extrapolation of converged densities (original code by Prof. Vincenzo Barone)
-- `Utils`, `Graphics`: Helper utilities and visualization
+>>> from pyfock import Basis, DFT, Mol
+>>> mol = Mol(coordfile='h2o.xyz')
+>>> basis = Basis(mol, {'all': Basis.load(mol=mol, basis_name='def2-SVP')})
+>>> dft = DFT(mol, basis, xc='PBE', ncores=4)
+>>> energy, dmat = dft.scf()
 
-This project benefits from the Python scientific stack: NumPy, SciPy, Opt_Einsum, NumExpr, Joblib, and more.  
-  
-Repository: https://github.com/manassharma07/PyFock  
-License: MIT  
-Author: Manas Sharma  
-  
-For usage examples, demos, and API documentation, refer to the online documentation or example notebooks.  
+What the package offers:
+
+- `Mol`, `Basis`, `Grids`: molecule, basis set, integration grid
+- `DFT`: the SCF for Kohn-Sham DFT and Hartree-Fock
+- `DFT_Grad`, `DFT_NumGrad`: analytical and numerical forces
+- `PyFockCalculator`: calculator for ASE (geometry optimization, NEB, vibrations, molecular dynamics)
+- `FDE`, `sDFT`: frozen-density embedding and subsystem DFT
+- `Integrals`: one- and two-electron integrals
+- `XC`: exchange-correlation functionals
+- `Guess`, `guess_projection`: starting densities, also along a geometry path (original code of the projection by
+  Prof. Vincenzo Barone)
+- `Dispersion`: the D3 correction
+- `Utils`: cube files, system information
+- `PBC_ring`, `PBC_torus`: periodic systems bent into rings
+
+Documentation: https://pyfock-docs.bragitoff.com
+Repository: https://github.com/manassharma07/PyFock
+License: MIT
+Author: Manas Sharma
 """
 
 import os

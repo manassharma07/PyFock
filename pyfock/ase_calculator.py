@@ -275,8 +275,12 @@ class PyFockCalculator(Calculator):
 
         self.directory = os.path.abspath(directory)
         self.pyfock_options = canonical_options
+        """ The options that go to `DFT`, under the names that it uses. """
         self.pyfock_results = {}
+        """ Results of the last calculation: energies and their parts (keys ending in ``_au`` and ``_ev``), number of SCF
+        iterations, gap, and for open shells the multiplicity, S2, charges and spin populations of the atoms. """
         self.converged = None
+        """ Whether the SCF of the last calculation converged. """
         self._iteration = 0
         self._last_energy_token = None
         self._last_dipole_token = None

@@ -6,8 +6,8 @@
 #   max_memory_ints3c2e   memory (GB) for the stored three-center integrals of density fitting:
 #                         None (default) stores all of them, 0 recomputes them in every iteration
 #   DF_algo               density fitting of the Coulomb term: 12 (default, multipoles for distant pairs),
-#                         11, 10 (see docs/df_algo12_multipoles.md)
-#   XC_algo               exchange-correlation term on the CPU: 3 (default), 2 (see docs/xc_algo3.md)
+#                         11, 10 (see docs/developers/df_algo12_multipoles.md)
+#   XC_algo               exchange-correlation term on the CPU: 3 (default), 2 (see docs/developers/xc_algo3.md)
 #
 # The SCF limits NumPy's BLAS threads (OpenBLAS, MKL) to ncores itself. Apple's Accelerate, which NumPy 2
 # uses on macOS, reads its thread count only from VECLIB_MAXIMUM_THREADS when Python starts.

@@ -1,0 +1,45 @@
+# How the attributes of the large classes are grouped on their API pages, in this order.
+# A documented attribute that is not listed here appears at the end, so a new setting is never lost.
+# The line `Methods` names the methods that scripts call. They come first, the others after the attributes.
+
+DFT
+    Methods: scf
+    System and basis: mol, basis, sao, ncores, debug
+    Functional: xc, dispersion, dispersion_version, dispersion_method, dispersion_atm, nlc, nlc_grids_level, nlc_grids, use_libxc, skala_gpu, skala_max_points_per_chunk
+    SCF: conv_crit, max_itr, dmat_guess_method, dmat, damping, level_shift, orthogonalize
+    Spin: spin_polarized, atomic_moments
+    Integration grid: gridsLevel, grids, grids_scheme, grids_preset, grids_radial_precision, grids_angular_points, grids_options, sortGrids, grid_pruning_use_core_guess, use_pyscf_grids
+    Density fitting: isDF, auxbasis, DF_algo, max_memory_ints3c2e, multipole_options, cholesky, threshold_schwarz, strict_schwarz, rys
+    Four-center integrals: direct_scf, scheme_4c2e, max_memory_4c2e, threshold_4c2e, coul_algo
+    Exchange-correlation speed: XC_algo, save_ao_values, blocksize, xc_bf_screen, xc_plan
+    GPU: use_gpu, n_gpus, dynamic_precision, keep_ao_in_gpu, keep_ints3c2e_in_gpu, free_gpu_mem
+    Results: converged, niter, scf_energies, Total_energy, Kinetic_energy, Nuc_energy, Nuclear_repulsion_energy, J_energy, XC_energy, Exx_energy, NLC_energy, ECP_energy, Edisp, exx_coef, exx_coef_lr, exx_omega, nlc_parameters, mo_energies, mo_coefficients, mo_occupations
+    Results with spin: S2, nalpha, nbeta, dmat_alpha, dmat_beta, mo_energies_alpha, mo_energies_beta, mo_coefficients_alpha, mo_coefficients_beta, mo_occupations_alpha, mo_occupations_beta, atomic_charges, atomic_spin_populations
+
+FDE
+    Methods: scf, embedding_potential_matrix
+    System: mol, basis, active_atoms, env_atoms, charge_active, charge_env, basis_expansion, sao, ncores
+    Functionals: xc, xc_env, xc_nadd, kedf
+    Embedding: fat_cycles, fat_conv_crit, env_dmat, active_dmat, save_embedding_potential, embedding_potential_file, harris_step
+    SCF: conv_crit, max_itr, verbose
+    Integration grid: gridsLevel, grids, grids_scheme, grids_options, prune_grids
+    Coulomb and exchange: isDF, auxbasis, auxbasis_exchange, max_memory_ints3c2e, multipole_options, threshold_schwarz, strict_schwarz, threshold_4c2e, rys
+    Speed: save_ao_values, use_gpu
+    Results: converged, fat_converged, fat_energies, Total_energy, energies, Harris_energy, harris, dmat_active, dmat_env, mol_active, basis_active, embedding_potential, embedding_potential_parts
+
+sDFT
+    Methods: scf, total_density_matrix
+    System: mol, basis, subsystems, nsub, charges, basis_expansion, sao, ncores
+    Functionals: xc, xc_nadd, kedf
+    SCF: conv_crit, max_cycles, diis_space, dmats_guess, verbose
+    Harris step: harris_step, harris_direct
+    Integration grid: gridsLevel, grids, grids_scheme, grids_options, prune_grids, ao_cutoff, rho_cutoff, rho_cutoff_xc
+    Coulomb and exchange: isDF, auxbasis, auxbasis_exchange, fit_solver, fit_direct_max, fit_options, max_memory_ints3c2e, multipole_options, threshold_schwarz, strict_schwarz, threshold_4c2e, rys
+    Speed: use_gpu
+    Results: converged, niter, scf_energies, Total_energy, energies, Harris_energy, harris, dmats, mo_energies, mo_coefficients, bfs_of_subsystem
+
+Mol
+    Methods: exportXYZ, exportCoords, get_dipole_moment, get_nuc_dip_moment, get_elec_dip_moment, get_center_of_charge, ghost_mask, element_numbers
+
+Basis
+    Methods: load, loadfromfile, cart2sph_basis, sph2cart_basis

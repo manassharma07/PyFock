@@ -4,7 +4,7 @@ The CPU example ex05 with use_gpu=True: the SCF of B3LYP, PBE0 or HF runs entire
 Coulomb and the exact-exchange matrices included, and is compared here with the same calculation on the
 CPU. The exchange starts in single precision and switches to double precision near convergence
 (dynamic precision), so the converged energy is a double-precision one. Design and timings:
-docs/ri_k_exchange.md (section 7).
+docs/developers/ri_k_exchange.md (section 7).
 
 On Windows set CUPY_ACCELERATORS= (empty) in the shell first if CuPy cannot find cl.exe.
 """

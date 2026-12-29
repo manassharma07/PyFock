@@ -1167,7 +1167,7 @@ class Grids:
         numgrid's Becke partitioning. ``preset='compact'`` chooses the radial precision and the angular grids
         of the level (grids of a similar size to the 'treutler' grids, comparable accuracy at level 3 for light
         elements), ``preset='dense'`` gives the previous PyFock grids (radial precision 1e-13, up to 590
-        angular points at level 3). See docs/xc_grids.md for the comparison.
+        angular points at level 3). See docs/developers/xc_grids.md for the comparison.
     """
 
     def __init__(self, mol=None, basis=None, level=3, radial_precision=None, ncores=os.cpu_count(),

@@ -559,15 +559,12 @@ class Mol:
         Note:
             This is a static method that should be called as a class method.
             Coordinates are automatically converted from Angstroms to Bohr units.
-        
-        Warning:
-            This method contains a bug - it references undefined variable 'coord'
-            instead of 'coords'. Should be fixed in implementation.
+
         """
         file = open(filename,'w')
         file.write('$coord\n')
         for i in range(len(atomicSpecies)):
-            file.write(str(coord[i,0]*Data.Angs2BohrFactor)+'\t'+str(coord[i,1]*Data.Angs2BohrFactor)+'\t'+str(coord[i,2]*Data.Angs2BohrFactor)+'\t'+atomicSpecies[i].lower()+'\n')
+            file.write(str(coords[i,0]*Data.Angs2BohrFactor)+'\t'+str(coords[i,1]*Data.Angs2BohrFactor)+'\t'+str(coords[i,2]*Data.Angs2BohrFactor)+'\t'+atomicSpecies[i].lower()+'\n')
         file.write('$end\n')
         file.close()
 
@@ -625,10 +622,7 @@ class Mol:
             comment_line
             element_symbol x_coord y_coord z_coord
             ...
-        
-        Warning:
-            This method contains a bug - it references undefined variable 'coord'
-            instead of 'coords'. Should be fixed in implementation.
+
         
         Note:
             This is a static method and should be called as a class method.
@@ -637,7 +631,7 @@ class Mol:
         file.write(str(len(atomicSpecies))+'\n')
         file.write(label+'\n')
         for i in range(len(atomicSpecies)):
-            file.write(atomicSpecies[i]+'\t'+str(coord[i,0])+'\t'+str(coord[i,1])+'\t'+str(coord[i,2])+'\n')
+            file.write(atomicSpecies[i]+'\t'+str(coords[i,0])+'\t'+str(coords[i,1])+'\t'+str(coords[i,2])+'\n')
         file.close()
     
     # Read geometry from TURBOOLE coords file

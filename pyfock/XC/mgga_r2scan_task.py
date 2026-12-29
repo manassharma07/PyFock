@@ -86,7 +86,7 @@ def _r2scan_x(rho, sigma, tau, xp):
     h1 = 1 + k1 y / (k1 + y), y = (c2 exp(-p^2 / dp2^4) + mu) p and g = 1 - exp(-a1 p^(-1/4)).
 
     The potentials are the exact derivatives of rho * eps, which the analytical nuclear gradient relies on
-    (docs/xc_algo3.md, section 4.1).
+    (docs/developers/xc_algo3.md, section 4.1).
     """
     r, rho13, p, dp_drho, dp_dsigma, alpha, dalpha_drho, dalpha_dsigma, dalpha_dtau = _r2scan_variables(
         rho, sigma, tau, xp)
@@ -195,7 +195,7 @@ def _task_x(rho, sigma, tau, xp):
     with T_n the Chebyshev polynomials, p = s^2 = sigma / (4 (3 pi^2)^(2/3) rho^(8/3)) and
     alpha = (tau - tau_W) / tau_unif written as (tau / tau_unif) max(1 - sigma / (8 rho tau), 1e-10).
     The energy per particle is eps = -(3/4) (3/pi)^(1/3) rho^(1/3) F_x. The potentials are the exact
-    derivatives of rho * eps, which the analytical nuclear gradient relies on (docs/xc_algo3.md,
+    derivatives of rho * eps, which the analytical nuclear gradient relies on (docs/developers/xc_algo3.md,
     section 4.1).
     """
     rho_c = xp.maximum(rho, 1e-12)

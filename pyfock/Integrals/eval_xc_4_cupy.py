@@ -35,7 +35,7 @@ the functional, the energy and the accumulated potential matrix stay in double p
 The potential matrix is accumulated with atomic additions, so its last bits (1e-16 relative) may vary
 from run to run, unlike the CPU algorithm 3.
 
-The kernels are in :mod:`pyfock.Integrals.eval_xc_4_cuda_kernels`; see also ``docs/xc_algo3.md``, section 5.
+The kernels are in :mod:`pyfock.Integrals.eval_xc_4_cuda_kernels`; see also ``docs/developers/xc_algo3.md``, section 5.
 """
 from timeit import default_timer as timer
 

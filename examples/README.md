@@ -8,6 +8,8 @@ cd examples
 python ex01_DFT_first_calculation.py
 ```
 
+The [user guide](https://pyfock-docs.bragitoff.com) explains the features that they show.
+
 The GPU versions are in [`gpu/`](gpu). Each one has the number of the CPU example it mirrors, so
 comparing the two files shows what changes on a GPU. Run them from `examples/gpu`.
 

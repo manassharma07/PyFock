@@ -25,7 +25,7 @@ with ``fat_cycles > 0``, alternates the roles of the two subsystems until the en
 (freeze-and-thaw). The embedding potential of the active subsystem is stored at the end as a
 matrix in its basis, for wave-function-in-DFT calculations with other programs.
 
-How the terms are computed (see docs/fde_sdft.md):
+How the terms are computed (see docs/developers/fde_sdft.md):
 
 * Coulomb: density fitting with DF_algo=12 (:class:`pyfock.Embedding_Helper.DensityFit`): the
   total density is fitted in the auxiliary basis of the whole system, the three-center integrals
@@ -131,7 +131,7 @@ class FDE:
         Exchange-correlation functional of the environment when it is to differ from ``xc``, which
         is then the functional of the active subsystem (e.g. ``xc='PBE0', xc_env='PBE'``).
     use_gpu : bool, optional
-        Run on the GPU (see the attribute ``use_gpu`` and docs/fde_sdft.md, section 8).
+        Run on the GPU (see the attribute ``use_gpu`` and docs/developers/fde_sdft.md, section 8).
 
     Examples
     --------
@@ -255,7 +255,7 @@ class FDE:
         self.use_gpu = bool(use_gpu)
         """ Run on the GPU: the grid terms, the density-fitted Coulomb term, the diagonalizations and DIIS on the
         device, the densities and Kohn-Sham matrices kept there across the freeze-and-thaw cycles (see
-        docs/fde_sdft.md, section 8). The one-electron integrals, the exact exchange of a hybrid subsystem and
+        docs/developers/fde_sdft.md, section 8). The one-electron integrals, the exact exchange of a hybrid subsystem and
         the four-center Coulomb term (`isDF=False`) are evaluated on the host. """
         self.verbose = True
         """ Print the progress of the calculation. """
@@ -275,13 +275,17 @@ class FDE:
         self.dmat_env = None
         """ Density matrix of the environment (CAO, basis of the environment). """
         self.mo_energies_active = None
+        """ Orbital energies of the active subsystem in the embedding potential (Hartree). """
         self.mo_coefficients_active = None
+        """ Orbital coefficients of the active subsystem, one orbital per column (spherical functions when `sao`). """
         self.mol_active = None
         """ `Mol` of the active subsystem (with ghost atoms for the environment in the supermolecular expansion). """
         self.basis_active = None
         """ `Basis` of the active subsystem: the functions the embedding potential matrix refers to. """
         self.mol_env = None
+        """ `Mol` of the environment (with ghost atoms for the active part in the supermolecular expansion). """
         self.basis_env = None
+        """ `Basis` of the environment. """
         self.embedding_potential = None
         """ Embedding potential matrix of the active subsystem in its Cartesian basis functions. """
         self.embedding_potential_parts = {}
@@ -293,6 +297,7 @@ class FDE:
         self.fat_energies = []
         """ Total energy after the initial embedding step and after every freeze-and-thaw cycle. """
         self.timings = {}
+        """ Wall time in seconds of the parts of the calculation. """
 
     # ------------------------------------------------------------------------------------
     def _print(self, *args):

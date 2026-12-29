@@ -3,7 +3,7 @@ What the native meta-GGAs share: the PW92 correlation energy with its derivative
 derivatives of the energy per particle to the potentials.
 
 The functionals of ``mgga_x_tpss.py``, ``mgga_c_tpss.py``, ``mgga_m06_l.py`` and ``mgga_r2scan_task.py`` have
-analytic first derivatives, which the analytical nuclear gradient relies on (docs/xc_algo3.md, section 4.1).
+analytic first derivatives, which the analytical nuclear gradient relies on (docs/developers/xc_algo3.md, section 4.1).
 ``xp`` is NumPy or CuPy; the scalar versions for Numba are in ``pointwise.py``.
 """
 import numpy as np

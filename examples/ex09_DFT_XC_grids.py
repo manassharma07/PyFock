@@ -7,7 +7,7 @@
 #                         angular pruning by radial regions, Becke partitioning
 #   'numgrid'           : grids from the numgrid library (LMG radial grids)
 #
-# The grid level goes from 0 (coarsest) to 9 (finest); level 3 is the default. See docs/xc_grids.md.
+# The grid level goes from 0 (coarsest) to 9 (finest); level 3 is the default. See docs/developers/xc_grids.md.
 # Building the grid on the GPU is in gpu/ex09.
 from pyfock import Basis, DFT, Grids, Mol
 

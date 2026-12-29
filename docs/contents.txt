@@ -1,0 +1,128 @@
+# The pages of the documentation, in the order of the sidebar.
+#
+# [area]      guide, api or developers. The examples come from examples/README.md.
+# == Group    a heading of the sidebar
+# path        a Markdown file, relative to docs/ or to the repository
+# Title = pyfock.name, ...    (api) one page with these classes, functions or modules
+
+[guide]
+
+== Getting started
+guide/installation.md
+guide/first-calculation.md
+guide/results.md
+guide/gui-and-notebooks.md
+
+== Setting up a calculation
+guide/molecules.md
+guide/basis-sets.md
+guide/functionals.md
+guide/accuracy.md
+
+== Energies
+guide/dft.md
+guide/hartree-fock.md
+guide/hybrid-functionals.md
+guide/without-density-fitting.md
+guide/dispersion.md
+guide/open-shells.md
+guide/heavy-elements.md
+guide/skala.md
+guide/gpu.md
+
+== Structures and forces
+guide/forces.md
+guide/geometry-optimization.md
+guide/reaction-paths.md
+guide/vibrations.md
+guide/molecular-dynamics.md
+
+== Properties
+guide/charges-and-dipoles.md
+guide/cube-files.md
+guide/interaction-energies.md
+
+== Clusters and embedding
+guide/subsystem-dft.md
+guide/frozen-density-embedding.md
+guide/wavefunction-in-dft.md
+guide/periodic-chains.md
+
+== Building your own method
+guide/integrals.md
+guide/grids-and-potentials.md
+guide/excited-states.md
+
+== Running well
+guide/speed-and-memory.md
+guide/scf-convergence.md
+guide/what-works-with-what.md
+guide/troubleshooting.md
+guide/citing.md
+
+[api]
+
+== Calculations
+DFT = pyfock.DFT
+Mol = pyfock.Mol
+Basis = pyfock.Basis
+Grids = pyfock.Grids
+
+== Forces and geometries
+DFT_Grad = pyfock.DFT_Grad
+DFT_NumGrad = pyfock.DFT_NumGrad
+PyFockCalculator = pyfock.ase_calculator.PyFockCalculator
+
+== Embedding
+FDE = pyfock.FDE
+sDFT = pyfock.sDFT
+
+== Densities and corrections
+Guess = pyfock.Guess
+guess_projection = pyfock.guess_projection
+Dispersion = pyfock.Dispersion
+XC = pyfock.XC
+Utils = pyfock.Utils
+PBC_ring = pyfock.PBC_ring
+PBC_torus = pyfock.PBC_torus
+
+== Integrals
+One-electron integrals = pyfock.Integrals.overlap_mat_symm, pyfock.Integrals.kin_mat_symm, pyfock.Integrals.nuc_mat_symm, pyfock.Integrals.rys_nuc_mat_symm, pyfock.Integrals.dipole_moment_mat_symm, pyfock.Integrals.ecp_mat_symm, pyfock.Integrals.cross_overlap_mat_symm
+Two-electron integrals = pyfock.Integrals.rys_4c2e_symm, pyfock.Integrals.os_4c2e_symm, pyfock.Integrals.conv_4c2e_symm, pyfock.Integrals.rys_3c2e_symm, pyfock.Integrals.rys_3c2e_tri, pyfock.Integrals.rys_3c2e_tri_schwarz, pyfock.Integrals.os_3c2e_symm, pyfock.Integrals.conv_3c2e_symm, pyfock.Integrals.rys_2c2e_symm, pyfock.Integrals.rys_2c2e_diag, pyfock.Integrals.conv_2c2e_symm
+Derivatives of integrals = pyfock.Integrals.overlap_mat_grad_symm, pyfock.Integrals.kin_mat_grad_symm, pyfock.Integrals.nuc_mat_grad_symm, pyfock.Integrals.overlap_mat_grad_r_symm, pyfock.Integrals.kin_mat_grad_r_symm, pyfock.Integrals.nuc_mat_grad_r_symm, pyfock.Integrals.rys_3c2e_grad_symm, pyfock.Integrals.rys_3c2e_grad_contract, pyfock.Integrals.rys_2c2e_grad_contract, pyfock.Integrals.rys_nuc_grad_contract, pyfock.Integrals.ecp_grad_contract
+Exchange-correlation matrices = pyfock.Integrals.eval_xc_1, pyfock.Integrals.eval_xc_2, pyfock.Integrals.eval_xc_3, pyfock.Integrals.eval_xc_3_spin
+Integrals on a GPU = pyfock.Integrals.overlap_mat_symm_cupy, pyfock.Integrals.kin_mat_symm_cupy, pyfock.Integrals.nuc_mat_symm_cupy, pyfock.Integrals.dipole_moment_mat_symm_cupy, pyfock.Integrals.rys_2c2e_symm_cupy, pyfock.Integrals.rys_3c2e_symm_cupy
+
+[developers]
+
+== Working on PyFock
+developers/overview.md
+developers/architecture.md
+AGENTS.md
+tests/README.md
+tests/gpu/README.md
+tests/TESTS.md
+README.md
+
+== Coulomb and exchange
+developers/df_algo11_benchmarks.md
+developers/df_algo11_gpu.md
+developers/df_algo12_multipoles.md
+developers/ri_k_exchange.md
+developers/four_center_integrals.md
+developers/range_separated_hybrids_and_vv10.md
+
+== Grids and functionals
+developers/xc_grids.md
+developers/xc_algo3.md
+developers/skala.md
+
+== SCF, gradients and starting densities
+developers/sano_guess.md
+developers/geometry_guess.md
+developers/gradients.md
+developers/spin_polarized.md
+
+== Embedding and cube files
+developers/fde_sdft.md
+developers/cube_files.md

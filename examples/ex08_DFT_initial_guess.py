@@ -5,7 +5,7 @@
 # ANO-RCC-MB minimal basis shipped with PyFock are the natural orbitals of the free atoms, so each atomic
 # density is a diagonal matrix in that basis. The superposition is projected onto the basis set of the
 # calculation. Compared with the core-Hamiltonian guess ('core') it typically halves the number of SCF
-# iterations. The SCF output lists the references to cite for the guess (docs/sano_guess.md).
+# iterations. The SCF output lists the references to cite for the guess (docs/developers/sano_guess.md).
 import numpy as np
 
 from pyfock import Basis, DFT, Guess, Integrals, Mol

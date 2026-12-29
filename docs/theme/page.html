@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<meta name="description" content="{{description}}">
+<link rel="icon" type="image/svg+xml" href="{{root}}assets/icon.svg?v={{stamp}}">
+<link rel="stylesheet" href="{{root}}assets/style.css?v={{stamp}}">
+<script>try { var theme = localStorage.getItem('pyfock-theme'); if (theme) document.documentElement.dataset.theme = theme; } catch (e) {}</script>
+</head>
+<body data-area="{{area}}" data-root="{{root}}">
+<a class="skip" href="#content">Skip to the text</a>
+<header class="bar">
+  <button class="menu" type="button" aria-label="Contents" aria-expanded="false" aria-controls="contents"><svg width="20" height="20" viewBox="0 0 20 20"><path d="M3 5h14M3 10h14M3 15h14"/></svg></button>
+  <a class="home" href="{{root}}index.html">{{logo}}<span>PyFock</span></a>
+  <nav class="tabs" aria-label="Documentation">{{tabs}}</nav>
+  <button class="open-search" type="button"><svg width="20" height="20" viewBox="0 0 20 20"><circle cx="9" cy="9" r="5.500"/><path d="M13 13l4 4"/></svg><span>Search</span><kbd>/</kbd></button>
+  <button class="switch-theme" type="button" aria-label="Light or dark"><svg width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.500"/><path class="half" d="M10 3.500a6.500 6.500 0 0 1 0 13z"/></svg></button>
+  <a class="out wide" href="{{website}}">Website</a>
+  <a class="out wide" href="{{gui}}">GUI</a>
+  <a class="out" href="{{repository}}">GitHub</a>
+</header>
+<div class="layout">
+<nav class="contents" id="contents" aria-label="Contents">{{navigation}}</nav>
+<main id="content">
+<article>
+{{body}}
+</article>
+{{neighbours}}
+<footer><span>PyFock {{version}}</span><a href="{{website}}">Website</a><a href="{{gui}}">GUI in the browser</a><a href="{{repository}}">GitHub</a>{{edit}}<a href="{{repository}}/issues">Report a problem</a></footer>
+</main>
+<nav class="toc" aria-label="On this page">{{toc}}</nav>
+</div>
+<dialog class="search" aria-label="Search the documentation">
+  <form method="dialog"><input type="search" placeholder="Search: geometry optimization, level_shift, B3LYP" aria-label="Search" autocomplete="off" spellcheck="false"><button type="submit">Close</button></form>
+  <div class="results" role="listbox"></div>
+</dialog>
+<script src="{{root}}assets/site.js?v={{stamp}}"></script>
+</body>
+</html>

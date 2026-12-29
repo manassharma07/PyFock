@@ -18,8 +18,8 @@ print('Angular momentum of every shell:', basis.shellsLabel)
 print('Atom of every basis function:', basis.bfs_atoms)
 
 # 2. A different basis set for each element (keys: the element symbols in lower case)
-basis_per_element = Basis(mol, {'o': Basis.load(mol=mol, basis_name='def2-TZVP'),
-                                'h': Basis.load(mol=mol, basis_name='def2-SVP')})
+basis_per_element = Basis(mol, {'o': Basis.load(atom='O', basis_name='def2-TZVP'),
+                                'h': Basis.load(atom='H', basis_name='def2-SVP')})
 print('\ndef2-TZVP on O and def2-SVP on H:', basis_per_element.bfs_nao, 'basis functions')
 
 # 3. Your own basis set in the TURBOMOLE format, from a string...

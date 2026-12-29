@@ -106,17 +106,41 @@ PyFock is meant to be fast. A new feature is finished only when it is efficient 
   parallel efficiency (speedup / threads) and the peak memory.
 - Compare with the previous implementation or the existing default path.
 - Leave the first call, which includes the Numba compilation, out of the timings.
-- Put the numbers in the feature's document in `docs/`, not in files of output.
+- Put the numbers in the feature's note in `docs/developers/`, not in files of output.
 
 ## New features: add documentation and an example
 
-Every user-facing feature gets a document, `docs/<feature>.md`, with:
+The documentation has separate places for separate readers. Do not mix them:
 
-- the method, with literature references;
-- its accuracy against the exact path or an independent code;
-- timing and memory tables (see the previous section).
+| Place | Reader | Content |
+|---|---|---|
+| `README.md` | somebody who has never seen PyFock | what it is, how to install it, two or three short examples, links |
+| `docs/guide/` | a user with a task | how to run a calculation: a complete script, its real output, the settings that matter, limits |
+| docstrings | a user or developer who looks up a name | what an argument, an attribute or a function means, its unit and default |
+| `docs/developers/` | a developer or an assistant who changes the code | method, design decisions, validation, benchmarks, pitfalls |
 
-It also gets an entry in the feature list of `README.md`, and an example in `examples/`:
+A new user-facing feature needs:
+
+- **A page in `docs/guide/`, or a section of an existing one**, in plain words, without benchmarks and internals.
+  Run every script on the page and copy its output from the run. Correct `docs/guide/what-works-with-what.md` as well.
+- **A note in `docs/developers/`**, or a section of an existing one, with the method and its literature references, its
+  accuracy against the exact path or an independent code, and timing and memory tables (see the previous section).
+- **Docstrings** for new attributes, arguments and functions. The API reference is made from them. A setting is
+  documented by a string on the line below `self.name = value`.
+- **An example in `examples/`** (see below).
+
+`README.md` stays short: do not add features, benchmarks or explanations to it.
+
+New pages go into `docs/contents.txt`, and new settings of `DFT`, `FDE` and `sDFT` into `docs/settings_groups.txt`. Then
+build the site, which also checks all links, and correct what it reports:
+
+```text
+python3 docs/build.py
+```
+
+`docs/README.md` describes the format of the pages. The site in `docs/site/` is generated: do not edit or commit it.
+
+The example:
 
 - Name it `exNN_<Area>_<topic>.py`, where the area groups it with its neighbours (`DFT`, `Properties`,
   `Gradients`, `ASE`, `Skala`, `FDE`, `sDFT`, `Integrals`, ...). The examples are ordered as a course,
@@ -130,7 +154,7 @@ It also gets an entry in the feature list of `README.md`, and an example in `exa
 - Reuse the geometries in `examples/` (`h2o.xyz`, `h2o_dimer.xyz`, ...).
 - Where the feature runs on the GPU, add `examples/gpu/exNN_<Area>_<topic>_gpu.py` with the number
   of the CPU example it mirrors, reading the geometries from `../`.
-- Where `README.md` describes the feature, link the example.
+- Name it in the `examples` line at the top of the guide page, which links the two.
 - Files an example writes (cube files, trajectories, run folders) go into `.gitignore`.
 
 The directory test and the example have different jobs: the test checks numbers, and the example
@@ -145,7 +169,7 @@ shows usage. A feature needs both.
   check into a directory test in `tests/short` (with the independent number written into the
   test). Do not add a script and its output to `benchmarks_tests/`.
 - `benchmarks_tests/` holds reusable benchmark scripts (timing, scaling and memory studies) and
-  their input structures, not their outputs. Results belong in tables in `docs/`.
+  their input structures, not their outputs. Results belong in tables in `docs/developers/`.
 - Before finishing, run `git status`. Remove every file you created that is not code, a test, an
   example or documentation.
 
@@ -186,7 +210,7 @@ algorithm, a threshold, an auxiliary basis, and the like. When you change one:
 - **Naming:** no identifiers or wording that echo other packages (no attribute or function names
   copied from PySCF or others). Use PyFock's own vocabulary.
 - **Methods:** name them after the literature (Treutler-Ahlrichs, Lebedev, Becke, Obara-Saika,
-  Rys), with citations in the docstring or the document in `docs/`.
+  Rys), with citations in the docstring or the note in `docs/developers/`.
 - **PySCF and other codes:** mention them only in validation and benchmark contexts (comparison
   tables, `tests/pyscf_references/`). No remarks about licenses or copying in code, docs or commits.
 - **Commits:** commit only when the user asks, straight to `main` (a branch only when asked). Write

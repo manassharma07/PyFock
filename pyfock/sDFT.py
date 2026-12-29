@@ -49,7 +49,7 @@ the whole system than the subsystem energy is; the subsystem densities are not c
 Only closed-shell subsystems are supported. With ``use_gpu=True`` the grid terms, the density-fitted Coulomb
 term, the linear algebra of the blocks, DIIS and the Harris step run on the GPU (CuPy and Numba CUDA,
 :mod:`pyfock.Integrals.eval_xc_emb_cupy`, :mod:`pyfock.Embedding_Helper_cupy`, :mod:`pyfock.Harris_Helper_cupy`),
-the matrices staying on the device across the cycles. See docs/fde_sdft.md (section 8 for the GPU).
+the matrices staying on the device across the cycles. See docs/developers/fde_sdft.md (section 8 for the GPU).
 """
 import contextlib
 import copy
@@ -182,7 +182,7 @@ class sDFT:
     basis_expansion : {'monomolecular', 'supermolecular'}, optional
         Basis functions of each subsystem: those of its own atoms (default) or those of all atoms.
     use_gpu : bool, optional
-        Run on the GPU (see the attribute ``use_gpu`` and docs/fde_sdft.md, section 8).
+        Run on the GPU (see the attribute ``use_gpu`` and docs/developers/fde_sdft.md, section 8).
 
     Examples
     --------
@@ -276,7 +276,7 @@ class sDFT:
         (10000: about 120 water molecules with def2-universal-jfit, 0.8 GB). On 16 threads the two fits
         take the same time there: the dense one is up to 0.5 s ahead for 32 to 100 molecules (its
         factorization costs less than the iterations of ten cycles), the iterative one 1 s ahead for 139
-        and 3 to 4 s for 200 (docs/fde_sdft.md, section 9.4). """
+        and 3 to 4 s for 200 (docs/developers/fde_sdft.md, section 9.4). """
         self.fit_options = {}
         """ Options of the iterative solver (`fit_solver='iterative'`): `precision` (penetration error allowed
         for a pair of auxiliary shells without a stored block, 1e-13), `overlap_radius` (8 bohr) and
@@ -306,7 +306,7 @@ class sDFT:
         """ Monomolecular expansion: value below which a basis function is neglected on the grid. None keeps
         the radial cutoffs of the basis (function values of 1e-9, as in `DFT`). Because functions of
         different subsystems are never multiplied with each other here, a looser value (e.g. 1e-6) changes
-        the energy very little and makes the grid pass cheaper; see docs/fde_sdft.md. """
+        the energy very little and makes the grid pass cheaper; see docs/developers/fde_sdft.md. """
         self.rho_cutoff = 1e-10
         """ Monomolecular expansion: the kinetic functional of the density of a single subsystem, `rho_I`,
         is evaluated at the grid points where that density exceeds this value. On a grid of the whole
@@ -318,7 +318,7 @@ class sDFT:
         subsystems and a meta-GGA costs ten times a GGA per point, so a larger value saves time; what is
         neglected is the difference of the two functionals at low density, which depends on the pair of
         functionals (1e-6: 1e-12 Hartree per water molecule for TPSS with PBE, 4e-7 for PBE0 with PBE;
-        see docs/fde_sdft.md). """
+        see docs/developers/fde_sdft.md). """
         self.dmats_guess = None
         """ Starting density matrices, one per subsystem (CAO); default: superposition of atomic densities. """
         self.harris_step = False
@@ -329,7 +329,7 @@ class sDFT:
         densities and the orbitals of the subsystems are not changed. The approximate kinetic-energy
         functional then acts on this energy only through the density, to second order, which removes most of
         the error of the subsystem-DFT energy against a Kohn-Sham calculation of the whole system. The step
-        needs the integrals between the subsystems once (see docs/fde_sdft.md for the cost). """
+        needs the integrals between the subsystems once (see docs/developers/fde_sdft.md for the cost). """
         self.harris_direct = True
         """ Monomolecular expansion with density fitting: build the Kohn-Sham matrix of the Harris step from the
         fit, the matrices and the grid of the converged calculation and relax the occupied space of the
@@ -340,7 +340,7 @@ class sDFT:
         self.use_gpu = bool(use_gpu)
         """ Run on the GPU (CuPy and Numba CUDA): the grid terms of all subsystems, the density-fitted Coulomb
         term, the linear algebra of the blocks, DIIS and the Harris step on the device, the data kept there across
-        the cycles (see docs/fde_sdft.md, section 8). The one-electron integrals, the exact exchange of hybrid
+        the cycles (see docs/developers/fde_sdft.md, section 8). The one-electron integrals, the exact exchange of hybrid
         functionals and the four-center Coulomb term (`isDF=False`) are evaluated on the host. """
         self.verbose = True
         """ Print the progress of the calculation. """
@@ -367,9 +367,13 @@ class sDFT:
         """ Monomolecular expansion: indices, in the basis of the whole system, of the basis functions of
         every subsystem. """
         self.converged = False
+        """ Whether the last `scf()` converged. """
         self.niter = 0
+        """ Number of cycles of the last `scf()`. """
         self.scf_energies = []
+        """ Total energy after every cycle. """
         self.timings = {}
+        """ Wall time in seconds of the parts of the calculation. """
 
     # ------------------------------------------------------------------------------------
     def _print(self, *args):

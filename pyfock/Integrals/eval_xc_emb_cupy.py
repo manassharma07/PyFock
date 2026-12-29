@@ -17,7 +17,7 @@ and cut into chunks, the shell-warp kernel for the basis functions). Two drivers
     functionals of the total density are evaluated once per point, those of a subsystem's own density at
     its *pairs* (subsystem, point) where that density matters; the potential of every subsystem is
     contracted with its own functions only, element by element of its blocks, and added to its block. The
-    kernels are in :mod:`pyfock.Integrals.eval_xc_emb_cuda_kernels`; docs/fde_sdft.md, section 8.
+    kernels are in :mod:`pyfock.Integrals.eval_xc_emb_cuda_kernels`; docs/developers/fde_sdft.md, section 8.
 
 :func:`eval_embedded_cupy`
     One active density, given by a density matrix, embedded in a frozen background density stored on the
