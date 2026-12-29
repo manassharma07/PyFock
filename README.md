@@ -1,6 +1,9 @@
 <div align="center">
 
-# PyFock
+<h1><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/manassharma07/PyFock/main/docs/images/logo-dark.png">
+  <img src="https://raw.githubusercontent.com/manassharma07/PyFock/main/docs/images/logo.png" alt="PyFock" width="220">
+</picture></h1>
 
 **Quantum chemistry with Gaussian basis functions, written entirely in Python, for CPUs and GPUs**
 

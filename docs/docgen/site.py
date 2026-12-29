@@ -184,7 +184,7 @@ class Site:
                 path = posixpath.normpath(target)           # docstrings name files from the root of the repository
             if path in self.targets:
                 return relative(self.targets[path] + ('' if '#' in self.targets[path] else anchor))
-            if page.source and path.startswith('docs/images/'):
+            if path.startswith('docs/images/'):
                 return relative('assets/' + path[len('docs/'):])
             if path in self.pages:
                 return relative(path) + anchor

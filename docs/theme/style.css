@@ -301,6 +301,7 @@ body[data-area="home"] footer { max-width: 72rem; margin: 3rem auto 2rem; paddin
 .wrap { max-width: 72rem; margin: 0 auto; padding: 0 1.25rem; }
 .hero { padding: 3.6rem 0 3.2rem; background: var(--navy); color: #fff; }
 .hero .wrap { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 2.6rem; align-items: center; }
+.hero .logo { display: block; width: 15rem; height: auto; margin: 0 0 1.6rem -.3rem; }
 .hero h1 { font-size: clamp(2rem, 4.2vw, 3.1rem); line-height: 1.12; }
 .hero p { font-size: 1.14rem; color: #cfdbee; }
 .hero .actions { display: flex; flex-wrap: wrap; gap: .8rem; margin-top: 1.6rem; }
