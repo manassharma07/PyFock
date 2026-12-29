@@ -44,6 +44,8 @@ Style sheet, script and search index have a code in their address that changes w
 
 **A new page.** Add the file to `guide/` or `developers/` and its name to [`contents.txt`](contents.txt), which has the order of all pages.
 
+**The changelog.** Edit [`CHANGELOG.md`](../CHANGELOG.md) in the root of the repository; its page follows from there.
+
 **The description of a setting or a function.** Edit the docstring in the source. An attribute is documented by a string on the line below it:
 
 ```python
