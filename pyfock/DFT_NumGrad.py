@@ -72,6 +72,8 @@ class DFT_NumGrad:
         mol = Mol(
             atoms=self._atoms_from_coords(coords_angstrom),
             charge=self.dft_obj.mol.charge,
+            multiplicity=self.dft_obj.mol.multiplicity,
+            unpaired_electrons=self.dft_obj.mol.unpaired_electrons,
         )
         basis = Basis(mol, copy.deepcopy(self.dft_obj.basis.basis))
 
@@ -106,8 +108,9 @@ class DFT_NumGrad:
 
     def _single_point(self, coords_angstrom, dmat_guess=None):
         displaced_dft = self._build_displaced_dft(coords_angstrom, dmat_guess=dmat_guess)
-        energy, dmat = displaced_dft.scf()
-        return energy, dmat, displaced_dft
+        energy, *dmats = displaced_dft.scf()
+        # a spin-polarized SCF returns the density matrices of both spins and starts from such a pair
+        return energy, dmats[0] if len(dmats) == 1 else tuple(dmats), displaced_dft
 
     def calculate(self, atom_indices=None):
         """
@@ -134,6 +137,8 @@ class DFT_NumGrad:
 
         energy0 = self.dft_obj.Total_energy
         dmat_ref = self.dft_obj.dmat
+        if self.dft_obj.dmat_alpha is not None:
+            dmat_ref = (self.dft_obj.dmat_alpha, self.dft_obj.dmat_beta)
         if energy0 is None or dmat_ref is None:
             raise ValueError(
                 "The converged DFT object must contain both Total_energy and dmat."

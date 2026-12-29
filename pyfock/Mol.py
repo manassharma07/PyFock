@@ -17,7 +17,24 @@
 from . import Data
 from . import Basis
 import numpy as np
+import operator
 import re
+
+
+def _as_integer(value, name):
+    """``value`` as an int; a ValueError that names the keyword when it is not a whole number."""
+    try:
+        return operator.index(value)
+    except TypeError:
+        pass
+    try:
+        if float(value) == int(value):
+            return int(value)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise ValueError(name + ' must be an integer, not ' + repr(value) + '.')
+
+
 #Class to store molecular properties
 class Mol:
     """
@@ -31,6 +48,8 @@ class Mol:
         coordfile (str): Path to coordinate file
         atoms (list): List of atoms with coordinates
         charge (int): Molecular charge
+        multiplicity (int or None): Spin multiplicity 2S+1 as given, None if not specified
+        unpaired_electrons (int or None): Number of unpaired electrons as given, None if not specified
         basis (Basis): Basis set object for the molecule
         nelectrons (int): Number of electrons
         natoms (int): Number of atoms
@@ -41,7 +60,7 @@ class Mol:
         success (bool): Whether molecule was initialized successfully
         label (str): Molecular label/description
     """
-    def __init__(self, atoms=None, coordfile=None, charge=0, basis=None):
+    def __init__(self, atoms=None, coordfile=None, charge=0, basis=None, multiplicity=None, unpaired_electrons=None):
         """
         Initialize a Mol object with atomic coordinates and properties.
         
@@ -53,6 +72,10 @@ class Mol:
             charge (int, optional): Molecular charge. Defaults to 0.
             basis (dict, optional): Basis set specification. If None, defaults to STO-3G 
                                    for all atoms.
+            multiplicity (int, optional): Spin multiplicity 2S+1 (1 singlet, 2 doublet, 3 triplet, ...).
+            unpaired_electrons (int, optional): Number of unpaired electrons, 2S; the same information as
+                                   ``multiplicity``, so one of the two is enough. Without either, see
+                                   :meth:`spin_state`.
         
         Raises:
             ValueError: If neither atoms nor coordfile is provided.
@@ -92,6 +115,12 @@ class Mol:
         """int: Net charge of the molecule in elementary charge units.
         Positive values indicate cationic species, negative values indicate anionic species, 
         and 0 indicates a neutral molecule. Used to calculate the total number of electrons."""
+        self.multiplicity = multiplicity
+        """int or None: Spin multiplicity 2S+1 as given by the user, None if not specified. Can be changed until the
+        calculation starts; :meth:`spin_state` checks it against the number of electrons."""
+        self.unpaired_electrons = unpaired_electrons
+        """int or None: Number of unpaired electrons (2S) as given by the user, None if not specified. An alternative
+        to ``multiplicity``."""
         #The basis object for the Mol object
         self.basis = None
         """Basis or None: Basis set object containing all basis function information for quantum 
@@ -285,6 +314,83 @@ class Mol:
         else:
             print('Error: Some definitions of atomic symbols/coords were illegal')
 
+
+    def spin_state(self):
+        """
+        Numbers of alpha and beta electrons of the molecule.
+
+        They follow from ``multiplicity`` or ``unpaired_electrons``. Without either, an even number of electrons is
+        a closed-shell singlet, an odd number a doublet, and a single atom has the multiplicity of its ground state
+        (:meth:`default_unpaired_electrons`). The electron count is read when the method is called, because loading
+        a basis set with effective core potentials reduces it.
+
+        Returns:
+            tuple: ``(nalpha, nbeta, specified)`` with ``nalpha >= nbeta``; ``specified`` tells whether the user gave
+            the spin.
+
+        Raises:
+            ValueError: If the two keywords contradict each other or the number of electrons.
+        """
+        nelectrons = _as_integer(self.nelectrons, 'The number of electrons')
+        unpaired = None
+        if self.unpaired_electrons is not None:
+            unpaired = _as_integer(self.unpaired_electrons, 'unpaired_electrons')
+            given = 'unpaired_electrons=' + str(unpaired)
+            if unpaired < 0:
+                raise ValueError('unpaired_electrons must not be negative (' + str(unpaired) + ' given).')
+        if self.multiplicity is not None:
+            multiplicity = _as_integer(self.multiplicity, 'multiplicity')
+            if multiplicity < 1:
+                raise ValueError('multiplicity is 2S+1 and at least 1 (' + str(multiplicity) + ' given).')
+            if unpaired is not None and unpaired != multiplicity - 1:
+                raise ValueError('multiplicity=' + str(multiplicity) + ' means ' + str(multiplicity - 1)
+                                 + ' unpaired electrons, but unpaired_electrons=' + str(unpaired)
+                                 + ' was given as well. Give only one of the two.')
+            unpaired = multiplicity - 1
+            given = 'multiplicity=' + str(multiplicity)
+        specified = unpaired is not None
+        if not specified:
+            unpaired, _ = self.default_unpaired_electrons()
+        elif unpaired > nelectrons or (nelectrons - unpaired) % 2 != 0:
+            allowed = list(range(nelectrons % 2, nelectrons + 1, 2))
+            shown = [str(n + 1) for n in allowed[:5]] + (['...', str(allowed[-1] + 1)] if len(allowed) > 5 else [])
+            shown_unpaired = [str(n) for n in allowed[:5]] + (['...', str(allowed[-1])] if len(allowed) > 5 else [])
+            raise ValueError(given + ' is not possible with ' + str(nelectrons) + ' electrons (charge '
+                             + str(self.charge) + '). Allowed values: multiplicity ' + ', '.join(shown)
+                             + ' (unpaired_electrons ' + ', '.join(shown_unpaired) + ').')
+        return (nelectrons + unpaired) // 2, (nelectrons - unpaired) // 2, specified
+
+    def default_unpaired_electrons(self):
+        """
+        Number of unpaired electrons when the user gives no spin, and a sentence that says where it comes from (None
+        for the plain closed-shell singlet).
+
+        A single atom (ghost atoms do not count) takes the multiplicity of its ground state
+        (``Data.GROUND_STATE_MULTIPLICITY``); a charged one with up to 18 electrons that of the neutral atom with as
+        many electrons. Everything else, heavier ions included, gets the lowest multiplicity: a singlet or, with an
+        odd number of electrons, a doublet.
+        """
+        nelectrons = _as_integer(self.nelectrons, 'The number of electrons')
+        lowest = nelectrons % 2
+        real = np.nonzero(~self.ghost_mask())[0]
+        if len(real) == 1 and nelectrons > 0:
+            nuclear_charge = int(getattr(self, 'Zcharges_all_electron', self.Zcharges)[real[0]])
+            all_electrons = nuclear_charge - _as_integer(self.charge, 'charge')
+            element = Data.elementSymbols[nuclear_charge]
+            isoelectronic = Data.elementSymbols[all_electrons] if 0 < all_electrons <= 18 else None
+            source = element if self.charge == 0 else isoelectronic
+            multiplicity = Data.GROUND_STATE_MULTIPLICITY.get(source)
+            if multiplicity is not None and multiplicity - 1 <= nelectrons and (nelectrons - multiplicity + 1) % 2 == 0:
+                if multiplicity == 1:
+                    return 0, None
+                return multiplicity - 1, ('The ground state of the free ' + element + (' atom' if self.charge == 0 else
+                                          ' ion (as for the isoelectronic ' + isoelectronic + ' atom)')
+                                          + ' has the multiplicity ' + str(multiplicity) + '.')
+            return lowest, ('No ground-state multiplicity is tabulated for this ' + ('atom' if self.charge == 0 else 'ion')
+                            + ': the lowest one is used. Set multiplicity to choose another.')
+        if lowest:
+            return 1, 'The number of electrons is odd and no multiplicity was given: a doublet is assumed.'
+        return 0, None
 
     def ghost_mask(self):
         """

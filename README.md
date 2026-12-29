@@ -132,6 +132,7 @@
   - Obara-Saika method for ERI evaluation
 - ✅ **XC Functionals**: Support for LDA, GGA and meta-GGA functionals and global hybrids natively and optionally via LibXC integration, plus the Skala neural functional
 - ✅ **Range-separated hybrids and nonlocal correlation**: CAM-B3LYP, LC-BLYP, wB97, wB97X, wB97X-V, wB97M-V, B97M-V, VV10, rVV10, SCAN-rVV10, SCAN0 and more, evaluated natively on the CPU and the GPU, with density fitting or four-center integrals and with analytical gradients; other range-separated hybrids (HSE06, LC-wPBE, ...) via LibXC ([docs/range_separated_hybrids_and_vv10.md](docs/range_separated_hybrids_and_vv10.md), [example](examples/ex43_DFT_range_separated_hybrids.py))
+- ✅ **Spin-polarized calculations**: radicals, triplets and other open shells with unrestricted DFT and Hartree-Fock on the CPU, for a given multiplicity or one the SCF finds itself, with analytical gradients, ASE geometry optimizations, level shift and damping ([docs/spin_polarized.md](docs/spin_polarized.md), [examples/ex45_DFT_spin_polarized.py](examples/ex45_DFT_spin_polarized.py), [examples/ex46_DFT_free_spin_moment.py](examples/ex46_DFT_free_spin_moment.py))
 - ✅ **Coulomb and exact exchange without density fitting**: four-center integrals in batches of 32 shell quartets, stored or direct, with the whole exchange of a range-separated hybrid in one pass and analytical gradients; for decane 3 to 13 times faster than PySCF in the SCF and 13 to 39 times in the gradient on the same cores; on the GPU everything is evaluated on the device ([docs/four_center_integrals.md](docs/four_center_integrals.md), [example](examples/ex07_DFT_without_density_fitting.py))
 - ✅ **DIIS Convergence**: Direct inversion of iterative subspace for SCF acceleration
 - ✅ **Parallel Execution**: Multi-core CPU and multi-GPU support via Numba and Joblib
@@ -394,7 +395,7 @@ Consequences worth knowing:
   `skala_gpu=True` moves only the neural functional there and leaves the rest on the CPU. See
   [Skala on the GPU](#skala-on-the-gpu). Forces follow the SCF, so `use_gpu=True` puts both halves of
   a geometry step on the device.
-- **Closed-shell (restricted) only**, like the rest of PyFock's DFT.
+- **Open shells work as with any other functional**, on the CPU ([docs/spin_polarized.md](docs/spin_polarized.md)).
 - **Analytical nuclear gradients are supported**, so Skala works for geometry optimization like any
   other functional — see
   [Analytical Forces & Geometry Optimization](#analytical-forces--geometry-optimization). Unlike the
@@ -880,14 +881,15 @@ from pyfock import Utils
 # After energy, dmat = dft.scf()
 Utils.write_density_cube(mol, basis, dmat, 'density.cube', nx=100, ny=100, nz=100, ncores=4)
 
-# Any molecular orbital, here the highest occupied one
+# Any molecular orbital, here the highest occupied one of a closed-shell molecule
 homo = mol.nelectrons // 2 - 1
 Utils.write_orbital_cube(mol, basis, dft.mo_coefficients[:, homo], 'homo.cube', nx=100, ny=100, nz=100, ncores=4)
 ```
 
 The box leaves 5 Bohr of space around the atoms. `use_gpu=True` evaluates the values on the GPU. See
 [ex14_Properties_cube_files.py](examples/ex14_Properties_cube_files.py), its
-[GPU version](examples/gpu/ex14_Properties_cube_files_gpu.py), and [docs/cube_files.md](docs/cube_files.md) for the
+[GPU version](examples/gpu/ex14_Properties_cube_files_gpu.py),
+[ex47_Properties_spin_density_cube.py](examples/ex47_Properties_spin_density_cube.py) for the spin density of a radical, and [docs/cube_files.md](docs/cube_files.md) for the
 method and timings.
 
 ## Graphical User Interface

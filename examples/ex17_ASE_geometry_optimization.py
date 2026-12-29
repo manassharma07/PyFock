@@ -20,6 +20,7 @@ water.calc = PyFockCalculator(
     auxbasis='def2-universal-jfit',
     ncores=4,
     sao=True,
+    # multiplicity=2,                                     # a radical, see ex45
     # dispersion=True, dispersion_kwargs={'xc': 'pbe'},   # D3 correction, needs dftd3 (see ex10)
     directory='ase_water_optimization',
 )

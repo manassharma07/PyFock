@@ -1,0 +1,745 @@
+Cupy is not installed. GPU acceleration is not available.
+
+======================================================================
+PyFock Python Program for Quantum Chemistry Simulations
+                                        by Manas Sharma
+======================================================================
+[38;5;39m█[0m[38;5;39m█[0m[38;5;39m█[0m[38;5;39m█[0m[38;5;45m█[0m[38;5;45m█[0m  [38;5;51m█[0m[38;5;51m█[0m    [38;5;87m█[0m[38;5;87m█[0m [38;5;123m█[0m[38;5;123m█[0m[38;5;123m█[0m[38;5;159m█[0m[38;5;159m█[0m[38;5;159m█[0m[38;5;159m█[0m  [38;5;195m█[0m[38;5;195m█[0m[38;5;225m█[0m[38;5;225m█[0m[38;5;225m█[0m[38;5;225m█[0m   [38;5;219m█[0m[38;5;213m█[0m[38;5;213m█[0m[38;5;213m█[0m[38;5;213m█[0m[38;5;213m█[0m [38;5;213m█[0m[38;5;213m█[0m   [38;5;213m█[0m[38;5;213m█[0m
+[38;5;39m█[0m[38;5;39m█[0m[38;5;39m░[0m[38;5;39m░[0m[38;5;39m░[0m[38;5;45m█[0m[38;5;45m█[0m [38;5;45m░[0m[38;5;45m█[0m[38;5;51m█[0m  [38;5;51m█[0m[38;5;51m█[0m[38;5;87m░[0m [38;5;87m█[0m[38;5;87m█[0m[38;5;87m░[0m[38;5;123m░[0m[38;5;123m░[0m[38;5;123m░[0m[38;5;123m░[0m [38;5;159m█[0m[38;5;159m█[0m[38;5;159m░[0m[38;5;159m░[0m[38;5;159m░[0m[38;5;195m░[0m[38;5;195m█[0m[38;5;195m█[0m [38;5;195m█[0m[38;5;225m█[0m[38;5;225m░[0m[38;5;225m░[0m[38;5;225m░[0m[38;5;225m░[0m[38;5;219m░[0m [38;5;219m█[0m[38;5;219m█[0m  [38;5;213m█[0m[38;5;213m█[0m[38;5;213m░[0m 
+[38;5;39m█[0m[38;5;39m█[0m[38;5;39m█[0m[38;5;39m█[0m[38;5;39m█[0m[38;5;45m█[0m   [38;5;45m░[0m[38;5;51m█[0m[38;5;51m█[0m[38;5;51m█[0m[38;5;51m█[0m[38;5;51m░[0m  [38;5;87m█[0m[38;5;87m█[0m[38;5;87m█[0m[38;5;123m█[0m[38;5;123m█[0m   [38;5;159m█[0m[38;5;159m█[0m    [38;5;195m█[0m[38;5;195m█[0m [38;5;195m█[0m[38;5;225m█[0m      [38;5;219m█[0m[38;5;219m█[0m[38;5;219m█[0m[38;5;213m█[0m[38;5;213m█[0m[38;5;213m░[0m  
+[38;5;39m█[0m[38;5;39m█[0m[38;5;39m░[0m[38;5;39m░[0m[38;5;45m░[0m[38;5;45m░[0m    [38;5;51m░[0m[38;5;51m█[0m[38;5;87m█[0m[38;5;87m░[0m   [38;5;123m█[0m[38;5;123m█[0m[38;5;123m░[0m[38;5;159m░[0m[38;5;159m░[0m   [38;5;195m█[0m[38;5;195m█[0m    [38;5;225m█[0m[38;5;219m█[0m [38;5;219m█[0m[38;5;219m█[0m      [38;5;213m█[0m[38;5;213m█[0m[38;5;213m░[0m[38;5;213m░[0m[38;5;213m█[0m[38;5;213m█[0m 
+[38;5;39m█[0m[38;5;39m█[0m         [38;5;51m█[0m[38;5;87m█[0m    [38;5;123m█[0m[38;5;123m█[0m      [38;5;195m░[0m[38;5;195m█[0m[38;5;195m█[0m[38;5;225m█[0m[38;5;225m█[0m[38;5;225m█[0m[38;5;225m█[0m[38;5;219m░[0m [38;5;219m░[0m[38;5;219m█[0m[38;5;213m█[0m[38;5;213m█[0m[38;5;213m█[0m[38;5;213m█[0m[38;5;213m█[0m [38;5;213m█[0m[38;5;213m█[0m  [38;5;213m░[0m[38;5;213m█[0m[38;5;213m█[0m
+[38;5;39m░[0m[38;5;39m░[0m         [38;5;51m░[0m[38;5;87m░[0m    [38;5;123m░[0m[38;5;123m░[0m       [38;5;195m░[0m[38;5;195m░[0m[38;5;225m░[0m[38;5;225m░[0m[38;5;225m░[0m[38;5;225m░[0m   [38;5;219m░[0m[38;5;213m░[0m[38;5;213m░[0m[38;5;213m░[0m[38;5;213m░[0m[38;5;213m░[0m [38;5;213m░[0m[38;5;213m░[0m   [38;5;213m░[0m[38;5;213m░[0m
+
+======================================================================
+
+Version:  0.2.8
+Citation: M. Sharma and M. Sierka, PyFock: A Just-In-Time Compiled 
+Gaussian Basis DFT Python Code for CPU and GPU Architectures
+
+======================================================================
+
+📧 Contact Information:
+   Developer: Dr. Manas Sharma (PhD Physics)
+   Email: manas.sharma@uni-jena.de
+   Website: https://manas.bragitoff.com/
+
+📚 Resources:
+   Documentation: https://pyfock-docs.bragitoff.com
+   Official Website: https://pyfock.bragitoff.com/
+   GitHub Repo: https://github.com/manassharma07/pyfock
+   Web GUI: https://pyfock-gui.bragitoff.com/
+
+======================================================================
+
+
+
+ Time to get inspired by a great quantum chemist :)
+
+
+======================================================================
+ ____       _          
+| __ )  ___| |__  _ __ 
+|  _ \ / _ \ '_ \| '__|
+| |_) | (_) | | | | |   
+|____/ \___/|_| |_|_|   
+======================================================================
+
+   
+                                                                         
+                                  .,   ......                            
+                             ..,,..,., ,,.,.,,,,..                       
+                           ,:,. ..., ,. ,.,., .,:,,...                   
+                         .,,.    .,   .,,,..,,,..,.,,:                   
+                       .,,,..,... .. .. .. ....,,,....,.                 
+                     .,,....,,.       .       ..,,,,,,,,.                
+                     ::,   ..                      .,.,,:,               
+                    ;,,.....                         .,,,:,              
+                    :,,:,.                            ,,:::              
+                    :::,,                             .:,::.             
+                    ;,,. .                             ,,:;;             
+                    ,..,,.                           ..::::,             
+                   ..,.. ...                         ..,:::.             
+                    ,.......           .       ..     ..::,              
+                    .  .,,:.   .,...,:;;::,   .;+::::::,:,.              
+                    .....,.    . .,:;::,...  .-:-+++;,..:;,,             
+                   ..:...:,     .:::;:.:.    .-;:::,,;,..::,.            
+                   ,,, . ,,     .   .  .      ,,      ...:.,.            
+                   .,.  ,             .       .:     .  .,,,             
+                    ,. ,                       ..       .::              
+                     ..                         ,      .,,,              
+                      ,                 .      ,;:      ::.              
+                       ,  .              .;:.,:-;,    ..,                
+                         ...                ..,,.      .,                
+                           .                .         ..,                
+                           ,           ..,,,,,:;::,.  .,,                
+                          .,.        .:,,,..,,..,,,.  .,                 
+                          ....               ...,... .,.                 
+                       ., ..  ..           .,,,,.....,                   
+                     .,.   ,    ,                 .,,                    
+                   ...     ..      .            ..::..                   
+                 ...        ,.             .....,;:., ..,...             
+               .     .        ,         .,,,..,;;. .,    .. .            
+           .                  ..           .:::.   .,          ..        
+                                ,           ;:,.   .,               .    
+                                 ,.        .. .:,  .,                    
+                                  ..      .,   ,: ..,                    
+                                   ,      ,....,,., ..                   
+                                    ,.     .,  .:   .,                   
+                                           .    .    .                   
+   
+   
+
+   ╔══════════════════════════════════════════════════════════════════════╗
+   ║  An expert is a person who has made all the mistakes that can be     ║
+   ║                    made in a very narrow field.                      ║
+   ╠══════════════════════════════════════════════════════════════════════╣
+   ║                                                             ~ bohr   ║
+   ╚══════════════════════════════════════════════════════════════════════╝
+
+
+
+Number of atoms:  2
+
+
+Number of basis functions or Cartesian atomic orbitals (6d, 10f, 15g and so on):  30
+
+
+Number of auxiliary basis functions (in Cartesian atomic orbital basis):  122
+
+
+Spin-polarized (unrestricted) calculation
+Number of electrons:        16
+The numbers of alpha and beta electrons are found by the SCF, which starts with 4 unpaired electrons.
+
+======================================================================
+
+
+============= System Information =============
+Operating System: Darwin 24.6.0
+System Type: 64bit
+CPU Model: Apple M4
+Number of Cores: 10
+Number of Threads: 10
+Memory (GB): 16.0
+
+======================================================================
+
+Running DFT using 4 threads for Numba.
+
+
+
+
+Spherical Atomic Orbitals (5d, 7f, 10g...) are being used!
+
+
+
+
+Number of Spherical atomic orbitals (5d, 7f, 10g and so on):  28
+
+Calculating overlap and kinetic integrals...
+
+
+Core H size in GB  0.0
+done!
+Time taken 0.21 seconds.
+
+
+Initial guess: SANO (superposition of atomic natural-orbital densities)
+  Spherically averaged atomic densities from the ANO-RCC-MB natural orbitals for O, projected onto the calculation basis and renormalized.
+  Electrons in the guess density: 16.0000 of 16 (the calculation basis represents 99.81% of the atomic natural orbitals)
+  Time taken: 0.019 seconds.
+  References for the SANO initial guess (please cite):
+   [1] J. Almlöf, K. Faegri Jr., K. Korsell, "Principles for a direct SCF approach to LCAO-MO ab-initio calculations", J. Comput. Chem. 3, 385 (1982). doi:10.1002/jcc.540030314
+   [2] J. H. Van Lenthe, R. Zwaans, H. J. J. Van Dam, M. F. Guest, "Starting SCF calculations by superposition of atomic densities", J. Comput. Chem. 27, 926 (2006). doi:10.1002/jcc.20393
+   [3] P.-O. Widmark, P.-Å. Malmqvist, B. O. Roos, "Density matrix averaged atomic natural orbital (ANO) basis sets for correlated molecular wave functions", Theor. Chim. Acta 77, 291 (1990). doi:10.1007/BF01120130
+   [4] B. O. Roos, R. Lindh, P.-Å. Malmqvist, V. Veryazov, P.-O. Widmark, "Main group atoms and dimers studied with a new relativistic ANO basis set", J. Phys. Chem. A 108, 2851 (2004). doi:10.1021/jp031064+
+
+
+
+User requested to use Rys Quadrature Algorithm for the evaluation of ERIs
+Stricter version of Schwarz screening:  True
+
+Calculating three centered two electron and two-centered two-electron integrals...
+
+
+Time taken for two-centered two-electron integrals 0.03 seconds.
+
+
+
+Performing Schwarz screening (multipole-accelerated DF_algo=12)...
+Threshold  1e-09
+Time taken to evaluate the "diagonal" of 4c2e ERI tensor:  0.01
+Total time taken for Schwarz screening 0.01 seconds.
+
+DF_algo=12: 77 of 78 shell pairs significant; far field: 0.0% of the 56608 significant (ij|P) and 0.0% of their Rys work (6 branches in 2 boxes of 2.50 bohr, lmax=12, 144 moment centres, 0.000 GB of branch-centred moments); near field: 56608 elements (0.000 GB), cached 100.0% (0.000 GB)
+Time taken for the near-field three-center integrals and far-field moments:  0.18  (setup 0.00, geometry 0.01, classification 0.01, profitability 0.11, columns 0.01, moments 0.01, translated_moments 0.00, caching 0.00, metadata_total 0.16, near_field 0.02)
+Time taken to evaluate the nuclear potential matrix with strict Schwarz screening:  0.01
+Two Center Two electron ERI size in GB  0.000119072
+Three Center Two electron ERI (cached near-field blocks) size in GB  0.000452864
+Far-field multipole moments size in GB  6.9912e-05
+Three-centered two electron evaluation done!
+Time taken for Cholesky factorization of two-centered two-electron integrals 0.0 seconds.
+
+Time taken for Coulomb term related calculations (integrals, screening, prelims..) with the density fitting approximation  0.22 seconds.
+
+
+
+------------------------------------------------------
+Numerical Integration for XC Term
+------------------------------------------------------
+
+
+Generating grids...
+
+
+Grids level:  3
+Grids: Treutler-Ahlrichs radial + Lebedev angular grids, region-wise angular pruning, Becke partitioning with Treutler atomic-size adjustment (CPU); level 3; (n_rad, n_ang) per element: O (75, 302); 28164 points.
+done!
+Time taken 0.02 seconds.
+
+
+Pruning generated grids by rho...
+
+
+done!
+Time taken 0.05 seconds.
+
+
+Deleted 4382 grid points.
+
+No. of supplied/generated grid points (after pruning):  23782
+Size (in GB) for storing the coordinates of grid:       0.001
+Size (in GB) for storing the weights of grid:           0.0
+Size (in GB) for storing the density at gridpoints:     0.0
+
+Will use batching to evaluate the XC term for memory efficiency.
+Batch size:  5000
+No. of batches:  5
+
+Preliminary processing for XC term evaluations...
+Partitioning the grid into compact leaves and screening the basis functions per leaf...
+done!
+XC plan: 23782 points, 128 leaves of <= 256 points (186 on average), 8 macro blocks; basis functions per leaf: 29 on average, 30 at most (per macro block: 30 / 30); built in 0.06 s
+Time taken 0.06 seconds.
+
+
+
+------------------------------------------------------
+Exchange-Correlation Functional
+------------------------------------------------------
+
+J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+J. P. Perdew, K. Burke, and M. Ernzerhof, Phys. Rev. Lett. 77, 3865 (1996).
+------------------------------------------------------
+
+
+
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999124438272
+
+
+
+------Iteration 1--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -410.9032879224118
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.1825259748280
+Coulomb Energy                   100.1601896519990
+Exchange-Correlation Energy      -16.8939594431051
+--------------------------------------------------
+Total Energy                    -150.4070439548632
+--------------------------------------------------
+
+
+
+Energy difference :  150.40704395486316
+
+Unpaired electrons: 1.5006 (occupations at k_B T = 0.0300 Hartree)
+
+
+Time taken for the previous iteration: 0.29 seconds 
+
+
+
+Density matrix difference norm:  0.4103352888587506 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999106162551
+
+
+
+------Iteration 2--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.1387540335750
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.3694835410360
+Coulomb Energy                   100.3196920007523
+Exchange-Correlation Energy      -16.8883068496497
+--------------------------------------------------
+Total Energy                    -150.2903975576098
+--------------------------------------------------
+
+
+
+Energy difference :  0.11664639725339043
+
+Unpaired electrons: 1.7665 (occupations at k_B T = 0.0180 Hartree)
+
+
+Time taken for the previous iteration: 0.08 seconds 
+
+
+
+Density matrix difference norm:  0.948777495214627 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999071631361
+
+
+
+------Iteration 3--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.4177869655138
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.6290398807956
+Coulomb Energy                   100.5858513501277
+Exchange-Correlation Energy      -16.9032046218215
+--------------------------------------------------
+Total Energy                    -150.0586125725853
+--------------------------------------------------
+
+
+
+Energy difference :  0.2317849850244329
+
+Unpaired electrons: 1.8796 (occupations at k_B T = 0.0108 Hartree)
+
+
+Time taken for the previous iteration: 0.04 seconds 
+
+
+
+Density matrix difference norm:  0.06148122174143922 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999075689837
+
+
+
+------Iteration 4--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.2516840948517
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.5272279817312
+Coulomb Energy                   100.5133593314677
+Exchange-Correlation Energy      -16.8917883158468
+--------------------------------------------------
+Total Energy                    -150.0553973136729
+--------------------------------------------------
+
+
+
+Energy difference :  0.0032152589124336828
+
+Unpaired electrons: 1.9889 (occupations at k_B T = 0.0065 Hartree)
+
+
+Time taken for the previous iteration: 0.03 seconds 
+
+
+
+Density matrix difference norm:  0.042966784199089135 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999079828415
+
+
+
+------Iteration 5--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.1239038796491
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.4440686239093
+Coulomb Energy                   100.4559674836535
+Exchange-Correlation Energy      -16.8847256685733
+--------------------------------------------------
+Total Energy                    -150.0611056568330
+--------------------------------------------------
+
+
+
+Energy difference :  0.005708343160108598
+
+Unpaired electrons: 1.9999 (occupations at k_B T = 0.0039 Hartree)
+
+
+Time taken for the previous iteration: 0.03 seconds 
+
+
+
+Density matrix difference norm:  0.003776358942981274 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999079389543
+
+
+
+------Iteration 6--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.1570394423022
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.4614237104531
+Coulomb Energy                   100.4738163421413
+Exchange-Correlation Energy      -16.8897246676312
+--------------------------------------------------
+Total Energy                    -150.0640362735122
+--------------------------------------------------
+
+
+
+Energy difference :  0.002930616679208242
+
+Unpaired electrons: 2.0000 (occupations at k_B T = 0.0023 Hartree)
+
+
+Time taken for the previous iteration: 0.03 seconds 
+
+
+
+Density matrix difference norm:  0.0017891545878155994 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999079558528
+
+
+
+------Iteration 7--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.1540715710502
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.4591120251016
+Coulomb Energy                   100.4727025402312
+Exchange-Correlation Energy      -16.8910514380876
+--------------------------------------------------
+Total Energy                    -150.0658206599783
+--------------------------------------------------
+
+
+
+Energy difference :  0.0017843864661131192
+
+Unpaired electrons: 2.0000 (occupations at k_B T = 0.0020 Hartree)
+The numbers of electrons are fixed at 9 alpha and 7 beta.
+
+
+HOMO-LUMO gap (alpha): 0.4045323159169963 au
+HOMO-LUMO gap (alpha): 11.008 eV
+
+
+HOMO-LUMO gap (beta): 0.26574648996702643 au
+HOMO-LUMO gap (beta): 7.231 eV
+
+
+Time taken for the previous iteration: 0.03 seconds 
+
+
+
+Density matrix difference norm:  0.0018247389603821811 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.99999907954213
+
+
+
+------Iteration 8--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.1485955351159
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.4564780110492
+Coulomb Energy                   100.4698794669013
+Exchange-Correlation Energy      -16.8910767160833
+--------------------------------------------------
+Total Energy                    -150.0658269894221
+--------------------------------------------------
+
+
+
+Energy difference :  6.329443749564234e-06
+
+
+HOMO-LUMO gap (alpha): 0.4045421931516918 au
+HOMO-LUMO gap (alpha): 11.008 eV
+
+
+HOMO-LUMO gap (beta): 0.26583411282027775 au
+HOMO-LUMO gap (beta): 7.234 eV
+
+
+Time taken for the previous iteration: 0.05 seconds 
+
+
+
+Density matrix difference norm:  0.0008155771508832951 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999079444418
+
+
+
+------Iteration 9--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.1542331459567
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.4592554116268
+Coulomb Energy                   100.4730846763110
+Exchange-Correlation Energy      -16.8914218577938
+--------------------------------------------------
+Total Energy                    -150.0658271319859
+--------------------------------------------------
+
+
+
+Energy difference :  1.425638629370951e-07
+
+
+HOMO-LUMO gap (alpha): 0.40457190575504565 au
+HOMO-LUMO gap (alpha): 11.009 eV
+
+
+HOMO-LUMO gap (beta): 0.265822694656087 au
+HOMO-LUMO gap (beta): 7.233 eV
+
+
+Time taken for the previous iteration: 0.03 seconds 
+
+
+
+Density matrix difference norm:  0.00036797769040410505 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999079505734
+
+
+
+------Iteration 10--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.1505147517039
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.4573302158707
+Coulomb Energy                   100.4710722897213
+Exchange-Correlation Energy      -16.8912027074242
+--------------------------------------------------
+Total Energy                    -150.0658271697094
+--------------------------------------------------
+
+
+
+Energy difference :  3.772342438423948e-08
+
+
+HOMO-LUMO gap (alpha): 0.4045720467230589 au
+HOMO-LUMO gap (alpha): 11.009 eV
+
+
+HOMO-LUMO gap (beta): 0.26582318510793057 au
+HOMO-LUMO gap (beta): 7.233 eV
+
+
+Time taken for the previous iteration: 0.04 seconds 
+
+
+
+Density matrix difference norm:  0.00011128643368257162 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.99999907948106
+
+
+
+------Iteration 11--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.1517830998108
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.4580124653210
+Coulomb Energy                   100.4717416567341
+Exchange-Correlation Energy      -16.8912859777899
+--------------------------------------------------
+Total Energy                    -150.0658271717189
+--------------------------------------------------
+
+
+
+Energy difference :  2.0095001218578545e-09
+
+
+HOMO-LUMO gap (alpha): 0.40457245965586464 au
+HOMO-LUMO gap (alpha): 11.009 eV
+
+
+HOMO-LUMO gap (beta): 0.2658247407055192 au
+HOMO-LUMO gap (beta): 7.233 eV
+
+
+Time taken for the previous iteration: 0.03 seconds 
+
+
+
+Density matrix difference norm:  3.851937875999871e-05 
+
+
+
+
+
+XC algo 3
+Number of electrons:  15.999999079488582
+
+
+
+------Iteration 12--------
+
+
+Energies (in Hartrees)
+
+Electron-Nuclear Energy         -411.1513832697340
+Nuclear repulsion Energy          28.0474877838267
+Kinetic Energy                   149.4577930923205
+Coulomb Energy                   100.4715352936574
+Exchange-Correlation Energy      -16.8912600722170
+--------------------------------------------------
+Total Energy                    -150.0658271721463
+--------------------------------------------------
+
+
+
+Energy difference :  4.2740566641441546e-10
+
+SCF Converged after 12 iterations!
+
+-------------------------------------
+Total Energy =  -150.06582717214627
+-------------------------------------
+
+
+
+------------------------------------------------------
+Spin state and populations
+------------------------------------------------------
+
+Number of alpha electrons:  9
+Number of beta electrons:   7
+Spin multiplicity found (2S+1)                   3
+<S^2>                              2.0031055335109
+<S^2> of a pure spin state         2.0000000000000
+Alpha HOMO energy                 -0.2376401145015
+Alpha LUMO energy                  0.1669323451544
+Beta HOMO energy                  -0.4182928173679
+Beta LUMO energy                  -0.1524680766624
+
+Mulliken population analysis
+Atom                  Charge     Spin population
+    1 O            -0.000000            1.000000
+    2 O             0.000000            1.000000
+Sum                -0.000000            2.000000
+------------------------------------------------------
+
+
+Time taken : 1.34 seconds.
+
+
+
+-------------------------------------------------------------
+Profiling (Wall times in seconds)
+-------------------------------------------------------------
+Preprocessing                           0.11
+Density Fitting                         0.26
+    DF (gamma)                          0.1
+    DF (coeff)                          0.03
+    DF (Jtri)                           0.12
+    DF (Cholesky)                       0.0
+DIIS                                    0.0
+KS matrix diagonalization               0.08
+One electron Integrals (S, T, Vnuc)     0.21
+Coulomb Integrals (2c2e + 3c2e)         0.22
+Grids construction                      0.02
+Exchange-Correlation Term               0.34
+Misc.                                   0.1
+Complete SCF                            1.34

@@ -196,6 +196,7 @@ class DFT_Grad:
             raise ValueError('ERROR: A PyFock DFT object is required.')
         if not getattr(dft_obj, 'converged', False):
             raise ValueError('ERROR: The supplied DFT object must already be converged.')
+        self.spin_polarized = getattr(dft_obj, 'nalpha', None) is not None
         # The converged quantities the gradient reads -- the density matrix, the MOs and the grid --
         # are brought back to the host whatever the SCF ran on. The device routines want them packed
         # their own way anyway, and these are small next to the work done with them.
@@ -218,6 +219,9 @@ class DFT_Grad:
             missing = 'CuPy' if cp is None else 'a CUDA device'
             print('GPU gradient requested but ' + missing + ' is not available; the gradient is evaluated on the CPU.',
                   flush=True)
+            use_gpu = False
+        if use_gpu and self.spin_polarized:
+            print('The gradient of a spin-polarized calculation is evaluated on the CPU for now.', flush=True)
             use_gpu = False
         self.use_gpu = bool(use_gpu)
         self._cp_stream = None      # set by calculate() for the duration of a device gradient
@@ -307,11 +311,18 @@ class DFT_Grad:
         return np.asarray(fit['gamma'], dtype=np.float64) if same_plan else None
 
     def _energy_weighted_dmat(self):
-        """Energy-weighted density matrix W in the CAO basis."""
+        """Energy-weighted density matrix W in the CAO basis, summed over the spins of a spin-polarized calculation."""
+        return sum(self._energy_weighted_dmat_of(*orbitals) for orbitals in self._orbital_sets())
+
+    def _orbital_sets(self):
+        """``(coefficients, energies, occupations)`` of the closed-shell orbitals or of the two spins."""
         dft_obj = self.dft_obj
-        mo_coeff = _to_host(dft_obj.mo_coefficients)
-        mo_energy = _to_host(dft_obj.mo_energies)
-        mo_occ = _to_host(dft_obj.mo_occupations)
+        endings = ('_alpha', '_beta') if self.spin_polarized else ('',)
+        return [tuple(_to_host(getattr(dft_obj, name + ending))
+                      for name in ('mo_coefficients', 'mo_energies', 'mo_occupations')) for ending in endings]
+
+    def _energy_weighted_dmat_of(self, mo_coeff, mo_energy, mo_occ):
+        dft_obj = self.dft_obj
         if mo_coeff is None or mo_energy is None or mo_occ is None:
             raise ValueError('The converged DFT object must contain MO coefficients, energies and occupations.')
         mo_occ = np.asarray(mo_occ)
@@ -325,11 +336,26 @@ class DFT_Grad:
             W = dft_obj.basis.sph2cart_dmat_blockwise(W)
         return W
 
-    def _occupied_factor(self, dmat):
+    def _spin_dmats(self):
+        """The density matrices of the two spins (CAO basis)."""
+        return [np.ascontiguousarray(d, dtype=np.float64) for d in (self.dft_obj.dmat_alpha, self.dft_obj.dmat_beta)]
+
+    def _exchange_factors(self, dmat):
+        """
+        The factors the exact exchange is evaluated with and the prefactor ``c`` of its energy
+        ``-c/4 a_x sum_s tr(D_s K[D_s])``: that of the total density with ``c = 1`` for a closed shell, those of the spins
+        that have electrons with ``c = 2`` for a spin-polarized density.
+        """
+        if not self.spin_polarized:
+            return [self._occupied_factor(dmat, *self._orbital_sets()[0][::2])], 1.0
+        factors = [self._occupied_factor(d, orbitals[0], orbitals[2])
+                   for d, orbitals in zip(self._spin_dmats(), self._orbital_sets())]
+        return [X for X in factors if X.shape[1]], 2.0
+
+    def _occupied_factor(self, dmat, mo_coeff, mo_occ):
         """``X`` (nao_cart, nocc) with ``X X^T = D``: the occupied MOs scaled by sqrt(occupation)."""
         dft_obj = self.dft_obj
-        mo_coeff = _to_host(dft_obj.mo_coefficients)
-        mo_occ = np.asarray(_to_host(dft_obj.mo_occupations))
+        mo_occ = np.asarray(mo_occ)
         occupied = mo_occ > 0
         X = mo_coeff[:, occupied] * np.sqrt(mo_occ[occupied])
         if dft_obj.sao:
@@ -373,28 +399,25 @@ class DFT_Grad:
             plan11, dft_obj.basis, dft_obj.auxbasis, None, sao=dft_obj.sao,
             release_plan_values=True, orthonormalize=False)
 
-    def _exchange_weights(self, exchange, dmat, metric_fit, scale=1.0, coulomb_coeff=None):
+    def _exchange_weights(self, exchange, dmat, factors, metric_fit, scale=1.0, coulomb_coeff=None):
         """
-        Weights of the RI exchange gradient for the occupied factor ``X`` of the density:
+        Weights of the RI exchange gradient for the occupied factors ``X`` of :meth:`_exchange_factors`:
         ``Y_P = X^T c^P X`` with ``c^P = sum_Q [(P|Q)^-1] (Q|ij)``, the metric weights
         ``W_PQ = <Y_P, Y_Q>`` (Cartesian auxiliary functions; returned) and, overwriting the rows
         of ``exchange``, the three-center weights ``scale * Gamma^P_ij (+ D_ij c_P)`` with
         ``Gamma^P = X Y_P X^T`` and, when ``coulomb_coeff`` (fit space) is given, the Coulomb
-        weights of the same rows.
+        weights of the same rows. ``W`` and ``Gamma^P`` are summed over the factors.
         """
         dft_obj = self.dft_obj
-        X = self._occupied_factor(dmat)
         ncores = dft_obj.ncores
-        Y = Integrals.df_algo11_exchange.occupied_fit_blocks(exchange, X, metric_fit)
-        naux = Y.shape[0]
+        Y = [Integrals.df_algo11_exchange.occupied_fit_blocks(exchange, X, metric_fit) for X in factors]
         with threadpool_limits(limits=ncores, user_api='blas'):
-            Ymat = Y.reshape(naux, -1)
-            W = Ymat @ Ymat.T
+            W = sum(y.reshape(y.shape[0], -1) @ y.reshape(y.shape[0], -1).T for y in Y)
             if dft_obj.sao:
                 # W weights the spherical metric T (P|Q) T^T (T = cart2sph_basis()), so in the Cartesian
                 # auxiliary functions it is T^T W T, as a density matrix (not the inverse of T . T^T)
                 W = dft_obj.auxbasis.sph2cart_dmat_blockwise(W)
-        Integrals.df_algo11_exchange.gradient_rows(exchange, X, Y, scale=scale, dmat=dmat, coeff=coulomb_coeff)
+        Integrals.df_algo11_exchange.gradient_rows(exchange, factors, Y, scale=scale, dmat=dmat, coeff=coulomb_coeff)
         return np.ascontiguousarray(W)
 
     def _exchange_fit_blocks_gpu(self, exchange, dmat, metric_fit):
@@ -406,7 +429,7 @@ class DFT_Grad:
         (:func:`pyfock.Integrals.df_algo11_exchange_cupy.exchange_gradient_cupy`).
         """
         dft_obj = self.dft_obj
-        X = self._occupied_factor(dmat)
+        X = self._exchange_factors(dmat)[0][0]
         Y = Integrals.df_algo11_exchange_cupy.occupied_fit_blocks_cupy(exchange, X, metric_fit)
         W = Integrals.df_algo11_exchange_cupy.exchange_metric_weights_cupy(Y)
         if dft_obj.sao:
@@ -488,7 +511,9 @@ class DFT_Grad:
             xc_algo = 4
         # Algorithms 3 (CPU) and 4 (GPU) partition the grid themselves (the XC plan of the SCF is reused when it was
         # built for this grid); the others need the per-batch screening.
-        uses_plan = self.skala is None and ((xc_algo == 4 and use_gpu) or (xc_algo in (3, 4) and not use_gpu))
+        if self.spin_polarized:
+            xc_algo = 3
+        uses_plan = (self.skala is None or self.spin_polarized) and ((xc_algo == 4 and use_gpu) or (xc_algo in (3, 4) and not use_gpu))
         list_nonzero_indices = None
         count_nonzero_indices = None
         if dft_obj.xc_bf_screen and not uses_plan:
@@ -499,7 +524,14 @@ class DFT_Grad:
             plan = None
 
         explicit_xc_grad = None
-        if self.skala is not None:
+        if self.skala is not None and self.spin_polarized:
+            if plan is None:
+                plan = Integrals.eval_xc_3_module.build_xc_plan(basis, coords_grid, weights_grid, ncores=ncores,
+                                                                screen=dft_obj.xc_bf_screen)
+            dexc_dbf, explicit_xc_grad = Integrals.eval_xc_grad_skala_spin(
+                basis, self._spin_dmats(), self.grids, self.skala, plan, ncores=ncores,
+                max_points_per_chunk=self.skala_max_points_per_chunk)
+        elif self.skala is not None:
             # Skala also depends on the nuclear positions explicitly, through the grid geometry it
             # reads; that part comes back already resolved per atom (see eval_xc_grad_skala).
             skala_grad = (Integrals.eval_xc_grad_skala_cupy if use_gpu
@@ -511,6 +543,12 @@ class DFT_Grad:
                 count_nonzero_indices=count_nonzero_indices,
                 max_points_per_chunk=self.skala_max_points_per_chunk, **skala_kwargs,
             )
+        elif self.spin_polarized:
+            xc_result = Integrals.eval_xc_grad_3_spin(
+                basis, self._spin_dmats(), weights_grid, coords_grid, funcid=self.funcid, use_libxc=dft_obj.use_libxc,
+                ncores=ncores, grids=self.grids, grid_response=self.grid_response, plan=plan,
+                xc_bf_screen=dft_obj.xc_bf_screen)
+            dexc_dbf, explicit_xc_grad = xc_result if self.grid_response else (xc_result, None)
         elif use_gpu and xc_algo == 4:
             # Algorithm 4 (the GPU default): the leaves of the SCF's plan, batched GEMMs
             xc_result = Integrals.eval_xc_grad_4_cupy(
@@ -567,8 +605,10 @@ class DFT_Grad:
         dft_obj = self.dft_obj
         if sqrt_ints4c2e_diag is None:
             sqrt_ints4c2e_diag = np.sqrt(np.abs(Integrals.schwarz_helpers.eri_4c2e_diag(dft_obj.basis)))
-        arguments = (dft_obj.basis, dft_obj.auxbasis, sqrt_ints4c2e_diag, self.exx_omega, self._occupied_factor(dmat),
-                     self.exx_coef_lr, dft_obj.threshold_schwarz, strict)
+        factors, prefactor = self._exchange_factors(dmat)
+        arguments = (dft_obj.basis, dft_obj.auxbasis, sqrt_ints4c2e_diag, self.exx_omega,
+                     factors if self.spin_polarized else factors[0], prefactor * self.exx_coef_lr,
+                     dft_obj.threshold_schwarz, strict)
         if self.use_gpu:
             return Integrals.long_range_exchange_cupy.long_range_exchange_gradient_cupy(
                 *arguments, sao=dft_obj.sao, threshold_grad=self.threshold_schwarz_grad, cp_stream=self._cp_stream)
@@ -701,6 +741,9 @@ class DFT_Grad:
         # one pass over the rows (weights D_ij c_P - exx/2 Gamma^P_ij), unless separate_exchange.
         fused = exchange is not None and not self.separate_exchange
         exchange_metric_weights = None
+        if exchange is not None:
+            factors, prefactor = self._exchange_factors(dmat)
+            exx_coef = prefactor * self.exx_coef
         if exchange is not None and use_gpu:
             # Y_P = X^T c^P X and W_PQ = <Y_P, Y_Q> on the device; the three-center weights are
             # formed from Y during the derivative pass below.
@@ -714,7 +757,7 @@ class DFT_Grad:
             # Gamma^P = X Y_P X^T = D c^P D.
             start = timer()
             exchange_metric_weights = self._exchange_weights(
-                exchange, dmat, ints2c2e_sph if dft_obj.sao else ints2c2e, scale=-0.5 * self.exx_coef,
+                exchange, dmat, factors, ints2c2e_sph if dft_obj.sao else ints2c2e, scale=-0.5 * exx_coef,
                 coulomb_coeff=((c_sph if dft_obj.sao else df_coeff) if fused else None))
             timings['exchange_weights'] = timer() - start
         ints2c2e = ints2c2e_sph = None
@@ -731,7 +774,7 @@ class DFT_Grad:
                 # weights scale Gamma^P_ij (+ D_ij c_P with the Cartesian coefficients) in the
                 # Cartesian auxiliary basis, one block of auxiliary shells at a time
                 grad_K = Integrals.df_algo11_exchange_cupy.exchange_gradient_cupy(
-                    exchange, basis, auxbasis, plan, X_occ, Y_occ, scale=-0.5 * self.exx_coef,
+                    exchange, basis, auxbasis, plan, X_occ, Y_occ, scale=-0.5 * exx_coef,
                     dmat=dmat if fused else None, coeff=df_coeff if fused else None,
                     fit_tables=fit_tables, threshold_grad=self.threshold_schwarz_grad)
                 X_occ = Y_occ = None
@@ -744,7 +787,7 @@ class DFT_Grad:
             exchange = None
             timings[label + '_3c2e_grad'] = timer() - start
             start = timer()
-            weights_2c = 0.25 * self.exx_coef * exchange_metric_weights
+            weights_2c = 0.25 * exx_coef * exchange_metric_weights
             exchange_metric_weights = None
             if use_gpu:
                 if fused:
@@ -931,7 +974,14 @@ class DFT_Grad:
             plan4 = Integrals.jk_4c2e.build_plan(
                 basis, threshold=self.threshold_schwarz_grad, scheme='md' if batched else 'rys',
                 exchange=(self.exx_coef, self.exx_coef_lr, self.exx_omega) if combined else None)
-            if use_gpu and batched:
+            if self.spin_polarized:
+                # Coulomb term of the total density, exchange of each spin
+                grad_J = Integrals.jk_4c2e_grad.grad_4c2e(plan4, dmat, 0.0)
+                if has_exx:
+                    for d in self._spin_dmats():
+                        grad_J = grad_J + Integrals.jk_4c2e_grad.grad_4c2e(
+                            plan4, d, 2.0 if combined else 2.0 * self.exx_coef, coulomb_coef=0.0)
+            elif use_gpu and batched:
                 grad_J = Integrals.jk_4c2e_cupy.grad_4c2e_device(plan4, dmat, 1.0 if combined else self.exx_coef)
             elif use_gpu:
                 grad_J = Integrals.jk_4c2e_grad_cupy.grad_4c2e_cupy(plan4, dmat, self.exx_coef,
@@ -942,8 +992,9 @@ class DFT_Grad:
                 plan4 = Integrals.jk_4c2e.build_plan(basis, threshold=self.threshold_schwarz_grad, scheme='rys',
                                                      omega=self.exx_omega)
                 grad_lr4 = (Integrals.jk_4c2e_grad_cupy.grad_4c2e_cupy if use_gpu else Integrals.jk_4c2e_grad.grad_4c2e)
-                grad_J = grad_J + grad_lr4(plan4, dmat, self.exx_coef_lr, coulomb_coef=0.0,
-                                           **({'cp_stream': self._cp_stream} if use_gpu else {}))
+                for d in self._spin_dmats() if self.spin_polarized else [dmat]:
+                    grad_J = grad_J + grad_lr4(plan4, d, (2.0 if self.spin_polarized else 1.0) * self.exx_coef_lr,
+                                               coulomb_coef=0.0, **({'cp_stream': self._cp_stream} if use_gpu else {}))
             grad_K = fused = plan4 = None
             timings['coulomb_exchange_4c2e_grad' if has_exx else 'coulomb_4c2e_grad'] = timer() - start
 

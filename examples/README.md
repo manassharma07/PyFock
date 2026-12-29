@@ -37,6 +37,8 @@ Extras that some examples need are listed in the last column. Install them with
 | [ex12_DFT_performance_options.py](ex12_DFT_performance_options.py) | Settings for speed and memory: `save_ao_values`, memory budget, algorithms | |
 | [ex43_DFT_range_separated_hybrids.py](ex43_DFT_range_separated_hybrids.py) | CAM-B3LYP, wB97X, wB97M-V and other range-separated hybrids: energy and gradient | |
 | [ex44_DFT_nonlocal_correlation.py](ex44_DFT_nonlocal_correlation.py) | Dispersion with VV10 and rVV10: the water dimer with SCAN and SCAN-rVV10 | |
+| [ex45_DFT_spin_polarized.py](ex45_DFT_spin_polarized.py) | Radicals and triplets: a given multiplicity, spin populations, forces | |
+| [ex46_DFT_free_spin_moment.py](ex46_DFT_free_spin_moment.py) | The SCF finds the number of unpaired electrons: chromium oxide | |
 
 ## Properties
 
@@ -45,6 +47,7 @@ Extras that some examples need are listed in the last column. Install them with
 | [ex13_Properties_dipole_moment.py](ex13_Properties_dipole_moment.py) | Dipole moment from the converged density | |
 | [ex14_Properties_cube_files.py](ex14_Properties_cube_files.py) | Cube files of the density, HOMO and LUMO | |
 | [ex15_Properties_density_on_grid.py](ex15_Properties_density_on_grid.py) | Basis functions, their gradients and the density on the grid | |
+| [ex47_Properties_spin_density_cube.py](ex47_Properties_spin_density_cube.py) | Cube files of the spin density and the singly occupied orbital of a radical | |
 
 ## Forces and geometries
 

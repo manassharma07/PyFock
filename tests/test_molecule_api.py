@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
-from pyfock import Integrals, Mol
+from pyfock import DFT, Integrals, Mol
 
 from .conftest import build_basis, build_h2o_mol
 
@@ -72,3 +73,42 @@ def test_molecule_dipole_helpers_are_consistent():
     total = mol.get_dipole_moment(dipole_matrix, density)
 
     np.testing.assert_allclose(total, nuc - elec, atol=1e-12, rtol=0.0)
+
+
+@pytest.mark.parametrize("arguments, allowed", [
+    (dict(multiplicity=2), "multiplicity 1, 3, 5"),                 # 8 electrons cannot be a doublet
+    (dict(unpaired_electrons=1), "unpaired_electrons 0, 2, 4"),
+    (dict(charge=1, multiplicity=1), "multiplicity 2, 4, 6"),
+    (dict(multiplicity=11), "multiplicity 1, 3, 5"),                # more unpaired electrons than electrons
+    (dict(multiplicity=3, unpaired_electrons=1), "multiplicity"),
+])
+def test_impossible_spin_states_are_errors(arguments, allowed):
+    with pytest.raises(ValueError, match=allowed):
+        Mol(atoms=[["C", 0.0, 0.0, 0.0], ["H", 0.0, 0.0, 1.1], ["H", 0.0, 1.0, -0.4]], **arguments).spin_state()
+
+
+def test_default_spin_states():
+    def spin(atoms, **arguments):
+        return Mol(atoms=atoms, **arguments).spin_state()[:2]
+
+    water = [["O", 0.0, 0.0, 0.1173], ["H", 0.0, 0.7572, -0.4692], ["H", 0.0, -0.7572, -0.4692]]
+    assert spin(water) == (5, 5)
+    assert spin(water, charge=1) == (5, 4)                          # odd number of electrons: doublet
+    assert spin(water, multiplicity=3) == spin(water, unpaired_electrons=2) == (6, 4)
+    assert spin([["N", 0.0, 0.0, 0.0]]) == (5, 2)                   # single atoms: ground state
+    assert spin([["Cr", 0.0, 0.0, 0.0]]) == (15, 9)
+    assert spin([["N", 0.0, 0.0, 0.0]], charge=1) == (4, 2)
+
+
+@pytest.mark.parametrize("arguments, settings, message", [
+    (dict(multiplicity=3), dict(spin_polarized=False), "spin_polarized"),
+    (dict(multiplicity=3), dict(atomic_moments=[1.0]), "atomic_moments"),
+    (dict(), dict(atomic_moments=[1.0, 1.0]), "atomic_moments"),
+])
+def test_contradictory_spin_settings_are_errors(arguments, settings, message):
+    mol = Mol(atoms=[["O", 0.0, 0.0, 0.0], ["O", 0.0, 0.0, 1.2]], **arguments)
+    dft = DFT(mol, build_basis(mol, "def2-SVP"), xc="PBE")
+    for name, value in settings.items():
+        setattr(dft, name, value)
+    with pytest.raises(ValueError, match=message):
+        dft.scf()

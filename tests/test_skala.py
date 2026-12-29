@@ -117,6 +117,38 @@ def test_potential_is_the_energy_derivative(system, skala):
     assert numerical == pytest.approx(analytical, rel=2e-3, abs=1e-7)
 
 
+def test_two_spins(system, skala):
+    """The potential matrices of the two spins are the derivatives of the energy with respect to their density matrices,
+    and two equal spins give the energy, potential and gradient of the closed-shell code."""
+    mol, basis, grids, dmat = system
+    plan = Integrals.eval_xc_3_module.build_xc_plan(basis, grids.coords, grids.weights, ncores=2)
+
+    exc, v = Integrals.eval_xc_skala(basis, dmat, grids, skala, print_nelec=False)
+    exc_spin, v_alpha, v_beta = Integrals.eval_xc_skala_spin(basis, 0.5 * dmat, 0.5 * dmat, grids, skala, plan)
+    assert abs(exc_spin - exc) < 1e-7
+    assert np.abs(v_alpha - v).max() < 1e-6
+    assert np.abs(v_beta - v).max() < 1e-6
+    closed, explicit = Integrals.eval_xc_grad_skala(basis, dmat, grids, skala)
+    spins, explicit_spin = Integrals.eval_xc_grad_skala_spin(basis, (0.5 * dmat, 0.5 * dmat), grids, skala, plan)
+    assert np.abs(spins - closed).max() < 1e-6
+    assert np.abs(explicit_spin - explicit).max() < 1e-6
+
+    rng = np.random.default_rng(1)
+    b = rng.standard_normal((basis.bfs_nao, basis.bfs_nao))
+    dmats = [0.6 * dmat, 0.4 * dmat + 1e-3 * b @ b.T]
+    _, *potentials = Integrals.eval_xc_skala_spin(basis, *dmats, grids, skala, plan)
+    direction = rng.standard_normal(dmat.shape)
+    direction = 1e-4 * (direction + direction.T)
+    for spin in range(2):
+        energies = []
+        for sign in (1.0, -1.0):
+            shifted = list(dmats)
+            shifted[spin] = dmats[spin] + sign * direction
+            energies.append(Integrals.eval_xc_skala_spin(basis, *shifted, grids, skala, plan)[0])
+        numerical = 0.5 * (energies[0] - energies[1])
+        assert numerical == pytest.approx(np.vdot(potentials[spin], direction), rel=5e-4)
+
+
 def test_chunking_does_not_change_the_result(system, skala):
     """The model is additive over atoms, so splitting the grid into chunks must be exact.
 

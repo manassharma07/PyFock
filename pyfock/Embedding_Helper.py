@@ -123,7 +123,7 @@ def _atom_label(mol, i, ghost=False):
     return str(mol.atomicSpecies[i])
 
 
-def submolecule(mol, atoms, charge=0, basis_string=None, ghost_atoms=()):
+def submolecule(mol, atoms, charge=0, basis_string=None, ghost_atoms=(), unpaired_electrons=None):
     """
     The molecule made of the atoms ``atoms`` of ``mol`` (in that order), optionally followed by
     nothing else but with the atoms ``ghost_atoms`` of ``mol`` kept as ghost atoms (basis
@@ -132,7 +132,8 @@ def submolecule(mol, atoms, charge=0, basis_string=None, ghost_atoms=()):
     With ``ghost_atoms`` the returned molecule has all atoms ``sorted(atoms + ghost_atoms)`` in
     the order of ``mol``, so that its basis is the basis of that whole set (supermolecular basis
     expansion). ``basis_string`` (TURBOMOLE format, see :func:`basis_blocks`) defines the basis
-    attached to the molecule as ``mol.basis``.
+    attached to the molecule as ``mol.basis``. The spin of ``mol`` belongs to the whole molecule and is not
+    inherited: ``unpaired_electrons`` is that of the part.
     """
     ghost_atoms = set(int(i) for i in ghost_atoms)
     real = [int(i) for i in atoms]
@@ -145,7 +146,7 @@ def submolecule(mol, atoms, charge=0, basis_string=None, ghost_atoms=()):
         atom_list.append([_atom_label(mol, i, ghost=(i in ghost_atoms and i not in real)),
                           float(mol.coords[i][0]), float(mol.coords[i][1]), float(mol.coords[i][2])])
     basis = None if basis_string is None else {'all': basis_string}
-    sub = Mol(atoms=atom_list, charge=0, basis=basis)
+    sub = Mol(atoms=atom_list, charge=0, basis=basis, unpaired_electrons=unpaired_electrons)
     # a positive charge removes electrons (the electron count of an ECP basis is already applied)
     sub.charge = int(charge)
     sub.nelectrons = int(sub.nelectrons) - int(charge)

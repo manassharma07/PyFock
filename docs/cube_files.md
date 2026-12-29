@@ -13,6 +13,16 @@ homo = mol.nelectrons // 2 - 1
 Utils.write_orbital_cube(mol, basis, dft.mo_coefficients[:, homo], 'homo.cube', nx=100, ny=100, nz=100, ncores=4)
 ```
 
+After a spin-polarized calculation ([spin_polarized.md](spin_polarized.md)) the spin density and the orbitals of each spin
+are written in the same way:
+
+```python
+energy, dmat_alpha, dmat_beta = dft.scf()
+Utils.write_density_cube(mol, basis, dmat_alpha + dmat_beta, 'density.cube', ncores=4)
+Utils.write_density_cube(mol, basis, dmat_alpha - dmat_beta, 'spin_density.cube', ncores=4, quantity='spin density')
+Utils.write_orbital_cube(mol, basis, dft.mo_coefficients_alpha[:, dft.nalpha - 1], 'homo_alpha.cube', ncores=4)
+```
+
 - `use_gpu=True` evaluates the values on the GPU, whether the SCF ran there or not. Without CuPy or a CUDA device the
   CPU is used and a message is printed.
 - `write_orbital_cube` takes a column of `dft.mo_coefficients` from calculations in the Cartesian and in the spherical
@@ -24,8 +34,9 @@ Utils.write_orbital_cube(mol, basis, dft.mo_coefficients[:, homo], 'homo.cube', 
 The values themselves, as arrays, come from `Integrals.density_on_regular_grid` and
 `Integrals.orbital_on_regular_grid` (and the same names with `_cupy`), which take any three axes.
 
-Examples: [ex14_Properties_cube_files.py](../examples/ex14_Properties_cube_files.py) and
-[its GPU version](../examples/gpu/ex14_Properties_cube_files_gpu.py).
+Examples: [ex14_Properties_cube_files.py](../examples/ex14_Properties_cube_files.py),
+[its GPU version](../examples/gpu/ex14_Properties_cube_files_gpu.py) and
+[ex47_Properties_spin_density_cube.py](../examples/ex47_Properties_spin_density_cube.py).
 
 ## The box
 

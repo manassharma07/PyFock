@@ -217,7 +217,8 @@ and the translation-invariance defect of the grid-response gradient is identical
   compatibility with `eval_xc_2` and ignored; the plan (`Integrals.eval_xc_3.build_xc_plan`) is built
   once per grid, in the SCF preprocessing, and memoized for direct calls on the same grid arrays.
 * `xc_bf_screen=False` evaluates every shell on every leaf (for checking the screening only).
-* Spin-polarized densities are not supported, as in algorithm 2.
+* Spin-polarized densities have their own driver on the same plan, `eval_xc_3_spin` (see `docs/spin_polarized.md`); algorithm
+  2 does not support them.
 * The benchmark harness is `benchmarks_tests/benchmark_xc_term.py`.
 * The meta-GGA timings of section 3 were measured with the earlier finite-difference potentials (section 4.1).
 

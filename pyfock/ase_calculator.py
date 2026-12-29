@@ -25,6 +25,7 @@ from .Basis import Basis
 from .DFT import DFT, default_auxbasis_name
 from .Data import Data
 from .Mol import Mol
+from .SCF_spin import spin_summary
 
 
 class PyFockConvergenceError(RuntimeError):
@@ -121,6 +122,13 @@ class PyFockCalculator(Calculator):
     makes the forces exactly translationally invariant (net force ~1e-13 instead of ~1e-4 Ha/Bohr) at
     the cost of one extra pass over the partitioning. It requires the native ('treutler') grids.
 
+    ``multiplicity`` (or ``unpaired_electrons``) fixes the spin state, as in :class:`pyfock.Mol`: an odd number of
+    electrons is a doublet by default. Nonzero initial magnetic moments of the ``Atoms`` object request a spin-polarized
+    calculation and are its starting moments (``DFT.atomic_moments``); without a multiplicity the SCF then finds the total
+    moment itself. Along a geometry optimization the multiplicity should be given, because the found moment can change from
+    one geometry to the next, which makes the energy discontinuous. ``atoms.get_magnetic_moment()`` and
+    ``atoms.get_magnetic_moments()`` return the number of unpaired electrons and the Mulliken spin populations.
+
     ``dispersion=True`` adds a DFT-D3 correction to the energy and the forces, evaluated here after each
     SCF; ``dispersion_kwargs`` pick the backend and the parametrisation (see
     :meth:`_compute_dispersion_correction`). When they name no parametrisation, the functional's own is
@@ -167,11 +175,13 @@ class PyFockCalculator(Calculator):
     count from ``VECLIB_MAXIMUM_THREADS`` at start-up only.
     """
 
-    implemented_properties = ["energy", "forces"]
+    implemented_properties = ["energy", "forces", "magmom", "magmoms"]
     default_parameters = {
         "basis": None,
         "auxbasis": None,
         "charge": 0,
+        "multiplicity": None,
+        "unpaired_electrons": None,
         "convergence_check": "error",
         "dispersion": False,
         "dispersion_kwargs": None,
@@ -209,6 +219,8 @@ class PyFockCalculator(Calculator):
         density_guess_options=None,
         run_in_process=False,
         forces_with_energy=True,
+        multiplicity=None,
+        unpaired_electrons=None,
         **kwargs,
     ):
         super().__init__()
@@ -232,6 +244,8 @@ class PyFockCalculator(Calculator):
         self.parameters["basis"] = basis
         self.parameters["auxbasis"] = auxbasis
         self.parameters["charge"] = charge
+        self.parameters["multiplicity"] = multiplicity
+        self.parameters["unpaired_electrons"] = unpaired_electrons
         self.parameters["convergence_check"] = convergence_check
         self.parameters["dispersion"] = dispersion
         self.parameters["dispersion_kwargs"] = (
@@ -316,6 +330,8 @@ class PyFockCalculator(Calculator):
             "cell": np.asarray(atoms.get_cell().array, dtype=np.float64).round(12).tolist(),
             "pbc": [bool(x) for x in atoms.pbc],
             "charge": self.parameters["charge"],
+            "spin": [self.parameters["multiplicity"], self.parameters["unpaired_electrons"],
+                     np.asarray(atoms.get_initial_magnetic_moments(), dtype=np.float64).round(12).tolist()],
             "basis": self.parameters["basis"],
             "auxbasis": self.parameters["auxbasis"],
             "options": self.pyfock_options,
@@ -329,6 +345,8 @@ class PyFockCalculator(Calculator):
             "symbols": atoms.get_chemical_symbols(),
             "pbc": [bool(x) for x in atoms.pbc],
             "charge": self.parameters["charge"],
+            "spin": [self.parameters["multiplicity"], self.parameters["unpaired_electrons"],
+                     np.asarray(atoms.get_initial_magnetic_moments(), dtype=np.float64).round(12).tolist()],
             "basis": self.parameters["basis"],
             "auxbasis": self.parameters["auxbasis"],
             "options": self.pyfock_options,
@@ -509,8 +527,22 @@ class PyFockCalculator(Calculator):
     def _render_value(self, value):
         return pformat(value, sort_dicts=False)
 
-    def _prepare_runtime_options(self):
-        return dict(self.pyfock_options)
+    def _prepare_runtime_options(self, atoms=None):
+        """The attributes of the DFT object, with the initial magnetic moments of ``atoms`` as its starting moments."""
+        options = dict(self.pyfock_options)
+        if atoms is None:
+            return options
+        moments = np.asarray(atoms.get_initial_magnetic_moments(), dtype=np.float64)
+        if np.any(moments != 0.0) and options.get("spin_polarized") is not False and options.get("atomic_moments") is None:
+            if moments.ndim != 1:
+                raise ValueError("PyFock supports collinear magnetic moments only (one number per atom).")
+            options["atomic_moments"] = moments.tolist()
+            options["spin_polarized"] = True
+        return options
+
+    def _spin_arguments(self):
+        """The spin state as keyword arguments of :class:`pyfock.Mol`."""
+        return {key: self.parameters[key] for key in ("multiplicity", "unpaired_electrons") if self.parameters[key] is not None}
 
     def _auxbasis_name(self, options):
         """The auxiliary basis passed, else PyFock's default for the functional (see DFT)."""
@@ -526,7 +558,8 @@ class PyFockCalculator(Calculator):
         compute_dipole=False,
         density_sources=None,
     ):
-        options = self._prepare_runtime_options()
+        options = self._prepare_runtime_options(atoms)
+        spin_arguments = "".join(f", {key}={value!r}" for key, value in self._spin_arguments().items())
         basis_name = self.parameters["basis"] or self._default_basis_name(atoms)
         auxbasis_name = self._auxbasis_name(options)
         xyz_filename = "structure.xyz"
@@ -549,6 +582,7 @@ from pyfock import DFT_NumGrad
 from pyfock import Integrals
 from pyfock import Mol
 from pyfock import Data
+from pyfock.SCF_spin import spin_summary
 
 
 def to_host(array):
@@ -583,7 +617,7 @@ if ncores is not None:
     os.environ["VECLIB_MAXIMUM_THREADS"] = str(ncores)
     os.environ["NUMEXPR_NUM_THREADS"] = str(ncores)
 
-mol = Mol(coordfile={self._render_value(xyz_filename)}, charge={self._render_value(self.parameters["charge"])})
+mol = Mol(coordfile={self._render_value(xyz_filename)}, charge={self._render_value(self.parameters["charge"])}{spin_arguments})
 basis = Basis(mol, {{"all": Basis.load(mol=mol, basis_name={self._render_value(basis_name)})}})
 
 use_df = {self._render_value(options.get("isDF", True))}
@@ -618,8 +652,12 @@ if density_sources:
             + ". Using the configured initial guess instead."
         )
 
-energy_au, dmat = dft_obj.scf()
+energy_au, *dmats = dft_obj.scf()
+dmat = dmats[0] if len(dmats) == 1 else np.stack(dmats)  # both spins of a spin-polarized calculation
 gap_au, gap_ev = compute_homo_lumo_gap(dft_obj)
+spin = spin_summary(dft_obj)
+if spin is not None and spin["gap"] is not None:
+    gap_au, gap_ev = spin["gap"], spin["gap"] * Data.au2eVFactor
 
 if bool(getattr(dft_obj, "converged", False)):
     np.save("converged_dmat.npy", np.asarray(dmat, dtype=np.float64))
@@ -636,6 +674,7 @@ result = {{
     "nuclear_repulsion_energy_au": None if getattr(dft_obj, "Nuclear_repulsion_energy", None) is None else float(dft_obj.Nuclear_repulsion_energy),
     "homo_lumo_gap_au": gap_au,
     "homo_lumo_gap_ev": gap_ev,
+    "spin": spin,
     "d3_settings": None if getattr(dft_obj, "skala", None) is None else dft_obj.skala.d3_settings(),
     "density_guess_used": density_guess_used,
     "density_guess_source": density_sources[-1][1] if density_guess_used else None,
@@ -670,7 +709,7 @@ if {self._render_value(compute_forces)}:
 
 if {self._render_value(compute_dipole)}:
     dipole_matrix = Integrals.dipole_moment_mat_symm(basis)
-    dipole_au = mol.get_dipole_moment(dipole_matrix, dmat)
+    dipole_au = mol.get_dipole_moment(dipole_matrix, dmat if dmat.ndim == 2 else dmat.sum(axis=0))
     result["dipole_au"] = np.asarray(dipole_au).tolist()
 
 print("PYFOCK_RESULT_JSON=" + json.dumps(result, sort_keys=True))
@@ -696,10 +735,10 @@ print("PYFOCK_RESULT_JSON=" + json.dumps(result, sort_keys=True))
         from .DFT_Grad import DFT_Grad, _to_host
         from .DFT_NumGrad import DFT_NumGrad
 
-        options = self._prepare_runtime_options()
+        options = self._prepare_runtime_options(self.atoms)
         basis_name = self.parameters["basis"] or self._default_basis_name(self.atoms)
 
-        mol = Mol(coordfile=xyz_path, charge=self.parameters["charge"])
+        mol = Mol(coordfile=xyz_path, charge=self.parameters["charge"], **self._spin_arguments())
         basis = Basis(mol, {"all": Basis.load(mol=mol, basis_name=basis_name)})
         auxbasis = None
         if options.get("isDF", True):
@@ -725,7 +764,8 @@ print("PYFOCK_RESULT_JSON=" + json.dumps(result, sort_keys=True))
                 summary["density_guess_source"] = density_sources[-1][1]
                 summary["density_guess_info"] = history.last_info
 
-        energy_au, dmat = dft_obj.scf()
+        energy_au, *dmats = dft_obj.scf()
+        dmat = dmats[0] if len(dmats) == 1 else np.stack(dmats)     # both spins of a spin-polarized calculation
         converged = bool(getattr(dft_obj, "converged", False))
         if converged:
             np.save(os.path.join(workdir, "converged_dmat.npy"), np.asarray(dmat, dtype=np.float64))
@@ -739,7 +779,12 @@ print("PYFOCK_RESULT_JSON=" + json.dumps(result, sort_keys=True))
             if len(occupied) and occupied[-1] + 1 < len(energies):
                 gap_au = float(energies[occupied[-1] + 1] - energies[occupied[-1]])
 
+        spin = spin_summary(dft_obj)
+        if spin is not None:
+            gap_au = spin["gap"]
+
         summary.update({
+            "spin": spin,
             "converged": converged,
             "niter": int(getattr(dft_obj, "niter", 0)),
             "total_energy_au": float(energy_au),
@@ -844,6 +889,17 @@ print("PYFOCK_RESULT_JSON=" + json.dumps(result, sort_keys=True))
             "density_guess_info": summary.get("density_guess_info"),
             "dispersion_enabled": bool(self.parameters.get("dispersion", False)),
         }
+        spin = summary.get("spin")
+        self.results["magmom"] = 0.0 if spin is None else float(spin["nalpha"] - spin["nbeta"])
+        self.results["magmoms"] = (np.zeros(len(self.atoms)) if spin is None
+                                   else np.asarray(spin["atomic_spin_populations"], dtype=np.float64))
+        if spin is not None:
+            self.pyfock_results.update({
+                "multiplicity": abs(spin["nalpha"] - spin["nbeta"]) + 1,
+                "S2": spin["S2"],
+                "atomic_charges": spin["atomic_charges"],
+                "homo_lumo_gaps_alpha_beta_ev": [None if gap is None else gap * Data.au2eVFactor for gap in spin["gaps"]],
+            })
         self._last_homo_lumo_gap_au = summary.get("homo_lumo_gap_au")
         self._last_homo_lumo_gap_ev = summary.get("homo_lumo_gap_ev")
 

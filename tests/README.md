@@ -98,6 +98,8 @@ The cases vary:
 - Cartesian or spherical AOs, and the basis set;
 - energy, gradient or dipole moment;
 - effective core potentials and charge;
+- spin-polarized calculations: a given multiplicity, the default doublets and atoms, a broken-symmetry
+  singlet, a free spin moment, level shift and damping;
 - density fitting or four-center integrals (McMurchie-Davidson, Rys and Obara-Saika, stored and direct);
 - ghost atoms and ASE optimizations.
 

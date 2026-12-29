@@ -608,18 +608,29 @@ class DensityHistory:
         self.rcond = float(rcond)
         self.implementation = implementation
         self._entries = []
+        self._options = {"method": method, "max_points": max_points, "weights": weights, "representation": representation,
+                         "damping": damping, "rcond": rcond, "implementation": implementation}
+        self._spins = None              # the histories of the two spins of a spin-polarized calculation
+        self._spin_electrons = None
         self.last_info = None
         """Summary of the last :meth:`guess` (method, number of points, weights, time in seconds)."""
 
     def __len__(self):
-        return len(self._entries)
+        return len(self._entries if self._spins is None else self._spins[0])
 
     def clear(self):
         self._entries = []
+        self._spins = self._spin_electrons = None
 
     def append(self, basis, density, overlap=None):
-        """Store the converged ``density`` (CAO) of the geometry of ``basis``."""
+        """Store the converged ``density`` (CAO) of the geometry of ``basis``: a matrix, or the pair (alpha, beta) of a
+        spin-polarized calculation."""
+        if isinstance(density, (tuple, list)) or np.ndim(density) == 3:
+            self._append_spins(basis, density, overlap)
+            return
         D = np.asarray(density, dtype=np.float64)
+        if self._spins is not None:
+            self.clear()
         if D.shape != (basis.bfs_nao, basis.bfs_nao):
             raise ValueError("density does not match the basis")
         if self._entries and self._entries[-1]["basis"].bfs_nao != basis.bfs_nao:
@@ -627,6 +638,35 @@ class DensityHistory:
         self._entries.append({"basis": basis, "density": D, "overlap": overlap, "orbitals": None,
                               "coords": _basis_centres(basis)})
         del self._entries[:-self.max_points]
+
+    def _append_spins(self, basis, densities, overlap):
+        """
+        Each spin has a history of its own. It holds ``2 D_s``, whose natural occupations lie between 0 and 2 like those of
+        a closed-shell density. Densities with other numbers of alpha and beta electrons are dropped.
+        """
+        from .Integrals import overlap_mat_symm
+
+        densities = [np.asarray(d, dtype=np.float64) for d in densities]
+        if len(densities) != 2 or any(d.shape != (basis.bfs_nao, basis.bfs_nao) for d in densities):
+            raise ValueError("density does not match the basis")
+        S = overlap_mat_symm(basis) if overlap is None else overlap
+        electrons = [int(round(float(np.vdot(d, S)))) for d in densities]
+        if electrons != self._spin_electrons:
+            self.clear()
+            self._spins = [DensityHistory(**self._options) for _ in range(2)]
+            self._spin_electrons = electrons
+        for history, d in zip(self._spins, densities):
+            history.append(basis, 2.0 * d, overlap=S)
+
+    def _guess_spins(self, basis, overlap):
+        """The starting densities ``(2, nao, nao)`` of the two spins, with the electron numbers of the stored ones."""
+        guess = np.zeros((2, basis.bfs_nao, basis.bfs_nao))
+        for s, (history, n) in enumerate(zip(self._spins, self._spin_electrons)):
+            if n:
+                guess[s] = 0.5 * history._guess(basis, 2 * n, overlap)
+        infos = [history.last_info for history in self._spins if history.last_info]
+        self.last_info = dict(infos[0], time=sum(info["time"] for info in infos))
+        return guess
 
     def _orbitals(self, entry):
         """Occupied natural orbitals of a stored density, computed once per entry."""
@@ -638,7 +678,8 @@ class DensityHistory:
         return entry["orbitals"]
 
     def guess(self, basis, electron_count, overlap=None, ncores=None):
-        """Starting density (CAO) at the geometry of ``basis``, or None without a stored density.
+        """Starting density (CAO) at the geometry of ``basis``, or None without a stored density. After a spin-polarized
+        calculation it is the pair (alpha, beta) as one array, with the electron numbers of the stored densities.
 
         ``ncores`` caps the BLAS threads for the duration of the guess, as the SCF does for its own
         linear algebra. It matters when numpy was imported before the thread count was set in the
@@ -655,6 +696,8 @@ class DensityHistory:
     def _guess(self, basis, electron_count, overlap):
         from .Integrals import cross_overlap_mat_symm, overlap_mat_symm
 
+        if self._spins is not None:
+            return self._guess_spins(basis, overlap)
         if not self._entries:
             self.last_info = None
             return None
@@ -749,7 +792,8 @@ def guess_from_checkpoints(mol, basis, checkpoints, ncores=None, **history_optio
     mol, basis : Mol, Basis
         The new geometry.
     checkpoints : sequence of (xyz_path, dmat_path)
-        Structure and converged CAO density matrix (``.npy``) of earlier geometries, oldest first.
+        Structure and converged CAO density matrix (``.npy``; both matrices of a spin-polarized calculation as one
+        array) of earlier geometries, oldest first.
     ncores : int, optional
         BLAS thread cap for the guess, see :meth:`DensityHistory.guess`.
     **history_options
@@ -767,7 +811,7 @@ def guess_from_checkpoints(mol, basis, checkpoints, ncores=None, **history_optio
         if centres.shape[0] != mol.natoms:
             raise ValueError("checkpoint '" + str(xyz_path) + "' has a different number of atoms")
         density = np.load(dmat_path, allow_pickle=False)
-        if density.shape != (basis.bfs_nao, basis.bfs_nao) or not np.all(np.isfinite(density)):
+        if density.shape[-2:] != (basis.bfs_nao, basis.bfs_nao) or not np.all(np.isfinite(density)):
             raise ValueError("checkpoint '" + str(dmat_path) + "' does not match the basis or is not finite")
         history.append(displaced_basis(basis, centres), density)
     return history.guess(basis, mol.nelectrons, ncores=ncores), history

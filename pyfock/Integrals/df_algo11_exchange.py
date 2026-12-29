@@ -727,9 +727,12 @@ def gradient_rows(ex, factor, Y, scale=1.0, dmat=None, coeff=None, block_memory_
     density on both sides (``Gamma^P = D c^P D``) and the optional ``D_ij c_P`` (``dmat``, ``coeff``
     in the fit space) adds the weights of the DF Coulomb gradient, so that one derivative pass
     serves both terms.  Only the own rows of every function are written, each once; the partner
-    copy ``P`` is dropped.
+    copy ``P`` is dropped.  With lists of factors and of their ``Y`` (the two spins)
+    ``Gamma^P = sum_s F_s Y_s,P F_s^T``.
     """
-    factor = np.ascontiguousarray(factor, dtype=np.float64)
+    factors, Ys = (factor, Y) if isinstance(factor, (list, tuple)) else ([factor], [Y])
+    factors = [np.ascontiguousarray(f, dtype=np.float64) for f in factors]
+    factor = factors[0] if len(factors) == 1 else np.hstack(factors)
     nao = ex.nao
     nocc = factor.shape[1]
     naux = ex.naux
@@ -755,10 +758,19 @@ def gradient_rows(ex, factor, Y, scale=1.0, dmat=None, coeff=None, block_memory_
     with _blas_threads(1):
         for Q0 in range(0, naux, bq):
             nb = min(bq, naux - Q0)
-            # U[i, q, b] = sum_a F[i, a] Y[Q0 + q, a, b]
-            Yt = np.ascontiguousarray(Y[Q0:Q0 + nb].transpose(1, 0, 2)).reshape(nocc, nb * nocc)
-            U = work[:nao * nb * nocc].reshape(nao, nb * nocc)
-            _fold_left(factor, Yt, U, nthreads)
-            _write_weights(B, ex.own_ptr, F_own, U.reshape(nao, nb, nocc), float(scale), d_rows, coeff, order,
+            # U[i, q, b] = sum_a F[i, a] Y[Q0 + q, a, b], for several factors one after the other in b
+            U = work[:nao * nb * nocc].reshape(nao, nb, nocc)
+            first = 0
+            for F, Y in zip(factors, Ys):
+                n = F.shape[1]
+                Yt = np.ascontiguousarray(Y[Q0:Q0 + nb].transpose(1, 0, 2)).reshape(n, nb * n)
+                if n == nocc:
+                    _fold_left(F, Yt, U.reshape(nao, nb * n), nthreads)
+                elif n:
+                    part = np.empty((nao, nb * n))
+                    _fold_left(F, Yt, part, nthreads)
+                    U[:, :, first:first + n] = part.reshape(nao, nb, n)
+                first += n
+            _write_weights(B, ex.own_ptr, F_own, U, float(scale), d_rows, coeff, order,
                            np.zeros(1, dtype=np.int64), nthreads, Q0)
     return ex

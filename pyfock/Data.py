@@ -172,7 +172,10 @@ class Data:
         'Pt': 3, 'Au': 2, 'Hg': 1,
         'Tl': 2, 'Pb': 3, 'Bi': 4, 'Po': 3, 'At': 2, 'Rn': 1,
     }
-    """Ground state multiplicities (2S+1) for Z=1..86"""
+    """Ground state multiplicities (2S+1) for Z=1..86, those of the ground levels in the NIST Atomic Spectra Database.
+    Ce is the exception: its ground level 1G4 (4f1 5d1 6s2) is an open-shell singlet, which a single determinant cannot
+    describe, so the table has the triplet of the same configuration. The level of Pb is given in jj coupling; the
+    table has the triplet of the 6p2 configuration."""
 
     ATOMIC_CONFIGURATION_NRSRHF = [
         [0, 0, 0, 0],       #   0 Ghost

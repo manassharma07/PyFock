@@ -194,20 +194,20 @@ def long_range_exchange_gradient(basis, auxbasis, sqrt_ints4c2e_diag, omega, fac
 
         -scale/2 sum_ijP (F Y_P F^T)_ij d(ij|P)/dR + scale/4 sum_PQ <Y_P, Y_Q> d(P|Q)/dR
 
-    over the selected functions. Returns the ``(natoms, 3)`` gradient term.
+    over the selected functions. ``factor`` can be a list of the factors of the two spin density matrices, whose energies
+    ``-scale/4 (ik|jl) D_s,ij D_s,kl`` are summed. Returns the ``(natoms, 3)`` gradient term.
     """
-    factor = np.ascontiguousarray(factor, dtype=np.float64)
+    factors = [np.ascontiguousarray(f, dtype=np.float64) for f in (factor if isinstance(factor, (list, tuple)) else [factor])]
     exchange = build_long_range_exchange(basis, auxbasis, sqrt_ints4c2e_diag, omega, threshold, strict_schwarz, sao,
                                          cutoff, orthonormalize=False)
     fit = exchange.fit
-    Y = occupied_fit_blocks(exchange, factor)
-    Ymat = Y.reshape(fit.nfit, -1)
+    Ys = [occupied_fit_blocks(exchange, f) for f in factors]
     W = np.zeros((fit.naux, fit.naux))
-    W[np.ix_(fit.functions, fit.functions)] = Ymat @ Ymat.T
+    W[np.ix_(fit.functions, fit.functions)] = sum(Y.reshape(fit.nfit, -1) @ Y.reshape(fit.nfit, -1).T for Y in Ys)
     if sao:
         W = auxbasis.sph2cart_dmat_blockwise(W)
-    gradient_rows(exchange, factor, Y, scale=-0.5 * scale)
-    del Y, Ymat
+    gradient_rows(exchange, factors, Ys, scale=-0.5 * scale)
+    del Ys
     rows = _scatter_columns(exchange.B, fit.columns, fit.ncolumns)
     exchange.B = None
     row_of = np.full((exchange.nao, exchange.nao), -1, dtype=np.int64)

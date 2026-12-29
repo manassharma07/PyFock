@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "CH3 radical / PBE / def2-SVP / SAO / ASE BFGS optimization",
+    "description": "Spin-polarized geometry optimization with the ASE calculator.",
+    "requires": ["ase"],
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+CHECKS = [
+    {"name": "Final energy", "match": r"^Final energy \(Ha\):\s+" + NUMBER, "tol": 1.0e-7},
+    {"name": "C-H distance 1", "match": r"^C-H distances \(Angstrom\):\s+" + NUMBER, "tol": 1.0e-4},
+    {"name": "C-H distance 2", "match": r"^C-H distances \(Angstrom\):\s+" + NUMBER + r"\s+" + NUMBER, "group": 2, "tol": 1e-4},
+    {"name": "Unpaired electrons", "match": r"^Unpaired electrons:\s+" + NUMBER, "value": 1.0, "tol": 1.0e-6},
+    {"name": "Spin population of C", "match": r"^Spin population of C:\s+" + NUMBER, "tol": 1.0e-3},
+    # PySCF at the optimized geometry: tests/pyscf_references/ch3_radical_pbe_sao_svp_ase_bfgs.py
+    {"name": "Final energy (PySCF)", "match": r"^Final energy \(Ha\):\s+" + NUMBER, "value": -39.7403848573, "tol": 1.0e-6},
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

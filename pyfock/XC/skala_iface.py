@@ -209,7 +209,9 @@ class SkalaFunctional:
 
         All inputs are the *total* (spin-summed) quantities PyFock's restricted code works with, given on
         the whole molecular grid in whatever order the grid happens to be in; the reordering to the
-        atom-major layout the model needs, and back, is handled here.
+        atom-major layout the model needs, and back, is handled here. A spin-polarized calculation passes
+        ``rho``, ``rho_grad`` and ``tau`` with a leading axis for the two spins, and the derivatives
+        have it too.
 
         Parameters
         ----------
@@ -262,7 +264,8 @@ class SkalaFunctional:
         import torch
 
         device = torch.device(self.device)
-        ngrids = rho.shape[0]
+        spin_resolved = rho.ndim == 2
+        ngrids = rho.shape[-1]
         natm = atom_coords.shape[0]
 
         # The model needs the points of each atom to be contiguous. A stable sort of atom_idx groups
@@ -281,9 +284,9 @@ class SkalaFunctional:
             return torch.as_tensor(np.ascontiguousarray(array), dtype=dtype, device=device)
 
         # Views of everything the model consumes, in its own layout.
-        rho_m = to_torch(rho[perm])
-        grad_m = to_torch(rho_grad[:, perm])
-        tau_m = to_torch(tau[perm])
+        rho_m = to_torch(rho[..., perm])
+        grad_m = to_torch(rho_grad[..., perm])
+        tau_m = to_torch(tau[..., perm])
         coords_m = to_torch(coords[perm])
         weights_m = to_torch(weights[perm])
         atomic_w_m = to_torch(atomic_weights[perm])
@@ -301,10 +304,15 @@ class SkalaFunctional:
 
         for atoms, start, stop in chunks:
             sel = slice(start, stop)
-            # Spin-resolved inputs: a closed-shell density splits evenly between the two channels.
-            density = torch.stack((rho_m[sel] * 0.5, rho_m[sel] * 0.5)).requires_grad_()
-            grad = torch.stack((grad_m[:, sel] * 0.5, grad_m[:, sel] * 0.5)).requires_grad_()
-            kin = torch.stack((tau_m[sel] * 0.5, tau_m[sel] * 0.5)).requires_grad_()
+            if spin_resolved:
+                density = rho_m[:, sel].detach().clone().requires_grad_()
+                grad = grad_m[:, :, sel].detach().clone().requires_grad_()
+                kin = tau_m[:, sel].detach().clone().requires_grad_()
+            else:
+                # Spin-resolved inputs: a closed-shell density splits evenly between the two channels.
+                density = torch.stack((rho_m[sel] * 0.5, rho_m[sel] * 0.5)).requires_grad_()
+                grad = torch.stack((grad_m[:, sel] * 0.5, grad_m[:, sel] * 0.5)).requires_grad_()
+                kin = torch.stack((tau_m[sel] * 0.5, tau_m[sel] * 0.5)).requires_grad_()
 
             chunk_atoms = torch.as_tensor(atoms, dtype=torch.long, device=device)
             chunk_sizes = torch.as_tensor(atom_sizes[atoms], dtype=torch.long, device=device)
@@ -342,10 +350,15 @@ class SkalaFunctional:
             c_rho, c_grad, c_kin = cotangents[0], cotangents[1], cotangents[2]
 
             exc += float(energy.detach())
-            # d/d(total) = (d/d(alpha) + d/d(beta)) / 2, since each channel holds half the total.
-            vrho_m[sel] = 0.5 * (c_rho[0] + c_rho[1])
-            vgrad_m[:, sel] = 0.5 * (c_grad[0] + c_grad[1])
-            vtau_m[sel] = 0.5 * (c_kin[0] + c_kin[1])
+            if spin_resolved:
+                vrho_m[:, sel] = c_rho
+                vgrad_m[:, :, sel] = c_grad
+                vtau_m[:, sel] = c_kin
+            else:
+                # d/d(total) = (d/d(alpha) + d/d(beta)) / 2, since each channel holds half the total.
+                vrho_m[sel] = 0.5 * (c_rho[0] + c_rho[1])
+                vgrad_m[:, sel] = 0.5 * (c_grad[0] + c_grad[1])
+                vtau_m[sel] = 0.5 * (c_kin[0] + c_kin[1])
             if nuclear_terms:
                 if cotangents[3] is not None:
                     dgrid_m[sel] = cotangents[3]
@@ -354,12 +367,12 @@ class SkalaFunctional:
                 if cotangents[5] is not None:
                     datom.index_add_(0, chunk_atoms, cotangents[5])
 
-        vrho = np.empty(ngrids, dtype=np.float64)
-        vtau = np.empty(ngrids, dtype=np.float64)
-        vgrad = np.empty((3, ngrids), dtype=np.float64)
-        vrho[perm] = vrho_m.cpu().numpy()
-        vtau[perm] = vtau_m.cpu().numpy()
-        vgrad[:, perm] = vgrad_m.cpu().numpy()
+        vrho = np.empty(rho.shape, dtype=np.float64)
+        vtau = np.empty(tau.shape, dtype=np.float64)
+        vgrad = np.empty(rho_grad.shape, dtype=np.float64)
+        vrho[..., perm] = vrho_m.cpu().numpy()
+        vtau[..., perm] = vtau_m.cpu().numpy()
+        vgrad[..., perm] = vgrad_m.cpu().numpy()
         if not nuclear_terms:
             return exc, vrho, vgrad, vtau
 

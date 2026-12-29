@@ -45,6 +45,7 @@ from .xcfunc_handler import get_family, get_functional_citation
 from .xcfunc_handler import is_hybrid, get_exx_coefficient, get_hybrid_components, get_semilocal_family
 from .xcfunc_handler import is_range_separated, get_exact_exchange, get_nonlocal_correlation, nonlocal_correlation_citation, empirical_dispersion_note, is_pyfock_only
 from .xcfunc_handler import xc_semilocal_family, LIBXC_FAMILY_TO_SEMILOCAL
+from .pointwise_spin import has_native_spin_kernel, spin_components
 from . import kinetic
 from .kinetic import kedf_compute, resolve_kedf, get_kedf_id, get_kedf_name, get_kedf_citation, KEDF_IDS
 # get_functional_citation, _ALIAS_TO_IDS, _NAME_TO_ID, _FUNCTIONAL_DATA
@@ -79,7 +80,7 @@ __all__ = [
     'is_hybrid', 'get_exx_coefficient', 'get_hybrid_components', 'get_semilocal_family',
     'is_range_separated', 'get_exact_exchange', 'get_nonlocal_correlation', 'nonlocal_correlation_citation',
     'empirical_dispersion_note', 'is_pyfock_only',
-    'xc_semilocal_family', 'LIBXC_FAMILY_TO_SEMILOCAL',
+    'xc_semilocal_family', 'LIBXC_FAMILY_TO_SEMILOCAL', 'has_native_spin_kernel', 'spin_components',
     'kinetic', 'kedf_compute', 'resolve_kedf', 'get_kedf_id', 'get_kedf_name', 'get_kedf_citation', 'KEDF_IDS',
     'is_skala', 'canonical_skala_name', 'load_skala', 'SkalaFunctional', 'SKALA_FUNCTIONALS',
 ]

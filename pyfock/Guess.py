@@ -26,6 +26,11 @@ For ECP atoms the core shells replaced by the potential are left empty.
 
 The guess density is returned in the Cartesian (CAO) representation used inside the SCF.
 It is symmetric and positive semidefinite, but not idempotent.
+
+For a spin-polarized calculation (``moments``) the same orbitals are occupied differently for the two spins: the
+moment of an atom is made in its open shell first, and what does not fit there takes electrons from the outermost
+closed shell or puts them into the next empty one (:func:`spin_shell_occupations`), so chromium with six unpaired
+electrons starts as 3d5 4s1.
 """
 import time
 
@@ -166,6 +171,62 @@ def shell_occupations(Z, ncore=0, configuration=None):
     return occ
 
 
+def spin_shell_occupations(occ, moment, core_shells=(0, 0, 0, 0), nshells=None):
+    """
+    Split spherically averaged occupations into alpha and beta ones with a given number of unpaired electrons.
+
+    Half of the ``moment`` electrons change from beta to alpha. They leave the partly filled shells first and then the
+    outermost filled one (highest n, then highest l), and they go into the partly filled shells first and then into the
+    lowest empty one (n + l, then n). The number of electrons does not change.
+
+    Parameters
+    ----------
+    occ : dict
+        ``{l: [occupation per orbital, ...]}`` of :func:`shell_occupations`.
+    moment : float
+        Unpaired electrons; a negative one puts the majority into the beta orbitals.
+    core_shells : sequence of int, optional
+        Shells per angular momentum that an ECP replaces; they are left alone.
+    nshells : dict, optional
+        ``{l: number of shells}`` the minimal basis has; without it only the shells in ``occ`` are used.
+
+    Returns
+    -------
+    occ_alpha, occ_beta : dict
+        In the format of ``occ``, with entries between 0 and 1.
+    moment : float
+        The moment that was reached, smaller than the requested one when the shells do not have room for it.
+    """
+    half = {l: [0.5 * o for o in shells] + [0.0] * max(0, (nshells or {}).get(l, 0) - len(shells))
+            for l, shells in occ.items()}
+    major = {l: list(v) for l, v in half.items()}
+    minor = {l: list(v) for l, v in half.items()}
+    shells = [(l + 1 + j, l, j, half[l][j]) for l in half for j in range(core_shells[l], len(half[l]))]
+    is_open = [0.0 < f < 1.0 - 1e-12 for _, _, _, f in shells]
+    give = [s for s, o in zip(shells, is_open) if o] + sorted([s for s in shells if s[3] >= 1.0 - 1e-12], reverse=True)
+    take = [s for s, o in zip(shells, is_open) if o] + sorted([s for s in shells if s[3] == 0.0],
+                                                              key=lambda s: (s[0] + s[1], s[0]))
+    moved = min(0.5 * abs(moment), sum((2 * l + 1) * f for _, l, _, f in give),
+                sum((2 * l + 1) * (1.0 - f) for _, l, _, f in take))
+    for chain, target, sign in ((give, minor, -1.0), (take, major, 1.0)):
+        left = moved
+        for _, l, j, f in chain:
+            step = min(left, (2 * l + 1) * (f if sign < 0 else 1.0 - f))
+            target[l][j] = min(1.0, max(0.0, f + sign * step / (2 * l + 1)))
+            left -= step
+    reached = 2.0 * moved
+    return (major, minor, reached) if moment >= 0 else (minor, major, -reached)
+
+
+def free_atom_moments(mol):
+    """Unpaired electrons of every atom of ``mol`` as a free, neutral atom (``Data.GROUND_STATE_MULTIPLICITY``); 0 for
+    ghost atoms and for elements that are not tabulated."""
+    charges = getattr(mol, 'Zcharges_all_electron', mol.Zcharges)
+    ghost = mol.ghost_mask()
+    return np.array([0.0 if ghost[i] else Data.GROUND_STATE_MULTIPLICITY.get(Data.elementSymbols[int(charges[i])], 1) - 1.0
+                     for i in range(mol.natoms)])
+
+
 def _shell_atoms(basis):
     """Atom index of every shell of ``basis``."""
     return np.asarray([basis.bfs_atoms[o] for o in basis.shell_bfs_offset], dtype=np.int64)
@@ -251,7 +312,7 @@ def load_minimal_basis(mol, basis_name=SANO_MINIMAL_BASIS):
     return Basis(mol, {'all': text})
 
 
-def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True):
+def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True, moments=None):
     """
     Superposition of atomic natural-orbital densities (SANO) guess density matrix.
 
@@ -270,16 +331,20 @@ def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True):
         Renormalize the projected atomic natural orbitals shell by shell in the calculation
         basis (default), which gives exactly the electron count of the molecule. With
         ``False`` the plain projected density of PySCF's ``minao`` guess is returned.
+    moments : sequence of float, optional
+        Unpaired electrons of every atom (negative: majority of beta electrons), for a spin-polarized
+        calculation (:func:`spin_shell_occupations`).
 
     Returns
     -------
     dmat : ndarray, shape (nbf, nbf)
-        Guess density matrix in the CAO representation.
+        Guess density matrix in the CAO representation; with ``moments`` a pair of them, alpha and beta.
     info : dict
         ``nelectrons`` (electrons of the molecule), ``nelectrons_guess`` (trace of DS),
         ``nelectrons_projected`` (trace of DS before the renormalization, i.e. the part of
         the atomic orbitals the calculation basis can represent), ``species``,
-        ``nuclear_charges``, ``minimal_basis``, ``renormalized``, ``time`` in seconds.
+        ``nuclear_charges``, ``minimal_basis``, ``renormalized``, ``time`` in seconds, and with
+        ``moments`` the ones the atomic shells have room for (``moments``).
 
     Raises
     ------
@@ -305,6 +370,8 @@ def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True):
             species.append(mol.atomicSpecies[i])
 
     nbf = basis.bfs_nao
+    if moments is not None and _is_cupy(S):
+        raise NotImplementedError('The spin-polarized SANO guess is evaluated on the CPU.')
     if _is_cupy(S):
         # GPU calculation: the overlap matrix is on the device already, and so is the dense algebra
         return _sano_dmat_cupy(mol, basis, S, occ_by_atom, species, nuclear_charges, renormalize, t_start)
@@ -313,12 +380,25 @@ def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True):
     S = np.asarray(S, dtype=np.float64)
 
     mb = load_minimal_basis(mol)
-    occ = _spherical_occupations(mb, _shell_occupation_vector(mb, occ_by_atom, _shell_atoms(mb)))
+    shell_atoms = _shell_atoms(mb)
+    spin_occ = None
+    if moments is None:
+        occ = _spherical_occupations(mb, _shell_occupation_vector(mb, occ_by_atom, shell_atoms))
+    else:
+        moments = np.array(moments, dtype=np.float64)
+        spin_by_atom = ({}, {})
+        for i, occ_l in occ_by_atom.items():
+            nshells = {l: len(shells) for l, shells in _atom_shells_by_l(mb, i, shell_atoms).items()}
+            spin_by_atom[0][i], spin_by_atom[1][i], moments[i] = spin_shell_occupations(
+                occ_l, moments[i], Data.ECP_CORE_SHELLS[int(ncore[i])], nshells)
+        spin_occ = [_spherical_occupations(mb, _shell_occupation_vector(mb, o, shell_atoms)) for o in spin_by_atom]
+        occ = spin_occ[0] + spin_occ[1]
     occupied = occ > 0
     degen = 2 * (np.asarray(mb.shells, dtype=np.int64) - 1) + 1
     shell_of_function = np.repeat(np.arange(mb.nshells), degen)[occupied]
 
     dmat = np.zeros((nbf, nbf))
+    dmats_spin = None if spin_occ is None else (np.zeros((nbf, nbf)), np.zeros((nbf, nbf)))
     nelec_projected = 0.0
     if np.any(occupied):
         # Atomic natural orbitals as orbitals of the calculation basis: c = S^{-1} S_cross a
@@ -336,8 +416,13 @@ def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True):
             np.add.at(shell_norm2, shell_of_function, norms2)
             np.add.at(shell_count, shell_of_function, 1.0)
             Q = Q * np.sqrt(shell_count[shell_of_function] / shell_norm2[shell_of_function])
-        dmat = (Q * occ_q) @ Q.T
-        dmat = 0.5 * (dmat + dmat.T)
+        if spin_occ is None:
+            dmat = (Q * occ_q) @ Q.T
+            dmat = 0.5 * (dmat + dmat.T)
+        else:
+            dmats_spin = tuple((Q * o[occupied]) @ Q.T for o in spin_occ)
+            dmats_spin = tuple(0.5 * (d + d.T) for d in dmats_spin)
+            dmat = dmats_spin[0] + dmats_spin[1]
 
     info = {
         'nelectrons': int(mol.nelectrons),
@@ -349,6 +434,9 @@ def sano_dmat(mol, basis, S=None, configuration=None, renormalize=True):
         'renormalized': bool(renormalize),
         'time': time.perf_counter() - t_start,
     }
+    if dmats_spin is not None:
+        info['moments'] = moments
+        return dmats_spin, info
     return dmat, info
 
 
