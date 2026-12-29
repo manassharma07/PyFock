@@ -11,7 +11,7 @@ numbers the test checks against, where there is one.
 Generated with `python3 tests/test all --markdown > tests/TESTS.md`; regenerate it after adding
 or renaming a case.
 
-[short](#short-tests-testsshort) (177) | [long](#long-tests-testslong) (11) | [gpu](#gpu-tests-testsgpu) (91)
+[short](#short-tests-testsshort) (178) | [long](#long-tests-testslong) (11) | [gpu](#gpu-tests-testsgpu) (91)
 
 ## Short tests (`tests/short`)
 
@@ -177,6 +177,7 @@ or renaming a case.
 | [h3o_cation_pbe_sao_svp](https://github.com/manassharma07/PyFock/tree/main/tests/short/h3o_cation_pbe_sao_svp) | H3O+ / PBE / def2-SVP / SAO / charge +1 | Production settings. Charge +1. | [h3o_pbe_sao_svp](https://github.com/manassharma07/PyFock/blob/main/tests/pyscf_references/h3o_pbe_sao_svp.py) |
 | [hi_b3lyp_sao_svp_ecp](https://github.com/manassharma07/PyFock/tree/main/tests/short/hi_b3lyp_sao_svp_ecp) | HI / B3LYP / def2-SVP / SAO / ECP | Production settings. Hybrid; iodine carries the def2 effective core potential. | [hi_b3lyp_sao_svp](https://github.com/manassharma07/PyFock/blob/main/tests/pyscf_references/hi_b3lyp_sao_svp.py) |
 | [hi_h2o_sdft_pbe_lc94_svp_ecp](https://github.com/manassharma07/PyFock/tree/main/tests/short/hi_h2o_sdft_pbe_lc94_svp_ecp) | HI + H2O / subsystem DFT / PBE + LC94 / def2-SVP / ECP | Subsystems of different size, one with an ECP. |  |
+| [hi_pbe_sao_mixed_basis_ecp](https://github.com/manassharma07/PyFock/tree/main/tests/short/hi_pbe_sao_mixed_basis_ecp) | HI / PBE / I def2-TZVP, H def2-SVP / SAO / ECP / per-element basis sets loaded for the molecule | Production settings. Both basis sets are loaded for the whole molecule, and each element uses its own one. Iodine carries the def2 effective core potential (28 core electrons). | [hi_pbe_sao_mixed](https://github.com/manassharma07/PyFock/blob/main/tests/pyscf_references/hi_pbe_sao_mixed.py) |
 | [hi_pbe_sao_svp_ecp](https://github.com/manassharma07/PyFock/tree/main/tests/short/hi_pbe_sao_svp_ecp) | HI / PBE / def2-SVP / SAO / ECP | Production settings. Iodine carries the def2 effective core potential (28 core electrons). | [hi_pbe_sao_svp](https://github.com/manassharma07/PyFock/blob/main/tests/pyscf_references/hi_pbe_sao_svp.py) |
 | [hi_pbe_sao_svp_ecp_gradient](https://github.com/manassharma07/PyFock/tree/main/tests/short/hi_pbe_sao_svp_ecp_gradient) | HI / PBE / def2-SVP / SAO / ECP / analytical gradient | Production settings. Iodine carries the def2 effective core potential; analytical ECP derivative integrals. | [hi_pbe_sao_svp](https://github.com/manassharma07/PyFock/blob/main/tests/pyscf_references/hi_pbe_sao_svp.py) |
 | [n_atom_pbe_sao_svp](https://github.com/manassharma07/PyFock/tree/main/tests/short/n_atom_pbe_sao_svp) | N atom / PBE / def2-SVP / SAO | Ground-state multiplicity of an atom by default. | [n_atom_pbe_sao_svp](https://github.com/manassharma07/PyFock/blob/main/tests/pyscf_references/n_atom_pbe_sao_svp.py) |

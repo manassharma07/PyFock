@@ -57,7 +57,9 @@ class Basis:
         
         Args:  
             mol: Mol object containing molecular information  
-            basis: Dictionary specifying the basis set to be used for each atom, or None to use mol.basis  
+            basis: Dictionary of basis sets in the TURBOMOLE format: ``{'all': text}`` for the whole molecule, or one
+                entry for each element with its symbol in lower case, ``{'o': text, 'h': text}``. The text of an
+                element may contain other elements, too (``Basis.load(mol=mol, ...)``); only its own blocks are used.
             tmoleFormat (bool): Whether to use TURBOMOLE format ordering for basis functions  
             
         Returns:
@@ -601,6 +603,33 @@ class Basis:
         block_string += '\n*'
         return block_string
 
+    def _blocksOfSpecies(text, species):
+        """
+        The basis set and ECP blocks of some elements from a string in TURBOMOLE format, one of
+        each per element. The ECP blocks follow in a section of their own.
+
+        Args:
+            text (str): Basis set string, possibly with other elements or repeated blocks
+            species (iterable): Element symbols, in any case
+
+        Returns:
+            str: The blocks of these elements ('' if there are none)
+        """
+        wanted = {str(s).lower() for s in species}
+        blocks = Basis._indexTurbomoleBlocks(Basis._readTurbomoleBlocks(text))
+        basis_text = ''
+        ecp_text = ''
+        for (element, block_type), block in blocks.items():
+            if element not in wanted:
+                continue
+            if block_type == 'ecp':
+                ecp_text += Basis._turbomoleBlockToString(block)
+            else:
+                basis_text += Basis._turbomoleBlockToString(block)
+        if ecp_text:
+            basis_text += '\n$ecp' + ecp_text
+        return basis_text
+
     def readBasisSetFromFile(key, filename, block_type='basis', quiet=False):
         """
         Read the basis set block corresponding to a particular atom from a TURBOMOLE format file.
@@ -785,10 +814,11 @@ class Basis:
 
         Args:
             mol: Mol object containing molecular information
-            basis (dict): Dictionary mapping atom types to basis set strings
+            basis (dict): Basis set strings, either one for ``'all'`` or one for each element (symbol in lower case)
             
         Returns:
-            str: Complete basis set string for all atoms in the molecule
+            str: Complete basis set string for all atoms in the molecule. From the string of an element only
+            the blocks of this element are taken.
         """
         totBasisSet = ''
         if basis is None:
@@ -798,16 +828,16 @@ class Basis:
             if 'all' in basis:
                 return basis['all']
             else:
-                #TODO Change this loop to only read the basis set for unique atoms
-                #TODO otherwise the basis set contains repeat basis sets for repeated atoms
-                #TODO The current form may(it doesn't yet) cause problem when creating basis function information
                 #TODO For even further generality let users label atoms, so that different basis may be used for same atoms with different labels
+                # The string of an element can contain blocks of other elements (Basis.load(mol=...)). They must not
+                # get into the complete basis set, where the first block of an element is the one that is used.
+                # A ghost atom has the basis set of its element.
                 pieces = []
-                for i in range(mol.natoms):
-                    if mol.atomicSpecies[i].lower() in basis:
-                        pieces.append(basis[mol.basisSpecies[i].lower()])
-                        pieces.append('\n')
-                totBasisSet = ''.join(pieces)
+                for element in dict.fromkeys(species.lower() for species in mol.basisSpecies):
+                    if element in basis:
+                        # '$basis' ends the ECP section of the previous element
+                        pieces.append('\n$basis' + Basis._blocksOfSpecies(basis[element], [element]))
+                totBasisSet = ''.join(pieces) + '\n'
                 totBasisSet =  totBasisSet.replace('D+', 'E+')
                 totBasisSet =  totBasisSet.replace('D-', 'E-')
                 return totBasisSet

@@ -26,6 +26,8 @@ print(mixed.bfs_nao, 'basis functions')
 46 basis functions
 ```
 
+`Basis.load(mol=mol, ...)` works in a dictionary per element, too: each element takes only its own functions, and its effective core potential, from the text under its symbol.
+
 ## Which one to take
 
 | Basis set | Use |

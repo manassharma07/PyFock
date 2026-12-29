@@ -85,26 +85,7 @@ def basis_blocks(basis_string, species):
     TURBOMOLE format, one block per element. Building a :class:`pyfock.Basis` from this short
     string instead of the per-atom string of a large molecule keeps the parsing cheap.
     """
-    wanted = {str(s).lower() for s in species}
-    text = ''
-    ecp_text = ''
-    seen = set()
-    for block in Basis._readTurbomoleBlocks(basis_string):
-        words = block['header'].split()
-        if not words or words[0].lower() not in wanted:
-            continue
-        is_ecp = block['section'] == 'ecp' or 'ecp' in block['header'].lower()
-        key = (words[0].lower(), is_ecp)
-        if key in seen:
-            continue
-        seen.add(key)
-        if is_ecp:
-            ecp_text += Basis._turbomoleBlockToString(block)
-        else:
-            text += Basis._turbomoleBlockToString(block)
-    if ecp_text:
-        text += '\n$ecp' + ecp_text
-    return text
+    return Basis._blocksOfSpecies(basis_string, species)
 
 
 def basis_text(species, basis_name):
