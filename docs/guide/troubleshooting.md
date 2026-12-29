@@ -16,7 +16,7 @@ This is only information. Install [CuPy](installation.md#a-gpu) if you have an N
 
 ### `use_gpu=True`, but the calculation runs on the CPU
 
-PyFock prints the reason. Check that `python -c "import cupy; print(cupy.cuda.runtime.getDeviceCount())"` prints at least 1, and that the CuPy package matches the CUDA version that `nvidia-smi` shows. [Open shells](open-shells.md) always run on the CPU.
+PyFock prints the reason. Check that `python -c "import cupy; print(cupy.cuda.runtime.getDeviceCount())"` prints at least 1, and that the CuPy package matches the CUDA version that `nvidia-smi` shows.
 
 ### `UnicodeEncodeError` on Windows
 

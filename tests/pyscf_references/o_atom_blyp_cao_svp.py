@@ -1,4 +1,4 @@
-"""PySCF reference for short/o_atom_blyp_cao_svp.
+"""PySCF reference for short/o_atom_blyp_cao_svp, gpu/o_atom_blyp_cao_svp.
 
 Oxygen atom: BLYP DFT energy with def2-SVP in Cartesian AOs (CAO).
 

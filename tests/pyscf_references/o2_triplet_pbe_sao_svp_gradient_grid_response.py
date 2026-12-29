@@ -1,4 +1,4 @@
-"""PySCF reference for short/o2_triplet_pbe_sao_svp_gradient_grid_response.
+"""PySCF reference for short/o2_triplet_pbe_sao_svp_gradient_grid_response, gpu/o2_triplet_pbe_sao_svp_gradient_grid_response.
 
 Oxygen molecule: PBE DFT analytical gradient with def2-SVP in spherical AOs (SAO).
 

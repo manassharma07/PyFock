@@ -2,7 +2,7 @@
 title: Radicals and open shells
 short: Open shells
 summary: Spin-polarized DFT and Hartree-Fock for radicals, triplets, atoms and magnetic molecules.
-runs: CPU
+runs: CPU, [GPU](gpu.md)
 examples: ex45 ex46 ex47
 notes: spin-polarized
 keywords: spin polarized unrestricted uks uhf radical triplet doublet multiplicity unpaired electrons magnetic moment spin density diradical broken symmetry s2 contamination alpha beta
@@ -93,10 +93,21 @@ dft.atomic_moments = [1, -1]        # unpaired electrons per atom, negative for 
 
 `atomic_moments` is only a start. If both moments vanish during the SCF, the closed shell is more stable.
 
+## On a GPU
+
+`use_gpu=True` is all it takes, as for a closed shell:
+
+```python
+dft = DFT(mol, basis, xc='PBE', ncores=4, use_gpu=True)
+energy, dmat_alpha, dmat_beta = dft.scf()
+forces = DFT_Grad(dft).calculate()['forces']
+```
+
+The energies and forces are those of the CPU. The density matrices, the orbitals and the other results come back as NumPy arrays. See [Calculations on a GPU](gpu.md) for when it pays off.
+
 ## Limits
 
-- Open shells run on the CPU. With `use_gpu=True` the calculation continues on the CPU and prints a message.
 - [Subsystem DFT](subsystem-dft.md) and [frozen-density embedding](frozen-density-embedding.md) need closed shells.
 - ROKS and ROHF are not available.
 
-All functionals, density fitting, [forces](forces.md), [heavy elements](heavy-elements.md) and [geometry optimization](geometry-optimization.md) work.
+All functionals, density fitting, [forces](forces.md), [heavy elements](heavy-elements.md) and [geometry optimization](geometry-optimization.md) work, on the CPU and on the GPU.

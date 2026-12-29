@@ -1,4 +1,4 @@
-"""PySCF reference for short/h2_stretched_pbe_sao_svp_broken_symmetry.
+"""PySCF reference for short/h2_stretched_pbe_sao_svp_broken_symmetry, gpu/h2_stretched_pbe_sao_svp_broken_symmetry.
 
 Hydrogen molecule stretched to 3 Angstrom: PBE DFT energy with def2-SVP in spherical AOs (SAO).
 

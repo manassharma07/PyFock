@@ -149,6 +149,47 @@ def test_two_spins(system, skala):
         assert numerical == pytest.approx(np.vdot(potentials[spin], direction), rel=5e-4)
 
 
+def test_two_spins_on_the_gpu(system, skala):
+    """The GPU drivers for two spin densities give the energy, the potential matrices and the gradient of the CPU ones,
+    and the whole SCF of a triplet its CPU energy and forces."""
+    cp = pytest.importorskip('cupy')
+    from numba import cuda
+    try:
+        if not (cuda.is_available() and cp.cuda.runtime.getDeviceCount() > 0):
+            pytest.skip('no CUDA device')
+    except cp.cuda.runtime.CUDARuntimeError:
+        pytest.skip('no CUDA device')
+
+    mol, basis, grids, dmat = system
+    plan = Integrals.eval_xc_3_module.build_xc_plan(basis, grids.coords, grids.weights, ncores=2)
+    rng = np.random.default_rng(1)
+    b = rng.standard_normal((basis.bfs_nao, basis.bfs_nao))
+    dmats = [0.6 * dmat, 0.4 * dmat + 1e-3 * b @ b.T]
+    with contextlib.redirect_stdout(io.StringIO()):
+        exc, v_alpha, v_beta = Integrals.eval_xc_skala_spin(basis, *dmats, grids, skala, plan)
+        exc_gpu, v_alpha_gpu, v_beta_gpu = Integrals.eval_xc_skala_spin_cupy(basis, *dmats, grids, skala, plan)
+        dexc, explicit = Integrals.eval_xc_grad_skala_spin(basis, dmats, grids, skala, plan)
+        dexc_gpu, explicit_gpu = Integrals.eval_xc_grad_skala_spin_cupy(basis, dmats, grids, skala, plan)
+    assert abs(exc_gpu - exc) < 1e-7
+    assert np.abs(cp.asnumpy(v_alpha_gpu) - v_alpha).max() < 1e-6
+    assert np.abs(cp.asnumpy(v_beta_gpu) - v_beta).max() < 1e-6
+    assert np.abs(dexc_gpu - dexc).max() < 1e-6
+    assert np.abs(explicit_gpu - explicit).max() < 1e-6
+
+    results = {}
+    for use_gpu in (False, True):
+        oxygen = Mol(atoms=[['O', 0.0, 0.0, 0.0], ['O', 0.0, 0.0, 1.21]], multiplicity=3)
+        dft = DFT(oxygen, Basis(oxygen, {'all': Basis.load(mol=oxygen, basis_name='def2-SVP')}), xc='skala-1.1',
+                  use_gpu=use_gpu)
+        dft.conv_crit = 1e-8
+        with contextlib.redirect_stdout(io.StringIO()):
+            energy = dft.scf()[0]
+            results[use_gpu] = (energy, DFT_Grad(dft, verbose=False).calculate()['forces'])
+        assert bool(dft.use_gpu) == use_gpu and dft.nalpha - dft.nbeta == 2
+    assert abs(results[True][0] - results[False][0]) < 1e-5
+    assert np.abs(results[True][1] - results[False][1]).max() < 1e-5
+
+
 def test_chunking_does_not_change_the_result(system, skala):
     """The model is additive over atoms, so splitting the grid into chunks must be exact.
 

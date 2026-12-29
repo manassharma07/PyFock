@@ -64,7 +64,7 @@ Consequences worth knowing:
   `skala_gpu=True` moves only the neural functional there and leaves the rest on the CPU. See
   [Skala on the GPU](#skala-on-the-gpu). Forces follow the SCF, so `use_gpu=True` puts both halves of
   a geometry step on the device.
-- **Open shells work as with any other functional**, on the CPU ([docs/developers/spin_polarized.md](spin_polarized.md)).
+- **Open shells work as with any other functional**, on the CPU and on the GPU ([docs/developers/spin_polarized.md](spin_polarized.md)).
 - **Analytical nuclear gradients are supported**, so Skala works for geometry optimization like any
   other functional — see
   [Analytical Forces & Geometry Optimization](gradients.md). Unlike the

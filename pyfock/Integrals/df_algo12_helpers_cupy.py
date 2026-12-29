@@ -675,6 +675,7 @@ def build_plan_cupy(basis, auxbasis, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, thr
         temporary_offsets = np.full(plan.n_pairs_total, -1, dtype=np.int64)
         if direct.size:
             free, _ = cp.cuda.runtime.memGetInfo()
+            free += cp.get_default_memory_pool().free_bytes()   # the unused blocks of the pool serve the batches too
             capacity = int(min(1e9, free // 4) if batch_memory_gb is None else batch_memory_gb * 1e9) // 8
             sizes = plan.pair_nrows[direct] * plan.pair_ncols[direct]
             if sizes.max() > capacity:

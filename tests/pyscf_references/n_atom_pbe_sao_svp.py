@@ -1,4 +1,4 @@
-"""PySCF reference for short/n_atom_pbe_sao_svp.
+"""PySCF reference for short/n_atom_pbe_sao_svp, gpu/n_atom_pbe_sao_svp.
 
 Nitrogen atom: PBE DFT energy with def2-SVP in spherical AOs (SAO).
 

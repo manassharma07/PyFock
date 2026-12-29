@@ -1,4 +1,4 @@
-"""PySCF reference for short/no_radical_pbe_cao_svp_no_df.
+"""PySCF reference for short/no_radical_pbe_cao_svp_no_df, gpu/no_radical_pbe_cao_svp_no_df.
 
 Nitric oxide: PBE DFT energy with def2-SVP in Cartesian AOs (CAO).
 

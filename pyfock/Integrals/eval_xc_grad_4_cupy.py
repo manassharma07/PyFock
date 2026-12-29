@@ -34,7 +34,7 @@ from . import eval_xc_4_cuda_kernels as K
 from .eval_xc_4_cupy import (gpu_plan_data, resolve_plan, density_pass, functional_pass, gemm_runs, _nb, _Timer,
                              _finite_or_zero)
 
-__all__ = ['eval_xc_grad_4_cupy']
+__all__ = ['eval_xc_grad_4_cupy', 'contract_batches']
 
 
 def _work_bytes_grad(nd, fam, need_h):
@@ -42,6 +42,71 @@ def _work_bytes_grad(nd, fam, need_h):
         kn = kpad * npad
         return 8 * ((nd + 1 + (2 if fam >= 2 else 0) + (3 if need_h else 0)) * kn + npad * npad)
     return per_leaf
+
+
+def contract_batches(gp, D, cot, ct, fam, grid_response, nb_stream, mark, dexc):
+    """
+    Step 3 of the module documentation for one density matrix ``D`` (device, float64) and the cotangents ``cot[4, N]``
+    (``cr`` and ``cg``) and ``ct`` at the points of the plan of ``gp``: adds the Pulay terms to ``dexc[3, nbf]`` and
+    returns the translation part of the grid response ``trans[3, N]`` of a GGA or meta-GGA (None otherwise). A
+    spin-polarized gradient calls it once per spin with the density matrix and the cotangents of that spin
+    (:mod:`pyfock.Integrals.eval_xc_grad_4_spin_cupy`).
+    """
+    dtype = np.dtype(np.float64)
+    gr = bool(grid_response)
+    ng = gp.plan.ngrids
+    nb = gp.nb
+    nd = 10 if fam >= 2 else 4                     # an LDA's grid response needs only grad rho
+    need_h = fam == 4 or (gr and fam >= 2)
+    nbD = _nb(D)
+    nb_cot = _nb(cot)
+    nb_cg = _nb(cot[1:4])
+    nb_cr = _nb(cot[0])
+    nb_ct = _nb(ct)
+    nb_dexc = _nb(dexc)
+    trans = cp.zeros((3, ng)) if (gr and fam >= 2) else None
+    nb_trans = _nb(trans) if trans is not None else None
+    ao_args = gp.ao_args(dtype)
+    ao_kernel = K.ao_kernel[(dtype, nd, 1 if fam >= 2 else 0)]
+    gather = K.gather_dmat_kernel[dtype]
+    dummy = cp.zeros(1)
+    batches = gp.batches(_work_bytes_grad(nd, fam, need_h), ('grad', nd, fam, need_h))
+    gp.reserve(('grad', nd, fam, need_h))
+    for ch in batches:
+        t0 = timer()
+        ao = cp.empty(nd * ch.total_kn)
+        W = cp.empty(ch.total_kn) if fam >= 2 else dummy
+        ao_kernel[ch.ntiles['ao'], K.AO_TILE, nb_stream](*gp.coord_args(), *ch.tiles('ao'), *ch.leaf_args(),
+                                                         *ao_args, nd, _nb(ao), 1 if fam >= 2 else 0, nb_cot, _nb(W))
+        Ds = cp.empty(ch.total_nn)
+        gather[ch.ntiles['sq'], K.SQ_TILE, nb_stream](nbD, *ch.tiles('sq'), *ch.leaf_args(False),
+                                                      nb['leaf_bf_ptr'], nb['leaf_bf'], nb['leaf_nbf'], _nb(Ds))
+        t0 = mark('ao_gather', t0)
+        square = lambda kp, n_: (n_, kp, n_, n_, n_, n_, n_ * n_, nd * kp * n_, kp * n_)   # noqa: E731
+        F = cp.empty(ch.total_kn)
+        gemm_runs(ch, 'N', 'N', square, Ds, 0, 1, 'nn', ao, 0, nd, 'kn', F, 1, 'kn', dtype)
+        WD = dummy
+        if fam >= 2:
+            WD = cp.empty(ch.total_kn)
+            gemm_runs(ch, 'N', 'N', lambda kp, n_: (n_, kp, n_, n_, n_, n_, n_ * n_, kp * n_, kp * n_),
+                      Ds, 0, 1, 'nn', W, 0, 1, 'kn', WD, 1, 'kn', dtype)
+        H = dummy
+        if need_h:
+            H = cp.empty(3 * ch.total_kn)
+            gemm_runs(ch, 'N', 'N', lambda kp, n_: (n_, 3 * kp, n_, n_, n_, n_, n_ * n_, nd * kp * n_, 3 * kp * n_),
+                      Ds, 0, 1, 'nn', ao, 1, nd, 'kn', H, 3, 'kn', dtype)
+        t0 = mark('gemm', t0)
+        nb_ao, nb_F, nb_H = _nb(ao), _nb(F), _nb(H)
+        K.grad_leaf_kernel[ch.ntiles['fn'], K.FN_TILE, nb_stream](
+            nb_ao, nb_F, _nb(WD), nb_H, *ch.tiles('fn'), *ch.leaf_args(), nb['leaf_lo'], nb['leaf_k'],
+            nb['leaf_nbf'], nb['leaf_bf_ptr'], nb['leaf_bf'], nd, fam, nb_cr, nb_cg, nb_ct, nb_dexc)
+        if trans is not None:
+            K.translation_kernel[ch.ntiles['pt'], 32 * K.PT_TILE, nb_stream](
+                nb_ao, nb_F, nb_H, *ch.tiles('pt'), *ch.leaf_args(), nb['leaf_lo'], nb['leaf_k'], nb['leaf_nbf'],
+                nd, fam, nb_cg, nb_ct, nb_trans)
+        t0 = mark('pulay_translation', t0)
+        del ao, W, Ds, F, WD, H
+    return trans
 
 
 def eval_xc_grad_4_cupy(basis, dmat, weights, coords, funcid=(1, 7), use_libxc=False, ncores=1, blocksize=None,
@@ -71,8 +136,6 @@ def eval_xc_grad_4_cupy(basis, dmat, weights, coords, funcid=(1, 7), use_libxc=F
     nbf = plan.nbf
     ng = plan.ngrids
     gr = bool(grid_response)
-    nd = 10 if fam >= 2 else 4                     # an LDA's grid response needs only grad rho
-    need_h = fam == 4 or (gr and fam >= 2)
     fam_density = max(fam, 2) if gr else fam      # the translation term needs grad rho even for an LDA
     dtype = np.dtype(np.float64)
     stream = cp_stream if cp_stream is not None else cp.cuda.get_current_stream()
@@ -80,11 +143,9 @@ def eval_xc_grad_4_cupy(basis, dmat, weights, coords, funcid=(1, 7), use_libxc=F
     with stream:
         nb_stream = cuda.external_stream(stream.ptr)
         gp = gpu_plan_data(plan, max_batch_bytes)
-        nb = gp.nb
         D = cp.ascontiguousarray(cp.asarray(dmat, dtype=cp.float64))
         if D.shape != (nbf, nbf):
             raise ValueError('dmat has the wrong shape.')
-        nbD = _nb(D)
         t0 = mark('setup', t_start)
 
         # ---- density and functional on the whole grid
@@ -106,57 +167,11 @@ def eval_xc_grad_4_cupy(basis, dmat, weights, coords, funcid=(1, 7), use_libxc=F
         ct = _finite_or_zero(w * vtau) if fam == 4 else cp.zeros(1)
         eps = (rho * _finite_or_zero(e)) if gr else None
         del vrho, vsigma, vtau, e, tau
-        nb_cot = _nb(cot)
-        nb_cg = _nb(cot[1:4])
-        nb_cr = _nb(cot[0])
-        nb_ct = _nb(ct)
         t0 = mark('functional', t0)
 
         # ---- per batch: basis functions and their derivatives, GEMMs, Pulay and translation terms
         dexc = cp.zeros((3, nbf))
-        nb_dexc = _nb(dexc)
-        trans = cp.zeros((3, ng)) if (gr and fam >= 2) else None
-        nb_trans = _nb(trans) if trans is not None else None
-        ao_args = gp.ao_args(dtype)
-        ao_kernel = K.ao_kernel[(dtype, nd, 1 if fam >= 2 else 0)]
-        gather = K.gather_dmat_kernel[dtype]
-        dummy = cp.zeros(1)
-        batches = gp.batches(_work_bytes_grad(nd, fam, need_h), ('grad', nd, fam, need_h))
-        gp.reserve(('grad', nd, fam, need_h))
-        for ch in batches:
-            t0 = timer()
-            ao = cp.empty(nd * ch.total_kn)
-            W = cp.empty(ch.total_kn) if fam >= 2 else dummy
-            ao_kernel[ch.ntiles['ao'], K.AO_TILE, nb_stream](*gp.coord_args(), *ch.tiles('ao'), *ch.leaf_args(),
-                                                             *ao_args, nd, _nb(ao), 1 if fam >= 2 else 0, nb_cot, _nb(W))
-            Ds = cp.empty(ch.total_nn)
-            gather[ch.ntiles['sq'], K.SQ_TILE, nb_stream](nbD, *ch.tiles('sq'), *ch.leaf_args(False),
-                                                          nb['leaf_bf_ptr'], nb['leaf_bf'], nb['leaf_nbf'], _nb(Ds))
-            t0 = mark('ao_gather', t0)
-            square = lambda kp, n_: (n_, kp, n_, n_, n_, n_, n_ * n_, nd * kp * n_, kp * n_)   # noqa: E731
-            F = cp.empty(ch.total_kn)
-            gemm_runs(ch, 'N', 'N', square, Ds, 0, 1, 'nn', ao, 0, nd, 'kn', F, 1, 'kn', dtype)
-            WD = dummy
-            if fam >= 2:
-                WD = cp.empty(ch.total_kn)
-                gemm_runs(ch, 'N', 'N', lambda kp, n_: (n_, kp, n_, n_, n_, n_, n_ * n_, kp * n_, kp * n_),
-                          Ds, 0, 1, 'nn', W, 0, 1, 'kn', WD, 1, 'kn', dtype)
-            H = dummy
-            if need_h:
-                H = cp.empty(3 * ch.total_kn)
-                gemm_runs(ch, 'N', 'N', lambda kp, n_: (n_, 3 * kp, n_, n_, n_, n_, n_ * n_, nd * kp * n_, 3 * kp * n_),
-                          Ds, 0, 1, 'nn', ao, 1, nd, 'kn', H, 3, 'kn', dtype)
-            t0 = mark('gemm', t0)
-            nb_ao, nb_F, nb_H = _nb(ao), _nb(F), _nb(H)
-            K.grad_leaf_kernel[ch.ntiles['fn'], K.FN_TILE, nb_stream](
-                nb_ao, nb_F, _nb(WD), nb_H, *ch.tiles('fn'), *ch.leaf_args(), nb['leaf_lo'], nb['leaf_k'],
-                nb['leaf_nbf'], nb['leaf_bf_ptr'], nb['leaf_bf'], nd, fam, nb_cr, nb_cg, nb_ct, nb_dexc)
-            if trans is not None:
-                K.translation_kernel[ch.ntiles['pt'], 32 * K.PT_TILE, nb_stream](
-                    nb_ao, nb_F, nb_H, *ch.tiles('pt'), *ch.leaf_args(), nb['leaf_lo'], nb['leaf_k'], nb['leaf_nbf'],
-                    nd, fam, nb_cg, nb_ct, nb_trans)
-            t0 = mark('pulay_translation', t0)
-            del ao, W, Ds, F, WD, H
+        trans = contract_batches(gp, D, cot, ct, fam, gr, nb_stream, mark, dexc)
         dexc_dbf = cp.asnumpy(dexc)
 
         atom_trans = None

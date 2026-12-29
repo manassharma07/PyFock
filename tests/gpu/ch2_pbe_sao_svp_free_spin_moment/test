@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "CH2 / PBE / def2-SVP / SAO / free spin moment",
+    "description": "The SCF finds the multiplicity.",
+    "requires": ["cupy"],
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {
+        "name": "Basis functions",
+        "match": r"Number of basis functions or Cartesian atomic orbitals.*:\s+(\d+)",
+        "kind": "integer",
+    },
+    {"name": "Alpha electrons", "match": r"^Number of alpha electrons:\s+(\d+)", "kind": "integer"},
+    {"name": "Beta electrons", "match": r"^Number of beta electrons:\s+(\d+)", "kind": "integer"},
+    {
+        "name": "Multiplicity found",
+        "match": r"^Spin multiplicity found \(2S\+1\)\s+(\d+)",
+        "kind": "integer",
+        "value": 3,
+    },
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+    {"name": "<S^2>", "match": r"^<S\^2>\s+" + NUMBER, "tol": 1.0e-5},
+    # PySCF with the same settings: tests/pyscf_references/ch2_pbe_sao_svp_free_spin_moment.py
+    {
+        "name": "Total energy (PySCF)",
+        "match": r"^Total Energy\s+" + NUMBER,
+        "value": -39.0588351925,
+        "tol": 1.0e-6,
+    },
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

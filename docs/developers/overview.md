@@ -55,8 +55,8 @@ Every table names the machine, the number of cores, the basis set and the conver
 - [x] Hybrid and range-separated functionals, VV10 and rVV10
 - [x] Skala
 - [x] Frozen-density embedding and subsystem DFT
-- [x] Spin-polarized calculations on the CPU
-- [ ] Spin-polarized calculations on the GPU, for subsystem DFT and for embedding
+- [x] Spin-polarized calculations on the CPU and on the GPU
+- [ ] Spin-polarized calculations for subsystem DFT and for embedding
 - [ ] Several GPUs in one calculation
 - [ ] Excited states and electron dynamics (RT-TDDFT)
 - [ ] Periodic boundary conditions

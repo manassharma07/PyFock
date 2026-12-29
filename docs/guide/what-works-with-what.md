@@ -19,7 +19,7 @@ keywords: feature matrix support limitations supported combinations not implemen
 | Effective core potentials | yes | yes | yes | yes, on the CPU |
 | Functionals of LibXC | yes | yes | yes, evaluated on the CPU | yes, except with the Laplacian |
 
-The GPU column is for closed shells. Open shells run on the CPU.
+The GPU column holds for closed and for open shells.
 
 ## Clusters and embedding
 

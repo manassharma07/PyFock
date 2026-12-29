@@ -129,6 +129,9 @@ Without them, `DFT`, `DFT_Grad`, `Grids`, the cube file functions and the ASE ca
 | [gpu/ex35_Integrals_two_electron_gpu.py](gpu/ex35_Integrals_two_electron_gpu.py) | ex35 | Three- and two-center integrals as CuPy arrays |
 | [gpu/ex43_DFT_range_separated_hybrids_gpu.py](gpu/ex43_DFT_range_separated_hybrids_gpu.py) | ex43 | Range-separated hybrids: energy and gradient of decane |
 | [gpu/ex44_DFT_nonlocal_correlation_gpu.py](gpu/ex44_DFT_nonlocal_correlation_gpu.py) | ex44 | VV10 and rVV10 |
+| [gpu/ex45_DFT_spin_polarized_gpu.py](gpu/ex45_DFT_spin_polarized_gpu.py) | ex45 | Radicals and triplets: energy, spin populations and forces |
+| [gpu/ex46_DFT_free_spin_moment_gpu.py](gpu/ex46_DFT_free_spin_moment_gpu.py) | ex46 | The SCF finds the number of unpaired electrons |
+| [gpu/ex47_Properties_spin_density_cube_gpu.py](gpu/ex47_Properties_spin_density_cube_gpu.py) | ex47 | Cube files of the spin density and the singly occupied orbital |
 
 ## Notebooks
 

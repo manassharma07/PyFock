@@ -1,4 +1,4 @@
-"""PySCF reference for short/ch3_radical_pbe_sao_svp_cube.
+"""PySCF reference for short/ch3_radical_pbe_sao_svp_cube, gpu/ch3_radical_pbe_sao_svp_cube.
 
 Methyl radical: spin-polarized PBE DFT with def2-SVP in spherical AOs (SAO); the density, the spin density and the singly
 occupied orbital at the points of the cube files, a box of 60 x 54 x 48 points with 5 Bohr of space around the atoms.

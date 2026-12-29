@@ -1,4 +1,5 @@
 import copy
+import functools
 
 import numpy as np
 import scipy
@@ -220,9 +221,6 @@ class DFT_Grad:
             print('GPU gradient requested but ' + missing + ' is not available; the gradient is evaluated on the CPU.',
                   flush=True)
             use_gpu = False
-        if use_gpu and self.spin_polarized:
-            print('The gradient of a spin-polarized calculation is evaluated on the CPU for now.', flush=True)
-            use_gpu = False
         self.use_gpu = bool(use_gpu)
         self._cp_stream = None      # set by calculate() for the duration of a device gradient
         if ecp_grad_mode not in ('analytical', 'fd'):
@@ -426,16 +424,21 @@ class DFT_Grad:
         ``X`` (host), the occupied fit blocks ``Y_P = X^T c^P X`` (device, fit space) and the metric
         weights ``W_PQ = <Y_P, Y_Q>`` (device, Cartesian auxiliary functions). The three-center
         weights are formed from ``Y`` block by block during the derivative pass
-        (:func:`pyfock.Integrals.df_algo11_exchange_cupy.exchange_gradient_cupy`).
+        (:func:`pyfock.Integrals.df_algo11_exchange_cupy.exchange_gradient_cupy`). For a spin-polarized
+        density ``X`` and ``Y`` are lists with those of the spins that have electrons, and ``W`` is their sum.
         """
         dft_obj = self.dft_obj
-        X = self._exchange_factors(dmat)[0][0]
-        Y = Integrals.df_algo11_exchange_cupy.occupied_fit_blocks_cupy(exchange, X, metric_fit)
-        W = Integrals.df_algo11_exchange_cupy.exchange_metric_weights_cupy(Y)
+        factors = self._exchange_factors(dmat)[0]
+        Ys = [Integrals.df_algo11_exchange_cupy.occupied_fit_blocks_cupy(exchange, X, metric_fit) for X in factors]
+        W = Integrals.df_algo11_exchange_cupy.exchange_metric_weights_cupy(Ys[0])
+        for Y in Ys[1:]:
+            W = W + Integrals.df_algo11_exchange_cupy.exchange_metric_weights_cupy(Y)
         if dft_obj.sao:
             # T^T W T (T = cart2sph_basis()), as on the CPU, without the dense T
             W = Basis_cupy.sph2cart_dmat_cupy(W, dft_obj.auxbasis)
-        return X, Y, W
+        if len(factors) == 1:
+            return factors[0], Ys[0], W
+        return factors, Ys, W
 
     def _nuclear_repulsion_grad(self):
         mol = self.dft_obj.mol
@@ -512,7 +515,7 @@ class DFT_Grad:
         # Algorithms 3 (CPU) and 4 (GPU) partition the grid themselves (the XC plan of the SCF is reused when it was
         # built for this grid); the others need the per-batch screening.
         if self.spin_polarized:
-            xc_algo = 3
+            xc_algo = 4 if use_gpu else 3       # the algorithms for two spin densities
         uses_plan = (self.skala is None or self.spin_polarized) and ((xc_algo == 4 and use_gpu) or (xc_algo in (3, 4) and not use_gpu))
         list_nonzero_indices = None
         count_nonzero_indices = None
@@ -528,9 +531,14 @@ class DFT_Grad:
             if plan is None:
                 plan = Integrals.eval_xc_3_module.build_xc_plan(basis, coords_grid, weights_grid, ncores=ncores,
                                                                 screen=dft_obj.xc_bf_screen)
-            dexc_dbf, explicit_xc_grad = Integrals.eval_xc_grad_skala_spin(
-                basis, self._spin_dmats(), self.grids, self.skala, plan, ncores=ncores,
-                max_points_per_chunk=self.skala_max_points_per_chunk)
+            if use_gpu:
+                dexc_dbf, explicit_xc_grad = Integrals.eval_xc_grad_skala_spin_cupy(
+                    basis, self._spin_dmats(), self.grids, self.skala, plan, ncores=ncores,
+                    max_points_per_chunk=self.skala_max_points_per_chunk, cp_stream=self._cp_stream)
+            else:
+                dexc_dbf, explicit_xc_grad = Integrals.eval_xc_grad_skala_spin(
+                    basis, self._spin_dmats(), self.grids, self.skala, plan, ncores=ncores,
+                    max_points_per_chunk=self.skala_max_points_per_chunk)
         elif self.skala is not None:
             # Skala also depends on the nuclear positions explicitly, through the grid geometry it
             # reads; that part comes back already resolved per atom (see eval_xc_grad_skala).
@@ -544,10 +552,12 @@ class DFT_Grad:
                 max_points_per_chunk=self.skala_max_points_per_chunk, **skala_kwargs,
             )
         elif self.spin_polarized:
-            xc_result = Integrals.eval_xc_grad_3_spin(
+            # Algorithm 3 on the CPU and algorithm 4 on the GPU for two spin densities, on the plan of the SCF
+            spin_grad = Integrals.eval_xc_grad_4_spin_cupy if use_gpu else Integrals.eval_xc_grad_3_spin
+            xc_result = spin_grad(
                 basis, self._spin_dmats(), weights_grid, coords_grid, funcid=self.funcid, use_libxc=dft_obj.use_libxc,
                 ncores=ncores, grids=self.grids, grid_response=self.grid_response, plan=plan,
-                xc_bf_screen=dft_obj.xc_bf_screen)
+                xc_bf_screen=dft_obj.xc_bf_screen, **({'cp_stream': self._cp_stream} if use_gpu else {}))
             dexc_dbf, explicit_xc_grad = xc_result if self.grid_response else (xc_result, None)
         elif use_gpu and xc_algo == 4:
             # Algorithm 4 (the GPU default): the leaves of the SCF's plan, batched GEMMs
@@ -976,11 +986,16 @@ class DFT_Grad:
                 exchange=(self.exx_coef, self.exx_coef_lr, self.exx_omega) if combined else None)
             if self.spin_polarized:
                 # Coulomb term of the total density, exchange of each spin
-                grad_J = Integrals.jk_4c2e_grad.grad_4c2e(plan4, dmat, 0.0)
+                if use_gpu and batched:
+                    grad_4c2e = Integrals.jk_4c2e_cupy.grad_4c2e_device
+                elif use_gpu:
+                    grad_4c2e = functools.partial(Integrals.jk_4c2e_grad_cupy.grad_4c2e_cupy, cp_stream=self._cp_stream)
+                else:
+                    grad_4c2e = Integrals.jk_4c2e_grad.grad_4c2e
+                grad_J = grad_4c2e(plan4, dmat, 0.0)
                 if has_exx:
                     for d in self._spin_dmats():
-                        grad_J = grad_J + Integrals.jk_4c2e_grad.grad_4c2e(
-                            plan4, d, 2.0 if combined else 2.0 * self.exx_coef, coulomb_coef=0.0)
+                        grad_J = grad_J + grad_4c2e(plan4, d, 2.0 if combined else 2.0 * self.exx_coef, coulomb_coef=0.0)
             elif use_gpu and batched:
                 grad_J = Integrals.jk_4c2e_cupy.grad_4c2e_device(plan4, dmat, 1.0 if combined else self.exx_coef)
             elif use_gpu:

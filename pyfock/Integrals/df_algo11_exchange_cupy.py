@@ -118,7 +118,7 @@ class DFAlgo11ExchangeGPU:
         budget = self.block_memory_bytes if block_memory_bytes is None else block_memory_bytes
         if budget is None:
             with cp.cuda.Device(self.device_id):
-                free, _ = cp.cuda.runtime.memGetInfo()
+                free, _ = _free_device_memory()
             budget = min(2 * 1024 ** 3, free // 4)
         nocc = max(int(nocc), 1)
         per_col = int(itemsize) * (self.nao * nocc + self.max_bin_cells)
@@ -244,6 +244,24 @@ def _order_after_caller(stream):
     current = cp.cuda.get_current_stream()
     if current.ptr != stream.ptr:
         stream.wait_event(current.record())
+
+
+def _free_device_memory(need=0):
+    """
+    Memory of the current device that new arrays can use, and its total, in bytes.
+
+    Free is what the driver reports plus the unused blocks of CuPy's memory pool, which keeps the memory of
+    released arrays (those of an earlier calculation of the same process, for example) instead of giving it
+    back. When the driver alone has less than ``need`` bytes, the unused blocks are returned to it first: the
+    pool keeps them apart by stream, so they would not all serve the next allocation, and on Windows the driver
+    pages oversubscribed device memory instead of failing, which slows every kernel down.
+    """
+    pool = cp.get_default_memory_pool()
+    free, total = cp.cuda.runtime.memGetInfo()
+    if free < need and pool.free_bytes():
+        pool.free_all_blocks()
+        free, total = cp.cuda.runtime.memGetInfo()
+    return free + pool.free_bytes(), total
 
 
 def _metric_cholesky_cupy(metric_d, fit_space='Cartesian'):
@@ -420,7 +438,7 @@ def build_exchange_cupy(plan, basis, auxbasis, metric, sao=False, release_plan_v
 
     need = nrows * naux * 8
     with cp.cuda.Device(ex.device_id):
-        free, total = cp.cuda.runtime.memGetInfo()
+        free, total = _free_device_memory(need / 0.95)
     if need > 0.95 * free:
         raise MemoryError('RI-HF on the GPU needs %.2f GB for the orthonormalized three-center rows but only '
                           '%.2f GB of the %.2f GB device memory are free.' % (need / 1e9, free / 1e9, total / 1e9))
@@ -773,7 +791,8 @@ def exchange_gradient_cupy(ex, basis, auxbasis, plan, factor, Y, scale=1.0, dmat
     screening of the energy), so that they never exist in full; ``block_memory_bytes`` bounds the
     work memory of a block (default: a third of the free device memory, at most 4 GB).
     ``release_rows`` frees ``ex.B`` first: the rows are not needed once ``Y`` exists.  With ``omega`` the
-    integrals are those of ``erf(omega r) / r``.
+    integrals are those of ``erf(omega r) / r``.  With lists of factors and of their ``Y`` (the two spins)
+    ``Gamma^P = sum_s F_s Y_s,P F_s^T``.
 
     Returns a NumPy ``(natoms, 3)`` array.
     """
@@ -784,14 +803,17 @@ def exchange_gradient_cupy(ex, basis, auxbasis, plan, factor, Y, scale=1.0, dmat
         if release_rows:
             ex.B = None
         ctx = RowsGradContext(basis, auxbasis, plan, cp_stream=ex.stream, omega=omega)
-        F = cp.asarray(factor, dtype=cp.float64)
-        if F.ndim != 2 or F.shape[0] != nao:
+        factors, Ys = (factor, Y) if isinstance(factor, (list, tuple)) else ([factor], [Y])
+        Fs = [cp.asarray(f, dtype=cp.float64) for f in factors]
+        if any(f.ndim != 2 or f.shape[0] != nao for f in Fs):
             raise ValueError('factor must have shape (nao, nocc)')
+        # the factors side by side: the second index of U and of the padded factors runs over all of them
+        F = Fs[0] if len(Fs) == 1 else cp.concatenate(Fs, axis=1)
         nocc = int(F.shape[1])
         if ex.nrows == 0 or nocc == 0:
             return ctx.gradient()
-        Ym = cp.asarray(Y, dtype=cp.float64).reshape(-1, nocc * nocc)
-        naux_fit = Ym.shape[0]
+        Yms = [cp.asarray(y, dtype=cp.float64).reshape(-1, f.shape[1] * f.shape[1]) for f, y in zip(Fs, Ys)]
+        naux_fit = Yms[0].shape[0]
         coulomb = coeff is not None
         if coulomb:
             D = cp.asarray(dmat, dtype=cp.float64)
@@ -816,17 +838,15 @@ def exchange_gradient_cupy(ex, basis, auxbasis, plan, factor, Y, scale=1.0, dmat
         d_rows_nb = _nb(d_rows)
         row_of = symmetric_row_of(ex.row_mu, ex.row_nu, nao)
         if block_memory_bytes is None:
-            free, _ = cp.cuda.runtime.memGetInfo()
-            free += cp.get_default_memory_pool().free_bytes()
+            free, _ = _free_device_memory()
             block_memory_bytes = min(4 * 1024 ** 3, max(64 * 1024 ** 2, free // 3))
         # per weight column: the weights, U, the mapped Y and the largest bin's gathered U and product
-        per_col = 8 * (ex.nrows + nao * nocc + 2 * nocc * nocc + ex.own_max_bin_fns * nocc + ex.own_max_bin_cells)
+        per_col = 8 * (ex.nrows + nao * nocc + 2 * max(f.shape[1] for f in Fs) ** 2 + (len(Fs) > 1) * nao * nocc
+                       + ex.own_max_bin_fns * nocc + ex.own_max_bin_cells)
         for K0, K1 in _shell_blocks(ctx, per_col, block_memory_bytes):
             c0, c1 = ctx.column_range(K0, K1)
             nc = c1 - c0
-            if fit_tables is None:
-                Yc = Ym[c0:c1]
-            else:
+            if fit_tables is not None:
                 s0 = int(sph_off[K0])
                 s1 = int(sph_off[K1 - 1] + aux_nsph[K1 - 1])
                 T = np.zeros((s1 - s0, nc))
@@ -834,11 +854,17 @@ def exchange_gradient_cupy(ex, basis, auxbasis, plan, factor, Y, scale=1.0, dmat
                     nC, nS = int(ctx.aux_nbf[K]), int(aux_nsph[K])
                     r0, q0 = int(sph_off[K]) - s0, int(ctx.aux_off[K]) - c0
                     T[r0:r0 + nS, q0:q0 + nC] = c2s_flat[c2s_off[K]:c2s_off[K] + nS * nC].reshape(nS, nC)
-                Yc = cp.matmul(cp.asarray(T).T, Ym[s0:s1])
-            # U[i, b, q] = sum_a F[i, a] Y[q, a, b]
-            Ycc = cp.ascontiguousarray(Yc.reshape(nc, nocc, nocc).transpose(1, 2, 0)).reshape(nocc, nocc * nc)
-            U = cp.matmul(F, Ycc).reshape(nao, nocc, nc)
-            del Yc, Ycc
+                Tt = cp.asarray(T).T
+            # U[i, b, q] = sum_a F[i, a] Y[q, a, b], for several factors one after the other in b
+            parts = []
+            for Fk, Ym in zip(Fs, Yms):
+                n = int(Fk.shape[1])
+                Yc = Ym[c0:c1] if fit_tables is None else cp.matmul(Tt, Ym[s0:s1])
+                Ycc = cp.ascontiguousarray(Yc.reshape(nc, n, n).transpose(1, 2, 0)).reshape(n, n * nc)
+                parts.append(cp.matmul(Fk, Ycc).reshape(nao, n, nc))
+                del Yc, Ycc
+            U = parts[0] if len(parts) == 1 else cp.concatenate(parts, axis=1)
+            del parts
             G = cp.empty((ex.nrows, nc), dtype=cp.float64)
             coeff_blk = cp.ascontiguousarray(c_cart[c0:c1]) if coulomb else c_cart
             G_nb = _nb(G)

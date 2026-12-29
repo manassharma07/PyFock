@@ -17,6 +17,10 @@ spin then moves an electron between the spins, and the state with the lowest ene
 `DFT.scf` prepares the integrals, the grid and the starting density as for a closed-shell calculation, hands them to
 :func:`run_scf`, and finishes the calculation. :func:`spin_setup` decides whether a calculation is spin-polarized at all.
 
+On the GPU (``DFT.use_gpu``) the same loop works on CuPy arrays: the Coulomb and exchange matrices, the
+exchange-correlation term (:func:`pyfock.Integrals.eval_xc_4_spin_cupy`), DIIS and the diagonalizations run on the
+device, and only the orbital energies come to the host, where the occupations are decided.
+
 J. A. Pople and R. K. Nesbet, J. Chem. Phys. 22, 571 (1954);
 O. Gunnarsson and B. I. Lundqvist, Phys. Rev. B 13, 4274 (1976) [spin-density-functional theory];
 P. Pulay, J. Comput. Chem. 3, 556 (1982) [DIIS];
@@ -288,7 +292,7 @@ class _DIIS:
         overlaps = np.zeros((n, n))
         overlaps[:-1, :-1] = self.overlaps
         for i in range(n):
-            overlaps[i, -1] = overlaps[-1, i] = sum(np.vdot(a, b) for a, b in zip(self.errors[i], errors))
+            overlaps[i, -1] = overlaps[-1, i] = sum(_inner(a, b) for a, b in zip(self.errors[i], errors))
         if n > self.space:
             self.matrices.pop(0)
             self.errors.pop(0)
@@ -304,16 +308,24 @@ class _DIIS:
         scale /= scale.max()
         weights = scale * (vectors @ ((vectors.T @ scale) / np.maximum(values, 1e-14)))
         weights /= weights.sum()
-        return [sum(w * m[s] for w, m in zip(weights, self.matrices)) for s in range(2)]
+        return [sum(float(w) * m[s] for w, m in zip(weights, self.matrices)) for s in range(2)]
 
 
 def _commutators(S, dmats, matrices):
     """The errors F_s D_s S - S D_s F_s of the Kohn-Sham matrices."""
     errors = []
     for dmat, matrix in zip(dmats, matrices):
-        fds = np.linalg.multi_dot([matrix, dmat, S])
+        fds = np.linalg.multi_dot([matrix, dmat, S]) if isinstance(S, np.ndarray) else matrix @ dmat @ S
         errors.append(fds - fds.T)
     return errors
+
+
+def _inner(a, b):
+    """``sum_ij a_ij b_ij`` of two real matrices (NumPy, or CuPy on the GPU) as a float."""
+    if isinstance(a, np.ndarray):
+        return float(np.vdot(a, b))
+    from pyfock.DFT import _inner_product_cupy
+    return _inner_product_cupy(a, b)
 
 
 def _occupy(energies, nocc):
@@ -368,10 +380,28 @@ def run_scf(dft, setup, dmats, ctx):
 
     The densities, orbitals and energies are stored on ``dft``. Returns the total energy, the convergence, the number
     of the last iteration and the wall times.
+
+    With ``ctx.use_gpu`` the matrices of ``ctx`` are CuPy arrays and the densities, the Kohn-Sham matrices, DIIS and the
+    diagonalizations stay on the device; ``ctx.precision`` is then the precision of the exchange-correlation term and of
+    RI-K (single precision until the energy has settled, ``DFT.dynamic_precision``). The results are stored on ``dft``
+    as NumPy arrays.
     """
     mol, basis = ctx.mol, ctx.basis
     ncores = ctx.ncores
     S, S_sao = ctx.S, ctx.S_sao
+    gpu = bool(getattr(ctx, 'use_gpu', False))
+    if gpu:
+        import cupy as cp
+        from pyfock import Basis_cupy
+        xp, to_host = cp, cp.asnumpy
+        precision = np.dtype(ctx.precision)
+        if ctx.x_ortho is None:
+            # once per SCF: the overlap matrix does not change
+            ctx.x_ortho = dft.orthogonalizer_cupy(S_sao if dft.sao else S)
+    else:
+        xp, to_host = np, np.asarray
+        precision = np.dtype(np.float64)
+    single = previous_single = False    # the energy of this and of the previous iteration is a single-precision one
     is_hf = ctx.xc == 'HF'
     has_exx = ctx.has_exx
     incremental = not ctx.isDF and (ctx.direct_scf or ctx.coul_algo == 2)
@@ -392,8 +422,9 @@ def run_scf(dft, setup, dmats, ctx):
         raise ValueError('The basis set has only ' + str(norbitals) + ' orbitals for ' + str(max(nocc))
                          + ' electrons of one spin: choose a lower multiplicity or a larger basis set.')
     dft.mo_occupations = dft.mo_coefficients = dft.mo_energies = None
-    dmats = list(dmats)
-    dmat = dmats[0] + dmats[1]
+    dmats = [xp.asarray(d, dtype=np.float64) for d in dmats] if gpu else list(dmats)
+    dmat_device = dmats[0] + dmats[1]
+    dmat = to_host(dmat_device) if gpu else dmat_device     # the total density on the host
     factors = [None, None]          # dmats[s] = factors[s] @ factors[s].T, from the last diagonalization
     dmats_old = [0.0, 0.0]
     dmat_old = 0.0
@@ -419,7 +450,7 @@ def run_scf(dft, setup, dmats, ctx):
             J, Ecoul_fit = ctx.coulomb(dmat)
             if has_exx:
                 start = timer()
-                K = [ctx.exchange(dmats[s], factors[s]) if nocc[s] else np.zeros_like(S) for s in range(2)]
+                K = [ctx.exchange(dmats[s], factors[s], precision) if nocc[s] else xp.zeros_like(S) for s in range(2)]
                 times.exchange += timer() - start
         else:
             start = timer()
@@ -428,20 +459,34 @@ def run_scf(dft, setup, dmats, ctx):
             # The change of the density with every iteration is what the screening works on (direct_scf, coul_algo=2)
             step = incremental and itr > incremental_start
             if has_exx:
-                parts = [ctx.four_center_jk(dmats[s] - dmats_old[s] if step else dmats[s]) if nocc[s] else (0.0, 0.0)
-                         for s in range(2)]
+                # the four-center matrices are built from and returned as NumPy arrays, also by the GPU kernels
+                parts = [[xp.asarray(m) for m in ctx.four_center_jk(to_host(dmats[s] - dmats_old[s] if step else dmats[s]))]
+                         if nocc[s] else (0.0, 0.0) for s in range(2)]
                 J = (J if step else 0.0) + parts[0][0] + parts[1][0]
-                K = [(K[s] if step else 0.0) + parts[s][1] if nocc[s] else np.zeros_like(S) for s in range(2)]
+                K = [(K[s] if step else 0.0) + parts[s][1] if nocc[s] else xp.zeros_like(S) for s in range(2)]
             else:
-                J = (J if step else 0.0) + ctx.four_center_jk(dmat - dmat_old if step else dmat)[0]
+                J = (J if step else 0.0) + xp.asarray(ctx.four_center_jk(dmat - dmat_old if step else dmat)[0])
             times.coulomb += timer() - start
             print('Cumulative time taken to evaluate Coulomb matrix: ' + str(round(times.coulomb, 2)) + ' seconds.\n', flush=True)
+        if gpu:
+            J = cp.asarray(J, dtype=cp.float64)
+            ctx.stream.synchronize()
 
         # Exchange-correlation energy and potentials
         if not is_hf:
             start = timer()
-            print('\n\n\n\nXC algo', 3)
-            if ctx.skala is not None:
+            print('\n\n\n\nXC algo', 4 if gpu else 3)
+            if gpu and ctx.skala is not None:
+                Exc, *Vxc = Integrals.eval_xc_skala_spin_cupy(basis, dmats[0], dmats[1], ctx.grids, ctx.skala, ctx.xc_plan,
+                                                              max_points_per_chunk=dft.skala_max_points_per_chunk,
+                                                              cp_stream=ctx.stream, debug=ctx.debug)
+            elif gpu:
+                # Algorithm 4 for two spin densities: the leaves of the plan, batched GEMMs (Integrals.eval_xc_4_spin_cupy)
+                Exc, *Vxc = Integrals.eval_xc_4_spin_cupy(basis, dmats[0], dmats[1], ctx.grids.weights, ctx.grids.coords,
+                                                          ctx.xc, dft.use_libxc, plan=ctx.xc_plan, ncores=ncores,
+                                                          precision=precision, debug=ctx.debug, cp_stream=ctx.stream,
+                                                          ao_cache=ctx.save_ao_values)
+            elif ctx.skala is not None:
                 Exc, *Vxc = Integrals.eval_xc_skala_spin(basis, dmats[0], dmats[1], ctx.grids, ctx.skala, ctx.xc_plan, ncores,
                                                          ctx.list_ao_values, tuple(factors), dft.skala_max_points_per_chunk)
             else:
@@ -451,19 +496,20 @@ def run_scf(dft, setup, dmats, ctx):
             times.xc += timer() - start
             if ctx.nonlocal_term is not None:
                 start = timer()
-                Enlc, Vnlc = ctx.nonlocal_term.scf_energy_and_potential(dmat, energy_change, 0.01 * ctx.conv_crit)
+                Enlc, Vnlc = ctx.nonlocal_term.scf_energy_and_potential(dmat_device, energy_change, 0.01 * ctx.conv_crit)
                 Vxc = [V + Vnlc for V in Vxc]
                 times.nlc += timer() - start
 
         # Energy
-        Enuc = float(np.vdot(dmat, ctx.V))
-        Eecp = 0.0 if ctx.V_ecp is None else float(np.vdot(dmat, ctx.V_ecp))
-        Ekin = float(np.vdot(dmat, ctx.T))
-        Ecoul = 0.5 * float(np.vdot(dmat, J))
+        Enuc = _inner(dmat_device, ctx.V)
+        Eecp = 0.0 if ctx.V_ecp is None else _inner(dmat_device, ctx.V_ecp)
+        Ekin = _inner(dmat_device, ctx.T)
+        Ecoul = 0.5 * _inner(dmat_device, J)
         if ctx.isDF and ctx.DF_algo in (6, 10, 11, 12):
             Ecoul = 2.0 * Ecoul - 0.5 * float(Ecoul_fit)
         if has_exx:
-            Eexchange = -0.5 * sum(float(np.vdot(d, k)) for d, k in zip(dmats, K))    # K contains the coefficients
+            Eexchange = -0.5 * sum(_inner(d, k) for d, k in zip(dmats, K))    # K contains the coefficients
+        Exc, Enlc = float(Exc), float(Enlc)
         Etot_new = Enuc + Eecp + Ekin + ctx.Enn + Ecoul + Exc + Enlc + Eexchange
         dft.scf_energies.append(Etot_new)
         terms = {'Total_energy': Etot_new, 'Kinetic_energy': Ekin, 'Nuclear_repulsion_energy': ctx.Enn, 'J_energy': Ecoul,
@@ -479,7 +525,13 @@ def run_scf(dft, setup, dmats, ctx):
 
         energy_change = abs(Etot_new - Etot)
         Etot = Etot_new
-        converged = energy_change < ctx.conv_crit and not mixed and not temperature
+        # On the GPU the energy is a double-precision one only when its exchange-correlation and exchange terms are,
+        # and it is compared with one of the same kind
+        previous_single, single = single, precision == np.float32 and (not is_hf or (has_exx and ctx.isDF))
+        if single and energy_change < 5e-7 * abs(Etot):
+            precision = np.dtype(np.float64)
+            print('\nSwitching to double precision for ' + ctx.dyn_terms + ' after ' + str(itr) + ' iterations!', flush=True)
+        converged = energy_change < ctx.conv_crit and not mixed and not temperature and not single and not previous_single
         if converged and free:
             states[nocc[0]] = (Etot, list(nocc), dmats, energies, orbitals, occupations, terms)
             move = _electron_move(energies, occupations) if energies is not None else 0
@@ -490,7 +542,8 @@ def run_scf(dft, setup, dmats, ctx):
                 nocc = [nocc[0] - move, nocc[1] + move]
                 occupations = [_occupy(e, n) for e, n in zip(energies, nocc)]
                 dmats, factors = _spin_densities(dft, ctx, orbitals, occupations)
-                dmat = dmats[0] + dmats[1]
+                dmat_device = dmats[0] + dmats[1]
+                dmat = to_host(dmat_device) if gpu else dmat_device
                 incremental_start = itr
                 diis = _DIIS(dft.diisSpace)
                 print('\nAn occupied orbital of one spin lies above an empty one of the other spin: one electron changes its '
@@ -498,7 +551,8 @@ def run_scf(dft, setup, dmats, ctx):
                 continue
             if best[0] < Etot:
                 Etot, nocc, dmats, energies, orbitals, occupations, terms = best
-                dmat = dmats[0] + dmats[1]
+                dmat_device = dmats[0] + dmats[1]
+                dmat = to_host(dmat_device) if gpu else dmat_device
                 vars(dft).update(terms)
                 print('\nThe previous state with ' + str(abs(nocc[0] - nocc[1])) + ' unpaired electrons has the lower energy '
                       'and is kept.\n', flush=True)
@@ -524,7 +578,9 @@ def run_scf(dft, setup, dmats, ctx):
                     F = F + Vxc[s]
                 if has_exx:
                     F = F - K[s]
-                if dft.sao:
+                if dft.sao and gpu:
+                    Basis_cupy.spherical_projection_inplace_cupy(F, basis)
+                elif dft.sao:
                     # Only what the spherical functions carry (see DFT.scf)
                     basis.spherical_projection_inplace(F)
                 KS.append(F)
@@ -540,7 +596,12 @@ def run_scf(dft, setup, dmats, ctx):
                 F = KS[s]
                 if shifted:
                     F = F + level_shift * (S - S @ dmats[s] @ S)
-                if dft.sao:
+                if gpu:
+                    # diagonalized on the device; the orbital energies decide the occupations on the host
+                    e, c = dft.solve_cupy(Basis_cupy.cart2sph_operator_cupy(F, basis) if dft.sao else F,
+                                          S_sao if dft.sao else S, orthogonalize=True, x=ctx.x_ortho)
+                    e = cp.asnumpy(e)
+                elif dft.sao:
                     e, c = dft.solve(basis.cart2sph_operator_blockwise(F), S_sao, orthogonalize=ctx.orthogonalize, x=ctx.x_ortho)
                 else:
                     e, c = dft.solve(F, S, orthogonalize=ctx.orthogonalize, x=ctx.x_ortho)
@@ -567,6 +628,7 @@ def run_scf(dft, setup, dmats, ctx):
                         e[occ == 0] -= level_shift
             dmats_new, factors = _spin_densities(dft, ctx, orbitals, occupations)
         dmats_old, dmat_old = dmats, dmat
+        KS = None
         if temperature:
             # The errors F_s D_s S - S D_s F_s do not see a wrong moment when symmetry determines the orbitals, so the
             # densities are extrapolated, with their change as the error
@@ -574,8 +636,8 @@ def run_scf(dft, setup, dmats, ctx):
             errors = [change @ S for change in changes]
             simple = [old + SMEARED_MIXING * change for old, change in zip(dmats, changes)]
             dmats_new = diis.extrapolate(simple, errors)
-            moment_in = np.vdot(dmats[0] - dmats[1], S)
-            if (np.vdot(dmats_new[0] - dmats_new[1], S) - moment_in) * (moment - moment_in) < 0:
+            moment_in = _inner(dmats[0] - dmats[1], S)
+            if (_inner(dmats_new[0] - dmats_new[1], S) - moment_in) * (moment - moment_in) < 0:
                 # The extrapolation returns to an unstable solution the moment is leaving, e.g. the one without a moment
                 dmats_new = simple
         mixed = bool(temperature) or (damping > 0 and energy_change > DAMPING_END)
@@ -584,7 +646,8 @@ def run_scf(dft, setup, dmats, ctx):
         if mixed:
             factors = [None, None]
         dmats = dmats_new
-        dmat = dmats[0] + dmats[1]
+        dmat_device = dmats[0] + dmats[1]
+        dmat = to_host(dmat_device) if gpu else dmat_device
         for spin, e, occ in zip(('alpha', 'beta'), energies, occupations):
             homo, lumo = _frontier(e, occ)
             if homo is not None and lumo is not None and not temperature:
@@ -594,7 +657,16 @@ def run_scf(dft, setup, dmats, ctx):
         times.diagonalization += timer() - start
 
         print('\n\nTime taken for the previous iteration: ' + str(round(timer() - start_iteration, 2)) + ' seconds \n\n', flush=True)
+        if gpu:
+            Vxc = None
+            cp.get_default_memory_pool().free_all_blocks()
 
+    if gpu:
+        # The results leave the device: they are small next to the work done with them
+        ctx.stream.synchronize()
+        dmats = [cp.asnumpy(d) for d in dmats]
+        S = cp.asnumpy(S)
+        orbitals = None if orbitals is None else [cp.asnumpy(c) for c in orbitals]
     dft.nalpha, dft.nbeta = (int(round(n)) for n in nocc)
     dft.dmat_alpha, dft.dmat_beta = dmats
     dft.dmat = dft._total_of_spins = dmat
@@ -610,10 +682,21 @@ def run_scf(dft, setup, dmats, ctx):
 def _spin_densities(dft, ctx, orbitals, occupations):
     """The density matrices of both spins (Cartesian AO basis) and their factors, D = factor @ factor.T."""
     dmats, factors = [], []
+    gpu = bool(getattr(ctx, 'use_gpu', False))
+    if gpu:
+        import cupy as cp
+        from pyfock import Basis_cupy
     for c, occ in zip(orbitals, occupations):
-        factor = c[:, occ > 0] * np.sqrt(occ[occ > 0])
+        if gpu:
+            # the orbitals are on the device
+            factor = cp.ascontiguousarray(c[:, cp.asarray(np.flatnonzero(occ > 0))] * cp.asarray(np.sqrt(occ[occ > 0])))
+        else:
+            factor = c[:, occ > 0] * np.sqrt(occ[occ > 0])
         d = factor @ factor.T
-        if dft.sao:
+        if dft.sao and gpu:
+            factor = ctx.c2sph_mat.T @ factor
+            d = Basis_cupy.sph2cart_dmat_cupy(d, ctx.basis)
+        elif dft.sao:
             factor = ctx.c2sph_mat.T @ factor
             d = ctx.basis.sph2cart_dmat_blockwise(d)
         dmats.append(d)

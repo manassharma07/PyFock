@@ -1,4 +1,4 @@
-"""PySCF reference for short/h2o_pbe_sao_svp, gpu/h2o_pbe_sao_svp, gpu/h2o_pbe_sao_svp_df_algo_10, short/h2o_pbe_sao_svp_df_algo_11, gpu/h2o_pbe_sao_svp_df_algo_11, short/h2o_pbe_sao_svp_direct_df, short/h2o_pbe_sao_svp_gradient, gpu/h2o_pbe_sao_svp_gradient, short/h2o_pbe_sao_svp_core_guess, short/h2o_pbe_sao_svp_save_ao, gpu/h2o_pbe_sao_svp_save_ao, short/h2o_pbe_sao_svp_libxc, short/h2o_pbe_sao_svp_pyscf_grids.
+"""PySCF reference for short/h2o_pbe_sao_svp, gpu/h2o_pbe_sao_svp, gpu/h2o_pbe_sao_svp_df_algo_10, short/h2o_pbe_sao_svp_df_algo_11, gpu/h2o_pbe_sao_svp_df_algo_11, short/h2o_pbe_sao_svp_direct_df, short/h2o_pbe_sao_svp_gradient, gpu/h2o_pbe_sao_svp_gradient, short/h2o_pbe_sao_svp_core_guess, short/h2o_pbe_sao_svp_save_ao, gpu/h2o_pbe_sao_svp_save_ao, short/h2o_pbe_sao_svp_libxc, short/h2o_pbe_sao_svp_pyscf_grids, short/h2o_pbe_sao_svp_level_shift_damping, gpu/h2o_pbe_sao_svp_level_shift_damping, short/h2o_pbe_sao_svp_spin_polarized, gpu/h2o_pbe_sao_svp_spin_polarized.
 
 Water: PBE DFT energy with def2-SVP in spherical AOs (SAO).
 

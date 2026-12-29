@@ -1,4 +1,4 @@
-"""PySCF reference for short/cro_pbe_sao_svp_free_spin_moment.
+"""PySCF reference for short/cro_pbe_sao_svp_free_spin_moment, gpu/cro_pbe_sao_svp_free_spin_moment.
 
 Chromium oxide: PBE DFT energy with def2-SVP in spherical AOs (SAO), multiplicity 5, which is the ground state.
 """

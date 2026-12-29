@@ -28,6 +28,14 @@ The range-separated hybrids (`*camb3lyp*`, `*lcblyp*`, `*wb97*`) add the long-ra
 from four-center integrals (`*_no_df*`, which evaluate the Coulomb and exchange matrices and their gradient with the
 kernels of `pyfock/Integrals/jk_4c2e_cupy.py`), and `*mv*`, `*mrv*`, `*vv10*` the double sum of the nonlocal correlation.
 
+The open-shell cases (`ch3_radical_*`, `o2_*`, `no_radical_*`, `*_cation_*`, the atoms, `*_free_spin_moment`,
+`*_broken_symmetry`, `*_spin_polarized`) are the spin-polarized cases of `tests/short`. They cover the SCF of two spin
+densities on the device (`pyfock/SCF_spin.py`), its exchange-correlation term for every native functional
+(`pyfock/Integrals/eval_xc_4_spin_cupy.py`, `pyfock/XC/pointwise_spin_cupy.py`), the exchange of each spin with and
+without density fitting, the gradients of all of these (`*_gradient*`, one with the grid response), the free spin
+moment, level shift and damping (also for a closed shell, `h2o_pbe_sao_svp_level_shift_damping`), the cube file of the
+spin density and the ASE calculator (`*_ase_*`).
+
 Most cases use the GPU defaults: `XC_algo` 4, and `DF_algo` 12 (11 with exact exchange). The
 older paths are kept by:
 

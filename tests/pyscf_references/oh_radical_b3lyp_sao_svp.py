@@ -1,4 +1,4 @@
-"""PySCF reference for short/oh_radical_b3lyp_sao_svp.
+"""PySCF reference for short/oh_radical_b3lyp_sao_svp, gpu/oh_radical_b3lyp_sao_svp.
 
 Hydroxyl radical: B3LYP DFT energy with def2-SVP in spherical AOs (SAO).
 

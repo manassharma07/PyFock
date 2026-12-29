@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "NO radical / PBE / def2-SVP / CAO / no DF",
+    "description": "Coulomb matrix of the total density from four-center integrals.",
+    "requires": ["cupy"],
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+# The singly occupied pi orbital can point in any direction, which changes the energies on the grid a little.
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {
+        "name": "Basis functions",
+        "match": r"Number of basis functions or Cartesian atomic orbitals.*:\s+(\d+)",
+        "kind": "integer",
+    },
+    {"name": "Alpha electrons", "match": r"^Number of alpha electrons:\s+(\d+)", "kind": "integer"},
+    {"name": "Beta electrons", "match": r"^Number of beta electrons:\s+(\d+)", "kind": "integer"},
+    {"name": "Kinetic energy", "match": r"^Kinetic Energy\s+" + NUMBER, "tol": 2.0e-5},
+    {"name": "Coulomb energy", "match": r"^Coulomb Energy\s+" + NUMBER, "tol": 2.0e-5},
+    {
+        "name": "Exchange-correlation energy",
+        "match": r"^Exchange-Correlation Energy\s+" + NUMBER,
+        "tol": 2.0e-5,
+    },
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-6},
+    {"name": "<S^2>", "match": r"^<S\^2>\s+" + NUMBER, "tol": 1.0e-5},
+    {"name": "Alpha HOMO energy", "match": r"^Alpha HOMO energy\s+" + NUMBER, "tol": 1.0e-4},
+    {
+        "name": "Spin population of atom 1",
+        "match": r"^\s+1 [A-Z][a-z]?\s+[-+]?\d+\.\d+\s+" + NUMBER,
+        "tol": 1.0e-4,
+    },
+    # PySCF with the same settings: tests/pyscf_references/no_radical_pbe_cao_svp_no_df.py
+    {
+        "name": "Total energy (PySCF)",
+        "match": r"^Total Energy\s+" + NUMBER,
+        "value": -129.6637221587,
+        "tol": 2.0e-6,
+    },
+    {
+        "name": "<S^2> (PySCF)",
+        "match": r"^<S\^2>\s+" + NUMBER,
+        "value": 0.7513703,
+        "tol": 1.0e-4,
+    },
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

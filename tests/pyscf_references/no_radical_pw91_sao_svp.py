@@ -1,4 +1,4 @@
-"""PySCF reference for short/no_radical_pw91_sao_svp.
+"""PySCF reference for short/no_radical_pw91_sao_svp, gpu/no_radical_pw91_sao_svp.
 
 Nitric oxide: PW91 DFT energy with def2-SVP in spherical AOs (SAO).
 

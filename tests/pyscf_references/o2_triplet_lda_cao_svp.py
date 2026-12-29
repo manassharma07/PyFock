@@ -1,4 +1,4 @@
-"""PySCF reference for short/o2_triplet_lda_cao_svp.
+"""PySCF reference for short/o2_triplet_lda_cao_svp, gpu/o2_triplet_lda_cao_svp.
 
 Oxygen molecule: LDA DFT energy with def2-SVP in Cartesian AOs (CAO).
 

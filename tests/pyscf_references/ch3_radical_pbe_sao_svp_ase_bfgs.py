@@ -1,4 +1,4 @@
-"""PySCF reference for short/ch3_radical_pbe_sao_svp_ase_bfgs.
+"""PySCF reference for short/ch3_radical_pbe_sao_svp_ase_bfgs, gpu/ch3_radical_pbe_sao_svp_ase_bfgs.
 
 Methyl radical at the optimized geometry of the reference output, spin-polarized PBE/def2-SVP, spherical AOs, density
 fitting with def2-universal-jfit, grid level 3.

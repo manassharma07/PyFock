@@ -4,7 +4,7 @@ short: On a GPU
 summary: Set `use_gpu=True`. The integrals, the grid, the functional, the matrix algebra and the forces run on an NVIDIA GPU.
 runs: GPU
 needs: an NVIDIA GPU and `pip install cupy-cuda12x`
-examples: ex01 ex12 ex16 ex17
+examples: ex01 ex12 ex16 ex17 ex45
 notes: df-algo11-gpu, gradients, ri-k-exchange
 keywords: gpu cuda cupy nvidia acceleration speedup multi-gpu dynamic precision single precision kaggle graphics card
 ---
@@ -57,7 +57,7 @@ Small molecules do not fill a GPU. Water takes as long as on a few CPU cores; fr
 | Cube files | yes, `use_gpu=True` in the function |
 | Subsystem DFT, frozen-density embedding | yes, but they need a GPU and stop without one; exact exchange stays on the CPU |
 | Skala | yes |
-| Open shells | no, they run on the CPU |
+| [Open shells](open-shells.md), with all of the above | yes |
 
 `use_gpu=True` is also an option of [`PyFockCalculator`](geometry-optimization.md), `Grids`, `FDE` and `sDFT`.
 

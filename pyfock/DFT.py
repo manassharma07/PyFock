@@ -361,7 +361,8 @@ class DFT:
         """ Numbers of alpha and beta electrons of the last spin-polarized SCF (None after a closed-shell one). """
         self.dmat_alpha = None
         self.dmat_beta = None
-        """ Density matrices of the two spins after a spin-polarized SCF. """
+        """ Density matrices of the two spins after a spin-polarized SCF (NumPy arrays, also after a calculation on the
+        GPU). """
         self.S2 = None
         """ Expectation value of S^2 after a spin-polarized SCF. """
         self.atomic_charges = None
@@ -507,7 +508,8 @@ class DFT:
         """ The algorithm for the XC term: None picks the default, 3 on the CPU (Integrals.eval_xc_3: grid partitioned
         into compact leaves, one Numba parallel region) and 4 on the GPU (Integrals.eval_xc_4_cupy: the same leaves,
         batched strided GEMMs). 3 on the GPU is the previous GPU algorithm (Integrals.eval_xc_3_cupy, fixed batches);
-        2 and 1 are the previous CPU algorithms (batch-parallel joblib, and serial). """
+        2 and 1 are the previous CPU algorithms (batch-parallel joblib, and serial). A spin-polarized calculation
+        always uses 3 on the CPU and 4 on the GPU (Integrals.eval_xc_3_spin, Integrals.eval_xc_4_spin_cupy). """
         # if use_gpu:
         #     self.XC_algo = 3
         # else:
@@ -556,7 +558,8 @@ class DFT:
         self.mo_energies_alpha = None
         self.mo_energies_beta = None
         """ Occupations (0 or 1), coefficients and energies of the orbitals of the two spins after a spin-polarized
-        SCF, which leaves ``mo_occupations``, ``mo_coefficients`` and ``mo_energies`` at None. """
+        SCF, which leaves ``mo_occupations``, ``mo_coefficients`` and ``mo_energies`` at None. NumPy arrays, also after a
+        calculation on the GPU. """
         self.Total_energy = None
         """ Total energy of the system. Will be computed during SCF. Once the SCF has finished it is the
         energy :meth:`scf` returns, D3 correction (:attr:`Edisp`) included when one is applied. """
@@ -1454,12 +1457,10 @@ class DFT:
         if spin_polarized:
             if self.rt_tddft:
                 raise NotImplementedError('rt_tddft is only available for closed-shell calculations.')
-            if self.use_gpu:
-                print('Spin-polarized calculations run on the CPU for now: use_gpu=True is ignored.', flush=True)
-                self.use_gpu = False
-            if XC_algo not in (None, 3):
-                print('Spin-polarized calculations use XC_algo=3 instead of XC_algo=' + str(XC_algo) + '.', flush=True)
-                XC_algo = self.XC_algo = 3
+            if XC_algo not in (None, 3, 4):
+                print('Spin-polarized calculations use XC_algo=3 on the CPU and XC_algo=4 on the GPU instead of XC_algo='
+                      + str(XC_algo) + '.', flush=True)
+                XC_algo = self.XC_algo = None
         else:
             self._forget_spin_results()
             if isinstance(dmat, (tuple, list)):
@@ -1717,6 +1718,10 @@ class DFT:
                 self.use_gpu = False
 
 
+        if spin_polarized and self.use_gpu and XC_algo != 4:
+            # two spin densities have one GPU algorithm (Integrals.eval_xc_4_spin_cupy)
+            print('Spin-polarized calculations use XC_algo=4 on the GPU instead of XC_algo=' + str(XC_algo) + '.', flush=True)
+            XC_algo = self.XC_algo = 4
         if XC_algo is None and not self.use_gpu:
             XC_algo = 3
             self.XC_algo = 3
@@ -1846,8 +1851,10 @@ class DFT:
         dmat_grid_pruning = None
         xc_plan = None   # set by the XC_algo=3 preprocessing; stays None for HF and the other algorithms
         if spin_polarized:
+            # the starting densities are made on the host, also for a GPU calculation
             spin_dmats, dmat_grid_pruning = SCF_spin.starting_densities(
-                self, spin, mol, basis, S, pruning_guess=self.grid_pruning_use_core_guess and xc != 'HF' and grids is None)
+                self, spin, mol, basis, cp.asnumpy(S) if self.use_gpu else S,
+                pruning_guess=self.grid_pruning_use_core_guess and xc != 'HF' and grids is None)
             dmat = spin_dmats[0] + spin_dmats[1]
         elif self.grid_pruning_use_core_guess and xc != 'HF' and grids is None:
             # Density of the configured initial guess, independent of a user-supplied dmat
@@ -1973,9 +1980,9 @@ class DFT:
                                                        strict_schwarz)
                 durationCoulomb += timer() - start_lr
 
-            def fitted_k(density, factor):
+            def fitted_k(density, factor, dtype=None):
                 # The exchange matrix of HF and hybrid functionals by density fitting, with its coefficients
-                dtype_k = precision_XC if self.use_gpu else None
+                dtype_k = (precision_XC if dtype is None else dtype) if self.use_gpu else None
                 Kmat = 0.0
                 if exx_coef != 0:
                     Kmat = exx_coef * Kmat_from_density_fitting(density, DF_algo, df_coeff0, Qpq, ints3c2e, ints2c2e,
@@ -2141,15 +2148,17 @@ class DFT:
                     print('done!', flush=True)
                     durationAO_values = timer() - startAO_values
                     print('Time taken '+str(round(durationAO_values, 2))+' seconds.\n', flush=True)
-            elif XC_algo == 4 and self.use_gpu and skala is None:
+            elif XC_algo == 4 and self.use_gpu and (skala is None or spin_polarized):
                 # The GPU algorithm 4 uses the plan of the CPU algorithm 3 (built here, on the host, from the host
                 # grid), batched for the device; the plan's arrays go to the device once and stay there for the SCF
                 # and for DFT_Grad.
                 startXCpreprocessing = timer()
                 print('\nPreliminary processing for XC term evaluations...', flush=True)
                 print('Partitioning the grid into compact leaves and screening the basis functions per leaf...', flush=True)
-                xc_plan = Integrals.eval_xc_3_module.build_xc_plan(basis, np.asarray(grids.coords), np.asarray(grids.weights),
-                                                                   ncores=ncores, screen=xc_bf_screen)
+                # (a grid that an earlier GPU SCF of this object has left on the device comes back to the host)
+                xc_plan = Integrals.eval_xc_3_module.build_xc_plan(
+                    basis, *(cp.asnumpy(a) if isinstance(a, cp.ndarray) else np.asarray(a)
+                             for a in (grids.coords, grids.weights)), ncores=ncores, screen=xc_bf_screen)
                 self.xc_plan = xc_plan
                 print(xc_plan.describe(), flush=True)
                 Integrals.eval_xc_4_cupy_module.gpu_plan_data(xc_plan)
@@ -2366,16 +2375,22 @@ class DFT:
             def fitted_j(density):
                 # The Coulomb matrix by density fitting and its energy term
                 nonlocal durationDF, durationDF_coeff, durationDF_gamma, durationDF_Jtri
-                Jmat, durationDF, durationDF_coeff, durationDF_gamma, durationDF_Jtri, energy = Jmat_from_density_fitting(density, DF_algo, cholesky, cho_decomp_ints2c2e, df_coeff0, Qpq, ints3c2e, ints2c2e, indices_dmat_tri, indices_dmat_tri_2, indicesA, indicesB, indicesC, offsets_3c2e, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold_schwarz, strict_schwarz, basis, auxbasis, False, self.keep_ints3c2e_in_gpu, durationDF_gamma, ncores, durationDF_coeff, durationDF_Jtri, durationDF)
+                Jmat, durationDF, durationDF_coeff, durationDF_gamma, durationDF_Jtri, energy = Jmat_from_density_fitting(density, DF_algo, cholesky, cho_decomp_ints2c2e, df_coeff0, Qpq, ints3c2e, ints2c2e, indices_dmat_tri, indices_dmat_tri_2, indicesA, indicesB, indicesC, offsets_3c2e, sqrt_ints4c2e_diag, sqrt_diag_ints2c2e, threshold_schwarz, strict_schwarz, basis, auxbasis, self.use_gpu, self.keep_ints3c2e_in_gpu, durationDF_gamma, ncores, durationDF_coeff, durationDF_Jtri, durationDF)
                 return Jmat, energy
 
+            if self.sao:
+                c2sph_spin = c2sph_mat_cp if self.use_gpu else c2sph_mat
             spin_result = SCF_spin.run_scf(self, spin, spin_dmats, SimpleNamespace(
                 mol=mol, basis=basis, xc=xc, S=S, S_sao=S_sao if self.sao else None, T=T, V=V, V_ecp=V_ecp, H=H, Enn=Enn,
-                x_ortho=x_ortho, orthogonalize=orthogonalize, c2sph_mat=c2sph_mat if self.sao else None, isDF=isDF,
+                x_ortho=x_ortho, orthogonalize=orthogonalize, c2sph_mat=c2sph_spin if self.sao else None, isDF=isDF,
                 DF_algo=DF_algo, direct_scf=direct_scf, coul_algo=coul_algo, has_exx=has_exx, coulomb=fitted_j,
                 exchange=fitted_k if isDF else None, four_center_jk=None if isDF else four_center_jk,
                 skala=skala, grids=grids, xc_plan=xc_plan, list_ao_values=None if xc == 'HF' else list_ao_values,
-                nonlocal_term=nonlocal_term, conv_crit=conv_crit, max_itr=max_itr, ncores=ncores, debug=debug))
+                nonlocal_term=nonlocal_term, conv_crit=conv_crit, max_itr=max_itr, ncores=ncores, debug=debug,
+                # GPU: the stream of the SCF and the precision of the XC term and of RI-K (dynamic precision)
+                use_gpu=bool(self.use_gpu), stream=streams[0] if self.use_gpu else None,
+                precision=precision_XC if self.use_gpu else np.float64, dyn_terms=dyn_terms if self.use_gpu else '',
+                save_ao_values=bool(save_ao_values)))
             Etot, scf_converged, itr, dmat = spin_result.energy, spin_result.converged, spin_result.itr, spin_result.dmat
             durationCoulomb += spin_result.times.coulomb
             durationK += spin_result.times.exchange

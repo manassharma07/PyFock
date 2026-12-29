@@ -91,7 +91,12 @@ class DFT_NumGrad:
 
     def _build_displaced_dft(self, coords_angstrom, dmat_guess=None):
         mol, basis, auxbasis = self._build_mol_basis(coords_angstrom)
-        displaced_dft = copy.deepcopy(self.dft_obj)
+        # What the SCF has built for its own geometry is built anew by every displaced one. After an SCF on the GPU
+        # these objects hold device memory, which cannot be copied.
+        template = copy.copy(self.dft_obj)
+        template.xc_plan = None
+        template.nonlocal_term = None
+        displaced_dft = copy.deepcopy(template)
         displaced_dft.mol = mol
         displaced_dft.basis = basis
         displaced_dft.auxbasis = auxbasis

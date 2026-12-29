@@ -44,27 +44,34 @@ def long_range_exchange_gradient_cupy(basis, auxbasis, sqrt_ints4c2e_diag, omega
                                       strict_schwarz=False, sao=False, cutoff=FIT_CUTOFF, threshold_grad=1e-11,
                                       cp_stream=None):
     """
-    GPU counterpart of :func:`~pyfock.Integrals.long_range_exchange.long_range_exchange_gradient`. Returns a NumPy
-    ``(natoms, 3)`` array.
+    GPU counterpart of :func:`~pyfock.Integrals.long_range_exchange.long_range_exchange_gradient`; ``factor`` can be a
+    list of the factors of the two spin density matrices. Returns a NumPy ``(natoms, 3)`` array.
     """
+    factors = list(factor) if isinstance(factor, (list, tuple)) else [factor]
     exchange = build_long_range_exchange_cupy(basis, auxbasis, sqrt_ints4c2e_diag, omega, threshold, strict_schwarz, sao,
                                               cutoff, orthonormalize=False, cp_stream=cp_stream)
     fit = exchange.fit
     plan = build_grad_plan(basis, auxbasis, _host(sqrt_ints4c2e_diag), fit.sqrt_diagonal,
                            THRESHOLD_FACTOR * float(threshold), strict_schwarz, sao=sao, far_field=False)
     with exchange.stream:
-        selected = occupied_fit_blocks_cupy(exchange, factor)
+        Ys = []
+        W = 0.0
+        for f in factors:
+            selected = occupied_fit_blocks_cupy(exchange, f)
+            # over all fit functions, zero for those that were not selected
+            Y = cp.zeros((fit.naux,) + selected.shape[1:], dtype=cp.float64)
+            Y[cp.asarray(fit.functions)] = selected
+            del selected
+            W = W + exchange_metric_weights_cupy(Y)
+            Ys.append(Y)
+            del Y
         exchange.B = None
-        # over all fit functions, zero for those that were not selected
-        Y = cp.zeros((fit.naux,) + selected.shape[1:], dtype=cp.float64)
-        Y[cp.asarray(fit.functions)] = selected
-        del selected
-        W = exchange_metric_weights_cupy(Y)
         if sao:
             from ..Basis_cupy import sph2cart_dmat_cupy
             W = sph2cart_dmat_cupy(W, auxbasis)
         tables = _cart2sph_tables(auxbasis)[:4] if sao else None
-        grad = exchange_gradient_cupy(exchange, basis, auxbasis, plan, factor, Y, scale=-0.5 * scale, fit_tables=tables,
+        grad = exchange_gradient_cupy(exchange, basis, auxbasis, plan, factors if len(factors) > 1 else factors[0],
+                                      Ys if len(Ys) > 1 else Ys[0], scale=-0.5 * scale, fit_tables=tables,
                                       threshold_grad=threshold_grad, omega=omega)
-        del Y
+        del Ys
         return grad + rys_2c2e_grad_contract_cupy(auxbasis, weights=0.25 * scale * W, cp_stream=exchange.stream, omega=omega)

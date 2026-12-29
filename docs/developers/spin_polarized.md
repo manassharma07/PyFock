@@ -1,9 +1,9 @@
 # Spin-polarized calculations
 
 PyFock calculates radicals, triplets and other open shells with unrestricted Kohn-Sham DFT and unrestricted
-Hartree-Fock: energies, analytical gradients, geometry optimizations with ASE, Mulliken charges and spin populations.
-The number of unpaired electrons is given, or the SCF finds it. Closed-shell molecules run through the same restricted
-code as before.
+Hartree-Fock: energies, analytical gradients, geometry optimizations with ASE, Mulliken charges and spin populations,
+on the CPU and on the GPU. The number of unpaired electrons is given, or the SCF finds it. Closed-shell molecules run
+through the same restricted code as before.
 
 ```python
 from pyfock import Basis, DFT, DFT_Grad, Mol
@@ -16,10 +16,10 @@ forces = DFT_Grad(dft).calculate()['forces']
 ```
 
 Examples: `examples/ex45_DFT_spin_polarized.py`, `examples/ex46_DFT_free_spin_moment.py`,
-`examples/ex47_Properties_spin_density_cube.py`.
+`examples/ex47_Properties_spin_density_cube.py`, and their GPU versions in `examples/gpu/`.
 
-Not available yet: the GPU (`use_gpu=True` continues on the CPU and prints a message), embedding (FDE, sDFT) and RT-TDDFT
-of open shells. Restricted open-shell methods (ROKS, ROHF) are not planned.
+Not available yet: embedding (FDE, sDFT) and RT-TDDFT of open shells. Restricted open-shell methods (ROKS, ROHF) are
+not planned.
 
 ## 1. The spin state
 
@@ -286,6 +286,110 @@ The first spin-polarized calculation on a computer compiles its kernels once, wh
 gradient of CH3 with PBE on an Apple M4, in addition to the kernels shared with closed shells. Do not pin the threads
 (`OMP_PROC_BIND`) when a hybrid functional is used: the threads of OpenBLAS then share one core, and RI-K of icosane on 16
 threads took 9.8 s instead of 2.5 s.
+
+## 7. On the GPU
+
+`DFT(..., use_gpu=True)` runs every calculation of the sections above on the device, and `DFT_Grad` follows it. The
+densities, the orbitals, the populations and the forces come back as NumPy arrays, so the scripts, the ASE calculator
+and the cube files need no other change.
+
+### 7.1 Method
+
+**SCF.** The loop is the one of the CPU (`SCF_spin.run_scf`) on CuPy arrays. The Coulomb matrix of the total density
+comes from the GPU builders of closed shells (density fitting with `DF_algo` 10, 11 or 12, or four-center integrals).
+The exchange matrix is built once per spin, by RI-K (`Integrals.df_algo11_exchange_cupy`, with the long-range rows of a
+range-separated hybrid) or from the four-center integrals. The Kohn-Sham matrices, DIIS, the level shift, the projection
+onto the spherical functions and the two diagonalizations stay on the device. Only the orbital energies come to the
+host, where the occupations are decided: the fixed numbers of electrons, the Fermi level of the free moment (section 3)
+and the electrons that change their spin.
+
+**Exchange-correlation term.** `Integrals.eval_xc_4_spin_cupy` is algorithm 4 ([xc_algo3.md](xc_algo3.md), section 5)
+for two spin densities, on the same plan, chunks of leaves and kernels:
+
+1. The basis functions of a chunk are evaluated once for both spins.
+2. Pass 1, one spin after the other: the blocks of D_s, `F = chi D_s` as batched GEMMs, the density, its gradient and
+   tau at the points of the chunk.
+3. The functional at these points. Exchange is the closed-shell functional of the device at twice the density of each
+   spin [3]. Correlation and the B97 family are the scalar kernels of the CPU (`XC.pointwise_spin`) compiled for CUDA,
+   one launch with one thread per point (`XC.pointwise_spin_cupy`). A functional that only LibXC has is evaluated on
+   the host, together with the others.
+4. Pass 2, one spin after the other: `Bm = f0 chi + f . grad chi` with `f = w (2 v_ss grad rho_s + v_ab grad rho_s')`,
+   `M = chi^T Bm`, and its upper triangle into the potential matrix of that spin.
+
+The work arrays are those of one closed-shell evaluation, because the spins take turns, and the AO cache
+(`save_ao_values`) is shared with the closed-shell algorithm.
+
+**Dynamic precision.** As for closed shells, the exchange-correlation term and RI-K are evaluated in single precision
+until the energy changes by less than 5e-7 of its value, and in double precision from there on. The SCF converges only
+on two successive double-precision energies, so it can take one or two iterations more than on the CPU. Meta-GGAs and
+Skala use double precision throughout.
+
+**Gradient.** The densities of both spins and the functional are evaluated on the whole grid, and the derivatives of
+the basis functions are then contracted with one spin at a time by the closed-shell kernels
+(`Integrals.eval_xc_grad_4_spin_cupy`), with the grid response if it is requested. The RI exchange gradient forms the
+occupied fit blocks `Y_P,s` of each spin on the device and adds their three-center weights
+`Gamma^P = sum_s F_s Y_P,s F_s^T` in one pass over the derivative integrals, which the Coulomb term shares. Without
+density fitting the device contracts the four-center derivatives with the total density for the Coulomb term and with
+each spin density for the exchange. The term of effective core potentials stays on the CPU, as for closed shells.
+
+**Skala.** The two passes of algorithm 4 for two spins give the densities to the model and contract its derivatives
+(`Integrals.eval_xc_skala_spin_cupy`); the model runs on the device and takes the densities through the host, as for
+closed shells.
+
+### 7.2 Accuracy
+
+The reference of a GPU calculation is the CPU calculation. Differences for the methyl radical and triplet O2
+(def2-SVP, `conv_crit = 1e-10`, an RTX 5070 against the CPU of the same machine):
+
+| Molecule | Method | Energy (Ha) | Gradient (Ha/Bohr) |
+|---|---|---|---|
+| CH3 | LDA, BP86, PBE | 9e-14 | 2e-9 |
+| CH3 | PBE0 | 5e-14 | 2e-9 |
+| CH3 | CAM-B3LYP | 6e-14 | 3e-9 |
+| CH3 | wB97X | 2e-14 | 6e-10 |
+| CH3 | TPSS, SCAN, r2SCAN, M06-L | 1e-13 | 9e-14 |
+| CH3 | B97M-V, wB97M-V | 9e-11 | 3e-11 |
+| CH3 | HF | 1e-14 | 1e-8 |
+| CH3 | TPSS, B3LYP with the grid response | 7e-14 | 2e-9 |
+| O2, triplet | PBE with the grid response | 1e-14 | 1e-8 |
+| O2, triplet | PBE0, CAM-B3LYP without density fitting | 5e-11 | 2e-8 |
+| O2, triplet | HF without density fitting, Cartesian AOs | 3e-11 | 3e-7 |
+
+The exchange-correlation energy and both potential matrices of one density agree with `eval_xc_3_spin` to 4e-15 Ha
+and 3e-15 for the fifteen functionals LDA, PBE, BLYP, BP86, PW91, B3LYP, PBE0, TPSS, SCAN, r2SCAN, M06-L, CAM-B3LYP,
+wB97X, B97M-V and wB97M-V, and the device kernels of the correlation functionals with the CPU kernels to 4e-12
+(relative) at 100 000 points with random spin densities. The gradients of the meta-GGAs agree best because these run
+in double precision from the first iteration; the others differ by the density at which the SCF stopped. The cases of
+`tests/short` for open shells are all in `tests/gpu` as well, with the reference outputs of the CPU.
+
+Skala (triplet O2, def2-SVP): the energy on the GPU differs by 8e-9 Ha from the CPU, the size of the single-precision
+arithmetic inside the model, and the forces by 4e-9 Ha/Bohr; their sum over the atoms is 4e-13 on both devices.
+
+### 7.3 Timings and memory
+
+NVIDIA RTX 5070 (12 GB) against 8 threads of an Intel Core i9-12900K, the same molecules and settings as in section 6
+(def2-SVP in spherical AOs, `conv_crit = 1e-7`, defaults, so with dynamic precision on the GPU), second run of each
+calculation in one process, `benchmarks_tests/benchmark_spin_polarized_gpu.py`. Both devices need the same number of
+iterations: 10 for the radical, and 9 (PBE) and 8 (B3LYP) for icosane.
+
+| Functional | Molecule | SCF, CPU (s) | SCF, GPU (s) | Speedup | Gradient, CPU (s) | Gradient, GPU (s) | Speedup | Peak device memory (GB) |
+|---|---|---|---|---|---|---|---|---|
+| PBE | icosyl radical | 7.83 | 2.70 | 2.9 | 2.10 | 1.26 | 1.7 | 5.6 |
+| PBE | icosane | 5.76 | 1.91 | 3.0 | 1.69 | 0.96 | 1.8 | 5.4 |
+| B3LYP | icosyl radical | 18.36 | 6.73 | 2.7 | 7.84 | 3.00 | 2.6 | 5.3 |
+| B3LYP | icosane | 10.73 | 3.67 | 2.9 | 6.19 | 2.37 | 2.6 | 5.3 |
+
+The energies of the two devices agree within 2e-9 Ha and the gradients within 2e-8 Ha/Bohr, for the radical as for the
+closed shell. The GPU gains as much for the open shell as for the closed one. On the device the radical takes 1.4 (PBE)
+and 1.8 (B3LYP) times as long as icosane for the SCF and 1.3 times as long for the gradient, as on the CPU (1.4, 1.7
+and 1.2 to 1.3). Per iteration with PBE, the exchange-correlation term of the radical takes 1.6 times as long as that
+of icosane (0.13 s and 0.08 s) and the two diagonalizations twice as long as the one. In the gradient the
+exchange-correlation term takes twice as long (0.60 s and 0.29 s), because the derivatives of the basis functions are
+evaluated once per spin.
+
+The peak of the device memory in use is that of the closed shell: it is dominated by the stored three-center integrals,
+which only depend on the basis sets, and the two spins take turns in the work arrays of the exchange-correlation term.
+Molecules of this size do not fill the device yet (see [the guide](../guide/gpu.md)).
 
 ## References
 

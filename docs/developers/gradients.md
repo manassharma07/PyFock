@@ -39,6 +39,8 @@ DFT_Grad(dftObj, use_gpu=False).calculate()   # host gradient after a GPU SCF
 Every term has a device implementation except the ECP one, which stays on the CPU. The 3c2e
 derivative, the fitting coefficients and the nuclear attraction are shell-triplet CUDA kernels; the
 XC term (semilocal and Skala, with or without the grid response) is CuPy over the grid blocks.
+Open shells use the same kernels, with the exchange and the exchange-correlation terms of the two
+spins ([spin_polarized.md](spin_polarized.md), section 7).
 
 Gradient wall time only, from the same converged SCF (RTX 5070 against 8 CPU cores, PBE,
 `def2-universal-jfit`, level-3 grid):

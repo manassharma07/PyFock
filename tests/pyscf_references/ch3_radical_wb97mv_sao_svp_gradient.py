@@ -1,4 +1,4 @@
-"""PySCF reference for short/ch3_radical_wb97mv_sao_svp_gradient.
+"""PySCF reference for short/ch3_radical_wb97mv_sao_svp_gradient, gpu/ch3_radical_wb97mv_sao_svp_gradient.
 
 Methyl radical: wB97M-V DFT analytical gradient with def2-SVP in spherical AOs (SAO).
 

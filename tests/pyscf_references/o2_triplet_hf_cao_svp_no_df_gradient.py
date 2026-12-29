@@ -1,4 +1,4 @@
-"""PySCF reference for short/o2_triplet_hf_cao_svp_no_df_gradient.
+"""PySCF reference for short/o2_triplet_hf_cao_svp_no_df_gradient, gpu/o2_triplet_hf_cao_svp_no_df_gradient.
 
 Oxygen molecule: Hartree-Fock analytical gradient with def2-SVP in Cartesian AOs (CAO).
 

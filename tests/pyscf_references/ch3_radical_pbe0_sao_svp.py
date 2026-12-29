@@ -1,4 +1,4 @@
-"""PySCF reference for short/ch3_radical_pbe0_sao_svp.
+"""PySCF reference for short/ch3_radical_pbe0_sao_svp, gpu/ch3_radical_pbe0_sao_svp.
 
 Methyl radical: PBE0 DFT energy with def2-SVP in spherical AOs (SAO).
 

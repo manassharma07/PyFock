@@ -1,5 +1,6 @@
-"""PySCF reference for short/o2_triplet_pbe_sao_svp, short/o2_triplet_pbe_sao_svp_level_shift_damping,
-short/o2_pbe_sao_svp_free_spin_moment and short/o2_pbe_sao_svp_ase_magnetic_moments.
+"""PySCF reference for short/o2_triplet_pbe_sao_svp, gpu/o2_triplet_pbe_sao_svp, short/o2_triplet_pbe_sao_svp_level_shift_damping, gpu/o2_triplet_pbe_sao_svp_level_shift_damping,
+short/o2_pbe_sao_svp_free_spin_moment, gpu/o2_pbe_sao_svp_free_spin_moment, short/o2_pbe_sao_svp_ase_magnetic_moments and
+gpu/o2_pbe_sao_svp_ase_magnetic_moments.
 
 Oxygen molecule: PBE DFT energy with def2-SVP in spherical AOs (SAO).
 

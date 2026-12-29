@@ -1,4 +1,4 @@
-"""PySCF reference for short/ch2_pbe_sao_svp_free_spin_moment.
+"""PySCF reference for short/ch2_pbe_sao_svp_free_spin_moment, gpu/ch2_pbe_sao_svp_free_spin_moment.
 
 Methylene: PBE DFT energy with def2-SVP in spherical AOs (SAO), multiplicity 3, which is the ground state.
 """

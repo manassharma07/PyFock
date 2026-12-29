@@ -1,4 +1,4 @@
-"""PySCF reference for short/h2o_cation_hf_cao_svp_no_df.
+"""PySCF reference for short/h2o_cation_hf_cao_svp_no_df, gpu/h2o_cation_hf_cao_svp_no_df.
 
 Water cation: Hartree-Fock energy with def2-SVP in Cartesian AOs (CAO).
 

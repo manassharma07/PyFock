@@ -331,7 +331,10 @@ memory (the C-ordered `R` is `R^T` in column-major terms, the C-ordered lower `L
 `L^T`; solve `(L^T)^T Y = R^T`), so no second copy of the rows is ever made. `B` is the only
 three-center storage; the device needs `nrows x naux x 8` bytes for it plus the plan's blocks
 during the fill (icosane/def2-SVP/jkfit: 0.82 GB for `B`). A clear `MemoryError` is raised
-when `B` does not fit the free device memory.
+when `B` does not fit the free device memory. Free means what the driver reports plus the unused
+blocks of CuPy's memory pool: the pool keeps the memory of an earlier calculation of the same
+process, and when the driver alone is short these blocks are given back to it before the rows
+are allocated (they belong to other streams, and a full card pages on Windows instead of failing).
 
 ### 7.2 Per iteration
 
