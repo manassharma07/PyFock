@@ -57,7 +57,15 @@ The table has one line per orbital, with its centre, its spread ⟨r²⟩ − �
 | `Localization.pipek_mezey` | the sum of the squared charges of the orbitals on the atoms, largest | one σ and one π bond | lowest |
 | `Localization.edmiston_ruedenberg` | the repulsion of every orbital with itself, largest | two equal bent bonds | highest, as it needs two-electron integrals |
 
-Take Pipek-Mezey to discuss bonds, and Boys where compact orbitals are all that matters. For the same molecule, `Localization.boys` gives the two bent bonds, with centres 0.32 Å above and below the plane:
+Which one to take:
+
+| You want | Use |
+|---|---|
+| to discuss bonds, with σ and π apart | `pipek_mezey`, for the valence orbitals only |
+| compact orbitals, or clean cores and lone pairs | `boys` |
+| to check Boys orbitals with a criterion based on the energy | `edmiston_ruedenberg`, for small molecules |
+
+For the same molecule, `Localization.boys` gives the two bent bonds, with centres 0.32 Å above and below the plane:
 
 ```output
 ------------------------------------------------------
@@ -96,9 +104,27 @@ You choose the columns. They must have the same occupation, otherwise the densit
 | valence orbitals only, which keeps the cores out of the bonds | `dft.mo_coefficients[:, ncore:nocc]` |
 | [open shell](open-shells.md), one spin at a time | `dft.mo_coefficients_alpha[:, :dft.nalpha]` |
 
+Here `nocc` is the number of occupied orbitals, and `ncore` the number of core orbitals: one for every atom from Li to Ne, so three for CO₂.
+
+Leave the cores out for Pipek-Mezey. It only looks at how the charge is divided between the atoms, so it cannot tell a core from a lone pair of the same atom and can mix the two. How much depends on the basis set. For CO₂ with def2-SVP and spherical functions, the spread of the oxygen cores is 0.22 Bohr² instead of 0.06 with Boys.
+
+## The picture depends on the scheme
+
+The schemes can draw different Lewis structures for the same density. For CO₂ with def2-SVP:
+
+| | Bonds between C and each O | Lone pairs on each O |
+|---|---|---|
+| `boys` | three bent bonds | one |
+| `pipek_mezey` | one σ and two π bonds | one |
+| `edmiston_ruedenberg` | two bent bonds | two |
+
+All three belong to exactly the same density and energy. So do not take the number of localized orbitals between two atoms as proof of a bond order.
+
 ## Good to know
 
 - Localized orbitals have no orbital energies.
-- The solution need not be unique. In benzene the three double bonds have two equivalent positions, and the π orbitals of a linear molecule can point in any direction around its axis.
+- For a single atom, Pipek-Mezey has nothing to decide: every rotation is equally good, the result is arbitrary, and no warning is printed. Use `boys` there.
+- The solution need not be unique. In benzene the three double bonds have two equivalent positions, and the π orbitals or bent bonds of a linear molecule can point in any direction around its axis.
 - `conv_crit` and `max_sweeps` control the iteration. A warning is printed if it does not converge. `edmiston_ruedenberg` can need a hundred sweeps, for example for CO₂.
+- `edmiston_ruedenberg` keeps integrals in memory, several hundred MB for 20 water molecules. The other two need almost none.
 - After a calculation on the [GPU](gpu.md), pass the orbitals as they are. The localization runs on the CPU.

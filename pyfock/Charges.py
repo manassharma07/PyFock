@@ -10,6 +10,8 @@ Charges of the atoms in a molecule from the density matrix: Mulliken, Löwdin an
 - :func:`bader` divides the space at the surfaces where the density between two atoms is lowest. It needs the density only and
   hardly depends on the basis set.
 
+None of them are point charges that reproduce the dipole moment.
+
 All functions take a density matrix in the Cartesian basis functions, as returned by :meth:`pyfock.DFT.scf` (also with
 ``sao = True``), and return an array with one charge per atom. For a spin-polarized calculation they take the pair
 ``(dmat_alpha, dmat_beta)`` and return the charges and the spin populations. Method and accuracy:

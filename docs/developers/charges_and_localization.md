@@ -104,6 +104,13 @@ A rotation of two orbitals by the angle `g` changes `L` by `A (1 - cos 4g) + B s
   a pair that was left out overlaps at the end, the vectors are evaluated again. A tighter bound (1e-8), together with tighter
   thresholds for the integrals, changes the energy of decane and of 20 waters by less than 1e-8 Ha.
 
+### Pipek-Mezey and orbitals on one atom
+
+The squared charges are the same for any rotation among orbitals that lie on one atom only. Their mixture is then decided by small tails
+on other atoms. The oxygen cores of CO2 (def2-SVP) have a spread of 0.218 Bohr² with spherical functions and Mulliken charges, 0.062 with
+Löwdin charges, 0.064 with Cartesian functions, and 0.057 in Boys orbitals. For a single atom the functional is constant, and the
+result is the randomly rotated start. The guide recommends to localize the valence orbitals only.
+
 ### Saddle points
 
 Rotations of pairs stop where every single pair is at its best. This can be a saddle point, from which only a combined rotation of

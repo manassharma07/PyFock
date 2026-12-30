@@ -119,6 +119,16 @@ The charge of the oxygen atom in this molecule with PBE and spherical functions 
 
 Compare charges only between calculations with the same method, and for Mulliken and Löwdin with the same, not too large basis set.
 
+### Which charges to use
+
+| You want | Use |
+|---|---|
+| a quick trend among similar molecules, with one small basis set | `Charges.mulliken` |
+| charges with different or large basis sets, or the ionic character of a bond | `Charges.bader` |
+| to compare with published Löwdin charges | `Charges.lowdin`, with the same basis set |
+
+Do not use any of them as point charges, for example in a force field. The dipole moment of this water molecule is 2.03 Debye with def2-TZVP. Point charges at the atoms give 1.76 Debye with Mulliken, 0.87 with Löwdin and 3.11 with Bader. Bader charges are not wrong for that reason: the density inside the region of an atom is not centred on the nucleus, and a charge alone cannot express this. Calculate the [dipole moment](#dipole-moment) from the density.
+
 ### Radicals
 
 Pass the densities of both spins to get the spin populations as well:

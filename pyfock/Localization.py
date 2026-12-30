@@ -103,6 +103,10 @@ def pipek_mezey(mol, basis, coefficients, population='mulliken', ncores=1, conv_
 
     Sigma and pi orbitals stay apart, so a double bond is one of each.
 
+    The functional only sees how the charge is divided between the atoms. It cannot tell orbitals on the same atom apart, so
+    cores and lone pairs of an atom can mix: leave the cores out (``dft.mo_coefficients[:, ncore:nocc]``). For a single atom
+    the result is arbitrary.
+
     Parameters
     ----------
     mol, basis, coefficients, ncores, conv_crit, max_sweeps, verbose
