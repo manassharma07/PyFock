@@ -39,6 +39,7 @@ guide/molecular-dynamics.md
 
 == Properties
 guide/charges-and-dipoles.md
+guide/localized-orbitals.md
 guide/cube-files.md
 guide/interaction-energies.md
 
@@ -79,6 +80,10 @@ PyFockCalculator = pyfock.ase_calculator.PyFockCalculator
 == Embedding
 FDE = pyfock.FDE
 sDFT = pyfock.sDFT
+
+== Analysis
+Charges = pyfock.Charges
+Localization = pyfock.Localization
 
 == Densities and corrections
 Guess = pyfock.Guess
@@ -126,6 +131,7 @@ developers/geometry_guess.md
 developers/gradients.md
 developers/spin_polarized.md
 
-== Embedding and cube files
+== Embedding and analysis
 developers/fde_sdft.md
 developers/cube_files.md
+developers/charges_and_localization.md

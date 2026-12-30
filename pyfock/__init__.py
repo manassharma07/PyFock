@@ -19,6 +19,8 @@ What the package offers:
 - `Guess`, `guess_projection`: starting densities, also along a geometry path (original code of the projection by
   Prof. Vincenzo Barone)
 - `Dispersion`: the D3 correction
+- `Charges`: Mulliken, Löwdin and Bader charges of the atoms
+- `Localization`: localized orbitals (Boys, Pipek-Mezey, Edmiston-Ruedenberg)
 - `Utils`: cube files, system information
 - `PBC_ring`, `PBC_torus`: periodic systems bent into rings
 
@@ -58,6 +60,8 @@ from .HF_atoms import HF_atoms
 from . import Guess
 from . import guess_projection
 from . import Dispersion
+from . import Charges
+from . import Localization
 # from .PBC_ring import ring
 
 

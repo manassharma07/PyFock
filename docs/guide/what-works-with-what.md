@@ -34,6 +34,14 @@ The GPU column holds for closed and for open shells.
 | Forces | no | no |
 | Harris step | yes | yes, with one functional |
 
+## Analysis
+
+| | Closed shell | Open shell | GPU | Effective core potentials |
+|---|:---:|:---:|:---:|:---:|
+| Mulliken, Löwdin and Bader [charges](charges-and-dipoles.md#atomic-charges) | yes | yes, with spin populations | runs on the CPU | yes |
+| [Localized orbitals](localized-orbitals.md) | yes | yes, one spin at a time | runs on the CPU | yes |
+| [Cube files](cube-files.md) | yes | yes | yes | yes |
+
 ## Structures
 
 Everything with forces works with the [ASE calculator](geometry-optimization.md), and therefore with optimizations, reaction paths, vibrations and molecular dynamics. If a combination has no analytical forces, the calculator uses finite differences and says so.

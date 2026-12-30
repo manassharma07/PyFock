@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "CH3 / PBE / def2-SVP / SAO / charges and spin populations",
+    "description": "Mulliken, Löwdin and Bader analysis of a spin-polarized density.",
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+]
+
+# The line of an atom in the last table of a method: charge, and spin population of a radical
+LINE = r"^%s population analysis\n(?:.*\n)*?\s+%d \w+\s+" + NUMBER + r"\s+" + NUMBER
+# PySCF, and an independent integration along rays for Bader: tests/pyscf_references/atomic_charges.py
+REFERENCE = {
+    "Mulliken": [-0.19536856, 0.06512321, 0.06512267, 0.06512267],
+    "Löwdin": [-0.05452147, 0.01817401, 0.01817373, 0.01817373],
+    "Bader": [-0.066707, 0.021986, 0.021987, 0.021987],
+}
+SPIN_POPULATIONS = {
+    "Mulliken": [1.14064260, -0.04688071, -0.04688094, -0.04688094],
+    "Löwdin": [1.00295379, -0.00098454, -0.00098463, -0.00098463],
+    "Bader": [0.971990, 0.009491, 0.009491, 0.009491],}
+for method, values in REFERENCE.items():
+    # The Bader charges have an error of a few thousandths from the grid
+    tolerance = 5.0e-3 if method == "Bader" else 5.0e-6
+    for atom, value in enumerate(values, start=1):
+        match = LINE % (method, atom)
+        CHECKS += [
+            {"name": f"{method} charge {atom}", "match": match, "tol": 1.0e-4 if method == "Bader" else 1.0e-6},
+            {"name": f"{method} charge {atom} (reference)", "match": match, "value": value, "tol": tolerance},
+        ]
+    for atom, value in enumerate(SPIN_POPULATIONS[method], start=1):
+        match = LINE % (method, atom)
+        CHECKS += [
+            {"name": f"{method} spin population {atom}", "match": match, "group": 2, "tol": 1.0e-4 if method == "Bader" else 1.0e-6},
+            {"name": f"{method} spin population {atom} (reference)", "match": match, "group": 2, "value": value, "tol": tolerance},
+        ]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

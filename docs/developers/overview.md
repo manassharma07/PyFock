@@ -32,6 +32,7 @@ The [user guide](../guide/first-calculation.md) says how to run a calculation. T
 | [Spin polarization](spin_polarized.md) | the unrestricted SCF, finding the number of unpaired electrons |
 | [Frozen-density embedding and subsystem DFT](fde_sdft.md) | method, implementation, the Harris step, thousands of atoms, GPU |
 | [Cube files](cube_files.md) | densities and orbitals on regular grids |
+| [Charges and localized orbitals](charges_and_localization.md) | Mulliken, Löwdin and Bader charges; Boys, Pipek-Mezey and Edmiston-Ruedenberg orbitals |
 | [ECP integrals](ecp_integrals.tex) | derivation of the integrals over effective core potentials (LaTeX) |
 
 The [source reference](../../developers/source/index.html) lists all modules with their internal functions. It is generated from the docstrings.

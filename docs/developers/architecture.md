@@ -43,6 +43,7 @@ A spin-polarized calculation branches off to [`SCF_spin.py`](../../pyfock/SCF_sp
 | `FDE.py`, `sDFT.py`, `Embedding_Helper.py`, `Harris_Helper.py` | embedding, subsystem DFT, their shared parts, the Harris step |
 | `Integrals/` | integrals, density fitting, exchange-correlation matrices and their gradients |
 | `XC/` | functionals: `pointwise.py` for one grid point inside a kernel, array versions for the older algorithms and the GPU, `kinetic.py` for the kinetic-energy functionals |
+| `Charges.py`, `Localization.py` | charges of the atoms and localized orbitals, with their kernels in `Charges_Helper.py` and `Localization_Helper.py` |
 | `Utils/` | cube files, system information |
 | `PBC_ring.py`, `PBC_torus.py` | periodic systems bent into rings |
 

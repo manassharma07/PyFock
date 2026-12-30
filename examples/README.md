@@ -50,6 +50,8 @@ Extras that some examples need are listed in the last column. Install them with
 | [ex14_Properties_cube_files.py](ex14_Properties_cube_files.py) | Cube files of the density, HOMO and LUMO | |
 | [ex15_Properties_density_on_grid.py](ex15_Properties_density_on_grid.py) | Basis functions, their gradients and the density on the grid | |
 | [ex47_Properties_spin_density_cube.py](ex47_Properties_spin_density_cube.py) | Cube files of the spin density and the singly occupied orbital of a radical | |
+| [ex48_Properties_atomic_charges.py](ex48_Properties_atomic_charges.py) | Mulliken, Löwdin and Bader charges | |
+| [ex49_Properties_localized_orbitals.py](ex49_Properties_localized_orbitals.py) | Localized orbitals (Boys, Pipek-Mezey, Edmiston-Ruedenberg): the bonds of ethylene | |
 
 ## Forces and geometries
 

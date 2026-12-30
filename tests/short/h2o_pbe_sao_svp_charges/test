@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "H2O / PBE / def2-SVP / SAO / Mulliken, Löwdin and Bader charges",
+    "description": "Production settings.",
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+]
+
+# The line of an atom in the last table of a method: charge, and spin population of a radical
+LINE = r"^%s population analysis\n(?:.*\n)*?\s+%d \w+\s+" + NUMBER + r"\s*$"
+# PySCF, and an independent integration along rays for Bader: tests/pyscf_references/atomic_charges.py
+REFERENCE = {
+    "Mulliken": [-0.28179979, 0.14193526, 0.13986453],
+    "Löwdin": [-0.14037909, 0.07202644, 0.06835265],
+    "Bader": [-1.173471, 0.585330, 0.588164],
+}
+for method, values in REFERENCE.items():
+    # The Bader charges have an error of a few thousandths from the grid
+    tolerance = 5.0e-3 if method == "Bader" else 5.0e-6
+    for atom, value in enumerate(values, start=1):
+        match = LINE % (method, atom)
+        CHECKS += [
+            {"name": f"{method} charge {atom}", "match": match, "tol": 1.0e-4 if method == "Bader" else 1.0e-6},
+            {"name": f"{method} charge {atom} (reference)", "match": match, "value": value, "tol": tolerance},
+        ]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))

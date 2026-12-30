@@ -96,7 +96,7 @@ The cases vary:
 - the functional: HF, and every natively implemented functional (LDA, GGA, meta-GGA, global and
   range-separated hybrids, VV10 and rVV10 nonlocal correlation), each checked against PySCF;
 - Cartesian or spherical AOs, and the basis set;
-- energy, gradient or dipole moment;
+- energy, gradient, dipole moment, cube files, charges of the atoms or localized orbitals;
 - effective core potentials and charge;
 - spin-polarized calculations: a given multiplicity, the default doublets and atoms, a broken-symmetry
   singlet, a free spin moment, level shift and damping (every one of them also in `tests/gpu`);

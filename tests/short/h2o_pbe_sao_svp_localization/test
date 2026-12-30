@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "H2O / PBE / def2-SVP / SAO / localized orbitals",
+    "description": "Boys, Pipek-Mezey with Mulliken and Löwdin charges, Edmiston-Ruedenberg.",
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {"name": "Total energy", "match": r"^Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+]
+
+# PySCF integrals and a general optimizer: tests/pyscf_references/localized_orbitals.py
+VALUES = [
+    ("Boys, sum of the spreads", "Boys", r"Sum of the orbital spreads \(Bohr\^2\)", 6.83877428, 2.0e-5),
+    ("Pipek-Mezey, squared Mulliken charges", "Pipek-Mezey", "Sum of squared Mulliken charges", 4.03968989, 5.0e-6),
+    ("Pipek-Mezey, squared Löwdin charges", "Pipek-Mezey", "Sum of squared Löwdin charges", 3.81005325, 5.0e-6),
+    ("Edmiston-Ruedenberg, self-repulsion", "Edmiston-Ruedenberg", r"Sum of the self-repulsion \(Hartree\)", 8.25204504, 2.0e-5),
+]
+for name, scheme, label, value, tolerance in VALUES:
+    match = rf"^{scheme} localization\n(?:.*\n)*?{label}\s+" + NUMBER
+    CHECKS += [
+        {"name": name, "match": match, "tol": 1.0e-6},
+        {"name": name + " (PySCF)", "match": match, "value": value, "tol": tolerance},
+    ]
+for scheme in ("Boys", "Pipek-Mezey", "Edmiston-Ruedenberg"):
+    CHECKS.append({"name": f"{scheme} converged", "kind": "text",
+                   "match": rf"^{scheme} localization\n-+\n\nLocalization converged after"})
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))
