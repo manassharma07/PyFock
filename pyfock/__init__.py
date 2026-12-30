@@ -39,7 +39,7 @@ import os
 # in the environment otherwise.
 os.environ.setdefault("OPENBLAS_THREAD_TIMEOUT", "4")
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __author__ = 'Manas Sharma'
 __credits__ = 'Phys Whiz (bragitoff.com)'
 
