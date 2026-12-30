@@ -2,6 +2,12 @@
 
 The changes in every version of PyFock on [PyPI](https://pypi.org/project/pyfock/), newest first.
 
+## 0.3.1 (2026-12-30)
+
+**Added**
+- Charges of the atoms: Mulliken, Löwdin and Bader (`pyfock.Charges`), with spin populations for open shells.
+- Localized orbitals: Boys, Pipek-Mezey and Edmiston-Ruedenberg (`pyfock.Localization`).
+
 ## 0.3.0 (2026-12-29)
 
 **Added**
