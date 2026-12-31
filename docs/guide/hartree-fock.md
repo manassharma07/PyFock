@@ -53,4 +53,6 @@ See [Radicals and open shells](open-shells.md). Restricted open-shell Hartree-Fo
 
 ## Methods on top of Hartree-Fock
 
-The orbitals, their energies and the integrals are NumPy arrays, which is all that a correlated method needs. [Excited states](excited-states.md) builds one in thirty lines, and [ex40](../../examples/ex40_VQE_PennyLane.py) passes the integrals to a quantum-computing library.
+[MP2, CCSD and CCSD(T)](mp2-and-coupled-cluster.md) are built in: `CCSD(hf, triples=True).run()`.
+
+For other methods, the orbitals, their energies and the integrals are available as NumPy arrays. [Excited states](excited-states.md) builds one in thirty lines, and [ex40](../../examples/ex40_VQE_PennyLane.py) passes the integrals to a quantum-computing library.

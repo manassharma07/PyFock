@@ -103,6 +103,15 @@ The cases vary:
 - density fitting or four-center integrals (McMurchie-Davidson, Rys and Obara-Saika, stored and direct);
 - ghost atoms and ASE optimizations.
 
+MP2 and coupled-cluster cases cover:
+
+- MP2 for closed and open shells, CCSD(T) for closed shells;
+- frozen core orbitals or all electrons, an ECP, frozen natural orbitals;
+- mixed and double precision, both algorithms for the triples, little memory for the integrals.
+
+They start from a Hartree-Fock calculation in the same input, and are checked against PySCF with the same auxiliary
+basis set.
+
 Subsystem DFT and FDE cases cover:
 
 - GGA, meta-GGA and hybrid subsystems;

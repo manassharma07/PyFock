@@ -18,6 +18,8 @@ keywords: feature matrix support limitations supported combinations not implemen
 | Without density fitting | yes | yes | yes | yes |
 | Effective core potentials | yes | yes | yes | yes, on the CPU |
 | Functionals of LibXC | yes | yes | yes, evaluated on the CPU | yes, except with the Laplacian |
+| [MP2](mp2-and-coupled-cluster.md) | yes | yes | no | no |
+| [CCSD, CCSD(T)](mp2-and-coupled-cluster.md) | yes | no | no | no |
 
 The GPU column holds for closed and for open shells.
 
@@ -57,5 +59,6 @@ Everything with forces works with the [ASE calculator](geometry-optimization.md)
 - restricted open-shell methods (ROKS, ROHF)
 - analytical second derivatives; [frequencies](vibrations.md) use finite differences
 - spin-orbit coupling
-- MP2, coupled cluster; PyFock provides the [orbitals and integrals](integrals.md) and an [embedding potential](wavefunction-in-dft.md) for them
+- coupled cluster for open shells, and forces of MP2 and coupled cluster
+- MP2 and coupled cluster inside an embedding potential; PyFock provides the [potential](wavefunction-in-dft.md) for another program
 - implicit solvent models

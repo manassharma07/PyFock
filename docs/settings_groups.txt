@@ -16,6 +16,19 @@ DFT
     Results: converged, niter, scf_energies, Total_energy, Kinetic_energy, Nuc_energy, Nuclear_repulsion_energy, J_energy, XC_energy, Exx_energy, NLC_energy, ECP_energy, Edisp, exx_coef, exx_coef_lr, exx_omega, nlc_parameters, mo_energies, mo_coefficients, mo_occupations
     Results with spin: S2, nalpha, nbeta, dmat_alpha, dmat_beta, mo_energies_alpha, mo_energies_beta, mo_coefficients_alpha, mo_coefficients_beta, mo_occupations_alpha, mo_occupations_beta, atomic_charges, atomic_spin_populations
 
+MP2
+    Methods: run
+    Calculation: hf, auxbasis, frozen_core, ncores
+    Speed and memory: precision, max_memory
+    Results: E_corr, E_same_spin, E_opposite_spin, E_scs, E_sos, Total_energy, pair_energies, nfrozen
+
+CCSD
+    Methods: run
+    Calculation: hf, auxbasis, triples, frozen_core, fno_threshold, ncores
+    Iterations: conv_crit, conv_crit_amplitudes, max_itr, diis_space
+    Speed and memory: precision, triples_algo, max_memory
+    Results: converged, niter, E_mp2, E_ccsd, E_triples, E_fno, E_corr, Total_energy, t1, t2, T1_diagnostic, nfrozen, timings
+
 FDE
     Methods: scf, embedding_potential_matrix
     System: mol, basis, active_atoms, env_atoms, charge_active, charge_env, basis_expansion, sao, ncores

@@ -24,6 +24,7 @@ guide/dft.md
 guide/hartree-fock.md
 guide/hybrid-functionals.md
 guide/without-density-fitting.md
+guide/mp2-and-coupled-cluster.md
 guide/dispersion.md
 guide/open-shells.md
 guide/heavy-elements.md
@@ -72,6 +73,10 @@ Mol = pyfock.Mol
 Basis = pyfock.Basis
 Grids = pyfock.Grids
 
+== Correlated methods
+MP2 = pyfock.MP2
+CCSD = pyfock.CCSD
+
 == Forces and geometries
 DFT_Grad = pyfock.DFT_Grad
 DFT_NumGrad = pyfock.DFT_NumGrad
@@ -119,6 +124,9 @@ developers/df_algo12_multipoles.md
 developers/ri_k_exchange.md
 developers/four_center_integrals.md
 developers/range_separated_hybrids_and_vv10.md
+
+== Correlated methods
+developers/coupled_cluster.md
 
 == Grids and functionals
 developers/xc_grids.md

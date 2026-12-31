@@ -42,6 +42,13 @@ Extras that some examples need are listed in the last column. Install them with
 | [ex45_DFT_spin_polarized.py](ex45_DFT_spin_polarized.py) | Radicals and triplets: a given multiplicity, spin populations, forces | |
 | [ex46_DFT_free_spin_moment.py](ex46_DFT_free_spin_moment.py) | The SCF finds the number of unpaired electrons: chromium oxide | |
 
+## MP2 and coupled cluster
+
+| Example | Shows | Needs |
+|---|---|---|
+| [ex50_Correlation_MP2.py](ex50_Correlation_MP2.py) | MP2 on top of Hartree-Fock: the binding energy of the water dimer | |
+| [ex51_Correlation_CCSD_T.py](ex51_Correlation_CCSD_T.py) | CCSD(T) with frozen natural orbitals: the hydrogenation energy of ethylene | |
+
 ## Properties
 
 | Example | Shows | Needs |

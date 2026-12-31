@@ -11,6 +11,7 @@ What the package offers:
 
 - `Mol`, `Basis`, `Grids`: molecule, basis set, integration grid
 - `DFT`: the SCF for Kohn-Sham DFT and Hartree-Fock
+- `MP2`, `CCSD`: correlation energies on top of Hartree-Fock: MP2, CCSD and CCSD(T)
 - `DFT_Grad`, `DFT_NumGrad`: analytical and numerical forces
 - `PyFockCalculator`: calculator for ASE (geometry optimization, NEB, vibrations, molecular dynamics)
 - `FDE`, `sDFT`: frozen-density embedding and subsystem DFT
@@ -56,6 +57,8 @@ from .DFT_NumGrad import DFT_NumGrad
 from .DFT_Grad import DFT_Grad
 from .FDE import FDE
 from .sDFT import sDFT
+from .MP2 import MP2
+from .CCSD import CCSD
 from .HF_atoms import HF_atoms
 from . import Guess
 from . import guess_projection

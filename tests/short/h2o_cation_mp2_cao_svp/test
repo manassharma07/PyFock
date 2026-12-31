@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Run input.py and compare the selected quantities with output.ref.txt."""
+
+import sys
+from pathlib import Path
+
+
+TEST = {
+    "name": "H2O+ / MP2 / def2-SVP / CAO",
+    "description": "Spin-polarized RI-MP2 for all electrons in double precision.",
+    "input": "input.py",
+    "output": "output.test.txt",
+    "reference": "output.ref.txt",
+    "report": "test.report.txt",
+}
+
+NUMBER = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?)"
+
+CHECKS = [
+    {"name": "SCF converged", "match": r"SCF Converged after", "kind": "text"},
+    {"name": "Frozen core orbitals", "match": r"^Frozen core orbitals: (\d+)", "kind": "integer"},
+    {"name": "Virtual orbitals", "match": r"^Virtual orbitals: (\d+)", "kind": "integer"},
+    {"name": "Auxiliary functions", "match": r"^Auxiliary functions: (\d+)", "kind": "integer"},
+    {"name": "Same-spin energy", "match": r"^MP2 Same-Spin Energy\s+" + NUMBER, "tol": 1.0e-7},
+    {"name": "Opposite-spin energy", "match": r"^MP2 Opposite-Spin Energy\s+" + NUMBER, "tol": 1.0e-7},
+    {"name": "SCS-MP2 energy", "match": r"^SCS-MP2 Correlation Energy\s+" + NUMBER, "tol": 1.0e-7},
+    {"name": "SOS-MP2 energy", "match": r"^SOS-MP2 Correlation Energy\s+" + NUMBER, "tol": 1.0e-7},
+    {"name": "Total energy", "match": r"^MP2 Total Energy\s+" + NUMBER, "tol": 1.0e-7},
+    # PySCF with the same settings: tests/pyscf_references/mp2_ccsd_ccsd_t.py
+    {
+        "name": "Same-spin energy (PySCF)",
+        "match": r"^MP2 Same-Spin Energy\s+" + NUMBER,
+        "value": -0.0365357035,
+        "tol": 1.0e-7,
+    },
+    {
+        "name": "Opposite-spin energy (PySCF)",
+        "match": r"^MP2 Opposite-Spin Energy\s+" + NUMBER,
+        "value": -0.1216158622,
+        "tol": 1.0e-7,
+    },
+    {
+        "name": "Total energy (PySCF)",
+        "match": r"^MP2 Total Energy\s+" + NUMBER,
+        "value": -75.7226076568,
+        "tol": 1.0e-6,
+    },
+]
+
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.test_driver import run_test
+
+
+if __name__ == "__main__":
+    sys.exit(run_test(TEST, CHECKS))
